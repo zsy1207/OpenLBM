@@ -159,6 +159,18 @@ per-layer damping, and degree-power historical momentum diffusion. Its six
 directions and five fixed central steps exercise all four adjacent Richardson
 pairs on independent weighted grid RMS, grid maximum and spectral maximum.
 It checks resolvable mixed-direction cubic drift as well as the linear error.
+Each paired case includes a bandlimited base and a separate nonbandlimited
+raw-grid hybrid. The latter adds resolved-on-the-grid but out-of-target
+zonal order m=T+2 independently to wind, temperature and log-pressure.
+The independent oracle retains raw wind/temperature residuals while
+projecting vorticity, divergence and **log(Pa/p_ref)** to the target modes.
+Projecting Pa first then taking log is a deliberately wrong negative
+control; discarding all raw residuals is another. Both must fail strongly.
+At fixed raw wind/temperature, removing only the high-order raw log-pressure
+changes the absolute grid pressure but not its represented log-pressure
+gradients; every directional model tangent is checked for this invariance.
+This tests the raw-grid pressure-gradient contract, not an orography term
+or finite-amplitude pressure diagnostics.
 The independent dense spherical/Exner equations use supplied radius,
 rotation, gas constant and heat capacity. Gravity cancels in these flat dry
 hydrostatic pressure-coordinate equations, and changing the log-pressure

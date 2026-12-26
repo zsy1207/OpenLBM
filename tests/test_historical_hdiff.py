@@ -327,9 +327,59 @@ def _custom_directions(sph, col, reverse):
         yield field, h
 
 
+def _raw_custom_base(grid, b, sph, col, sigma, p_ref):
+    # Longitude m=T+2 is absent from the target spectral space but resolved
+    # on this oversampled Gaussian grid. Retain raw u/v/T, not their
+    # target-truncated reconstructions. Pressure gradients use projected
+    # log(Pa/p_ref), not log(projected Pa/p_ref).
+    phase = (sph.degree + 2) * sph.lon[None, None, :]
+    envelope = np.sqrt(1 - sph.mu**2)[None, :, None]
+    high = np.cos(phase) * envelope
+    grid["u"] += (1 + 4 * sigma[:, None, None]) * high
+    grid["v"] += (3 - 2 * sigma[:, None, None]) * high
+    grid["T"] += (2 + 3 * sigma[:, None, None]) * high
+    original_ps = grid["ps"].copy()
+    grid["ps"] *= np.exp(0.04 * np.sin(phase[0]) * envelope[0])
+    assert np.max(np.abs(grid["ps"] - original_ps)) > 1000
+    u, v, temp = (grid[key].reshape(col.nlev, sph.ngrid) for key in ("u", "v", "T"))
+    pressure = grid["ps"].ravel()
+    effective = State(
+        sph.curl(u, v),
+        sph.divergence(u, v),
+        sph.project(temp),
+        sph.project(np.log(pressure / p_ref)),
+    )
+    effective.vor[:, 0] = effective.div[:, 0] = 0.0
+    u2, v2 = sph.velocity(effective.vor, effective.div)
+    raw = (col.to_tb(u - u2), col.to_tb(v - v2), col.to_tb(temp - sph.synth(effective.temp)))
+    assert all(np.max(np.abs(a)) > 1 for a in raw)
+    np.testing.assert_allclose(effective.pi, b.pi, rtol=0, atol=1e-13)
+    # Negative control: projecting Pa before taking log changes resolved
+    # pressure gradients despite the high-only log-pressure perturbation.
+    wrong_pressure = sph.synth(sph.project(pressure))
+    assert np.min(wrong_pressure) > 1
+    wrong = State(
+        effective.vor.copy(),
+        effective.div.copy(),
+        effective.temp.copy(),
+        sph.project(np.log(wrong_pressure / p_ref)),
+    )
+    assert max(np.max(np.abs(a)) for a in sph.grad(wrong.pi - effective.pi)) > 1e-14
+    return effective, raw, original_ps, wrong, temp @ sph.weight
+
+
+def _custom_center(ref, b, h, eps, k, nm):
+    plus = ref.nonlinear(State.unpack(b.pack() + eps * h.pack(), k, nm))[0]
+    minus = ref.nonlinear(State.unpack(b.pack() - eps * h.pack(), k, nm))[0]
+    return (plus - minus) / (2 * eps), plus, minus
+
+
 @pytest.mark.parametrize("degree,index,power,tau", [(3, 0, 2, 27111.0), (7, 1, 4, 44117.0)])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_custom_constants_as_historical_shifted_independent_fd(degree, index, power, tau, reverse):
+@pytest.mark.parametrize("nonbandlimited", [False, True], ids=["bandlimited", "raw-hybrid"])
+def test_custom_constants_as_historical_shifted_independent_fd(
+    degree, index, power, tau, reverse, nonbandlimited
+):
     physical = _CUSTOM_CONSTANTS[index]
     orientation = -1 if reverse else 1
     s = np.array([0.035, 0.19, 0.49, 0.87])[::orientation]
@@ -345,16 +395,6 @@ def test_custom_constants_as_historical_shifted_independent_fd(degree, index, po
     )
     rp = 2.75e-6
     b = _custom_base(sph, s)
-    ref = HistoricalReference(
-        sph,
-        col,
-        tau=tau,
-        power=power,
-        omega=physical["omega"],
-        cp=physical["cp"],
-        damping=Damping(rv, rd, rt, rp),
-        T_target=b.temp[:, 0],
-    )
     shape = (k, sph.nlat, sph.nlon)
     u, v = sph.velocity(b.vor, b.div)
     grid = dict(
@@ -363,6 +403,21 @@ def test_custom_constants_as_historical_shifted_independent_fd(degree, index, po
         T=sph.synth(b.temp).reshape(shape),
         ps=physical["p_ref"] * np.exp(sph.synth(b.pi).reshape(shape[1:])),
     )
+    raw = None
+    target = b.temp[:, 0]
+    if nonbandlimited:
+        b, raw, original_ps, wrong_base, target = _raw_custom_base(
+            grid, b, sph, col, s, physical["p_ref"]
+        )
+    reference_config = dict(
+        tau=tau,
+        power=power,
+        omega=physical["omega"],
+        cp=physical["cp"],
+        damping=Damping(rv, rd, rt, rp),
+        T_target=target,
+    )
+    ref = HistoricalReference(sph, col, **reference_config, raw_residual=raw)
     assert grid["T"].min() > 0 and grid["ps"].min() > 1
     cfg = dict(
         truncation=degree,
@@ -405,9 +460,8 @@ def test_custom_constants_as_historical_shifted_independent_fd(degree, index, po
             centers = []
             bounds = []
             for eps in _CUSTOM_EPS:
-                plus = ref.nonlinear(State.unpack(b.pack() + eps * h.pack(), k, nm))[0]
-                minus = ref.nonlinear(State.unpack(b.pack() - eps * h.pack(), k, nm))[0]
-                centers.append((plus - minus) / (2 * eps))
+                center, plus, minus = _custom_center(ref, b, h, eps, k, nm)
+                centers.append(center)
                 bounds.append(
                     64
                     * np.finfo(float).eps
@@ -438,6 +492,33 @@ def test_custom_constants_as_historical_shifted_independent_fd(degree, index, po
                 for j, active in enumerate(both):
                     order = np.log2(measured[j][active] / measured[j + 1][active])
                     assert np.all((1.98 < order) & (order < 2.02))
+                if nonbandlimited:
+                    # Both negative controls must be detected with margin:
+                    # (i) discard actual retained high-mode raw fields,
+                    # (ii) project surface Pa before taking its logarithm.
+                    correct = (4 * centers[1] - centers[0]) / 3
+                    budget = _CUSTOM_FLOORS + 1e-7 * _custom_norms(correct, sph, col)
+                    for oracle, base in (
+                        (HistoricalReference(sph, col, **reference_config), b),
+                        (ref, wrong_base),
+                    ):
+                        left, right = (
+                            _custom_center(oracle, base, h, eps, k, nm)[0]
+                            for eps in _CUSTOM_EPS[:2]
+                        )
+                        wrong = (4 * right - left) / 3
+                        assert np.max(_custom_norms(wrong - y, sph, col) / budget) > 100
+        if nonbandlimited:
+            # Remove ONLY the high-m raw log-pressure component; leave all
+            # raw u/v/T and represented log-pressure modes unchanged. This
+            # verifies the actual tangent, not just basic-state readback.
+            model.set_basic_state(
+                **{**grid, "ps": original_ps}, spectral_truncate=False, warn_subtruncation=False
+            )
+            for field, h in directions:
+                y = native[field]
+                err = _custom_norms(model.apply_operator(h.pack()) - y, sph, col)
+                assert np.all(err <= _CUSTOM_FLOORS + 2e-10 * _custom_norms(y, sph, col))
     # Gravity cancels for these flat hydrostatic sigma-pressure equations;
     # p_ref shifts only the uniform log-pressure datum at fixed physical Pa.
     # Changes of either constant alone do not change the physical linear
