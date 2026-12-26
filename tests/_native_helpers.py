@@ -58,41 +58,6 @@ def configure_cmake(cmake: str, src: Path, build: Path, *args: str) -> None:
     assert proc.returncode == 0, f"CMake configure failed:\n{proc.stdout}\n{proc.stderr}"
 
 
-def build_ctest_target_with_cmake(target_name: str, tmp_path: Path) -> Path:
-    """Configure and build a single CTest target in Release mode and return its binary path."""
-    cmake = shutil.which("cmake")
-    assert cmake is not None, (
-        f"cmake is required to build '{target_name}' when prebuilt CTest binaries are absent"
-    )
-    build_dir = tmp_path / "cmake_build"
-    configure_cmake(
-        cmake,
-        REPO_ROOT,
-        build_dir,
-        "-DCMAKE_BUILD_TYPE=Release",
-        "-DBUILD_TESTING=ON",
-    )
-    bld = subprocess.run(
-        [
-            cmake,
-            "--build",
-            str(build_dir),
-            "--config",
-            "Release",
-            "--target",
-            target_name,
-            "--parallel",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert bld.returncode == 0, f"CMake build failed for {target_name}:\n{bld.stdout}\n{bld.stderr}"
-    exe_path = find_ctest_binary(target_name, build_dir=build_dir)
-    assert exe_path is not None, f"Built target '{target_name}' not found under {build_dir}"
-    return exe_path
-
-
 def run_cpp_ctest_target(
     target_name: str,
     source_file: Path,
