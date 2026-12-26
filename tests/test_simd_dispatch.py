@@ -337,6 +337,7 @@ def _audit_elf_isa_isolation(
             "zonal_preconditioner_apply",
             "zonal_preconditioner_build_wavenumber",
             "apply_phase2_tile_impl",
+            "apply_phase4_tile_impl",
             "solve_bicgstab_ex_impl",
         ]
         for kernel in required_avx2_entrypoints:
@@ -350,6 +351,7 @@ def _audit_elf_isa_isolation(
             "zonal_preconditioner_apply",
             "zonal_preconditioner_build_wavenumber",
             "apply_phase2_tile_impl",
+            "apply_phase4_tile_impl",
             "solve_bicgstab_ex_impl",
         ):
             matches = [counts for fn, counts in avx2_kernel_stats.items() if kernel in fn]

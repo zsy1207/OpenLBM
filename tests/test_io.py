@@ -6461,3 +6461,141 @@ def test_singleton_valid_time_and_cf_time_coords_netcdf_and_xarray(
         )
         forcing = ref.read_forcing_xarray(ds_forcing)
         np.testing.assert_allclose(forcing["forcing_T"], q_ref)
+
+
+def test_cli_convert_grib2_warnings_and_silent_default_legacy(tmp_io_dir: Path) -> None:
+    """CLI convert to GRIB2 stays silent for default legacy files and warns on non-default or malformed metadata."""
+    import warnings
+
+    import netCDF4
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+    from openlbm.cli import main as cli_main
+
+    legacy_base = {
+        "truncation": 3,
+        "nlev": 2,
+        "sigma": np.array([0.8, 0.2], dtype=np.float64),
+        "vertical_scheme": VerticalScheme.LEGACY_MIDPOINT,
+        "hdiff_momentum_mode": HdiffMomentumMode.LEGACY,
+    }
+
+    # 1. Default legacy NetCDF4 export (including descending midpoint sigma_half) converts silently
+    with DryLBM(**legacy_base) as std_legacy:
+        nc_std = tmp_io_dir / "cli_std_legacy.nc"
+        std_legacy.to_netcdf(nc_std)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rc = cli_main(["convert", str(nc_std), str(tmp_io_dir / "cli_std_legacy.grib2")])
+    assert rc == 0
+    assert not caught, f"Unexpected warnings converting default legacy NetCDF to GRIB2: {caught}"
+
+    # Descending midpoint sigma_half (bottom-to-top [1.0, 0.5, 0.0]) must also stay silent
+    nc_desc_mid = tmp_io_dir / "cli_std_legacy_desc_sh.nc"
+    nc_desc_mid.write_bytes(nc_std.read_bytes())
+    with netCDF4.Dataset(str(nc_desc_mid), "a") as ds_nc:
+        ds_nc.variables["sigma_half"][:] = np.array([1.0, 0.5, 0.0], dtype=np.float64)
+    with warnings.catch_warnings(record=True) as caught_desc:
+        warnings.simplefilter("always")
+        rc = cli_main(["convert", str(nc_desc_mid), str(tmp_io_dir / "cli_std_legacy_desc.grib2")])
+    assert rc == 0
+    assert not caught_desc, f"Unexpected warnings for descending midpoint sigma_half: {caught_desc}"
+
+    # 2. Each non-default model setting emits the GRIB2 configuration warning on CLI convert
+    non_default_cases = [
+        ("vscheme", {"vertical_scheme": VerticalScheme.SIMMONS_BURRIDGE}),
+        ("sigma_half", {"sigma_half": np.array([1.0, 0.55, 0.0], dtype=np.float64)}),
+        ("hdiff_mode", {"hdiff_momentum_mode": HdiffMomentumMode.SHIFTED}),
+        ("preset", {"damping_preset": "experimental_weak_ft"}),
+        ("hdiff_order", {"hdiff_order": 4}),
+        ("hdiff_efold", {"hdiff_efold_sec": 43200.0}),
+        ("pi_damping", {"pi_damping": 1e-6}),
+        ("custom_prof", {"rayleigh_vor": np.array([5e-5, 1e-5], dtype=np.float64)}),
+    ]
+    for label, overrides in non_default_cases:
+        cfg = {**legacy_base, **overrides}
+        nc_case = tmp_io_dir / f"cli_nondefault_{label}.nc"
+        grb_case = tmp_io_dir / f"cli_nondefault_{label}.grib2"
+        with DryLBM(**cfg) as model:
+            model.to_netcdf(nc_case)
+        with pytest.warns(UserWarning, match="GRIB2 output does not store"):
+            rc = cli_main(["convert", str(nc_case), str(grb_case)])
+        assert rc == 0
+
+    # 3. Malformed or non-finite numeric attributes are conservatively treated as non-default
+    malformed_attrs: list[tuple[str, str, object]] = [
+        ("hdiff_order_str", "hdiff_order", "not_an_int"),
+        ("hdiff_order_float", "hdiff_order", 2.5),
+        ("hdiff_efold_str", "hdiff_efold_sec", "not_a_float"),
+        ("hdiff_efold_nan", "hdiff_efold_sec", float("nan")),
+        ("hdiff_efold_inf", "hdiff_efold_sec", float("inf")),
+        ("pi_damping_str", "pi_damping", "bad"),
+        ("pi_damping_nan", "pi_damping", float("nan")),
+    ]
+    for label, attr_name, bad_val in malformed_attrs:
+        nc_bad = tmp_io_dir / f"cli_malformed_{label}.nc"
+        grb_bad = tmp_io_dir / f"cli_malformed_{label}.grib2"
+        nc_bad.write_bytes(nc_std.read_bytes())
+        with netCDF4.Dataset(str(nc_bad), "a") as ds_nc:
+            ds_nc.setncattr(attr_name, bad_val)
+        with pytest.warns(UserWarning, match="GRIB2 output does not store"):
+            rc = cli_main(["convert", str(nc_bad), str(grb_bad)])
+        assert rc == 0
+
+
+def test_check_grib_nonroundtrippable_config_edge_cases() -> None:
+    """Shared GRIB2 config helper handles descending sigma_half, malformed values, and shape mismatches."""
+    from openlbm.model import _check_grib_nonroundtrippable_config
+
+    sigma = np.array([0.8, 0.2], dtype=np.float64)
+
+    # Default legacy config with descending midpoint sigma_half -> all flags False
+    flags_default = _check_grib_nonroundtrippable_config(
+        vertical_scheme="legacy_midpoint",
+        hdiff_momentum_mode="legacy",
+        sigma=sigma,
+        sigma_half=np.array([1.0, 0.5, 0.0], dtype=np.float64),
+        damping_preset="default",
+        hdiff_order=2,
+        hdiff_efold_sec=86400.0,
+        pi_damping=0.0,
+    )
+    assert not any(flags_default.values())
+
+    # Descending non-midpoint sigma_half -> flagged
+    flags_non_mid = _check_grib_nonroundtrippable_config(
+        sigma=sigma,
+        sigma_half=np.array([1.0, 0.6, 0.0], dtype=np.float64),
+    )
+    assert flags_non_mid["has_non_midpoint_interfaces"]
+
+    # Mismatched sigma_half shape -> flagged instead of raising
+    flags_bad_sh = _check_grib_nonroundtrippable_config(
+        sigma=sigma,
+        sigma_half=np.array([0.0, 1.0], dtype=np.float64),
+    )
+    assert flags_bad_sh["has_non_midpoint_interfaces"]
+
+    # Mismatched damping_profiles shape -> flagged instead of raising
+    flags_bad_prof = _check_grib_nonroundtrippable_config(
+        sigma=sigma,
+        damping_profiles={"rayleigh_vor": np.array([1e-5, 2e-5, 3e-5], dtype=np.float64)},
+    )
+    assert flags_bad_prof["has_custom_damping_profiles"]
+
+    # Explicit has_custom_damping_profiles=False takes precedence over raw profiles
+    flags_override = _check_grib_nonroundtrippable_config(
+        sigma=sigma,
+        damping_profiles={"rayleigh_vor": np.array([1e-5, 2e-5, 3e-5], dtype=np.float64)},
+        has_custom_damping_profiles=False,
+    )
+    assert not flags_override["has_custom_damping_profiles"]
+
+    # Non-parseable / non-finite numeric values -> conservatively flagged
+    flags_malformed = _check_grib_nonroundtrippable_config(
+        hdiff_order="abc",
+        hdiff_efold_sec=float("nan"),
+        pi_damping=float("inf"),
+    )
+    assert flags_malformed["is_non_default_hdiff_order"]
+    assert flags_malformed["is_non_default_hdiff_efold"]
+    assert flags_malformed["is_non_default_pi_damping"]

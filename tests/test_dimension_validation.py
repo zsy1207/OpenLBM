@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import ctypes
-import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
-from _native_helpers import find_ctest_binary, run_native_binary
+from _native_helpers import run_cpp_ctest_target
 from openlbm import DryLBM
-from openlbm.core import OpenLBMConfig, find_library, get_lib
+from openlbm.core import OpenLBMConfig, get_lib
 from openlbm.model import MAX_NLAT, MAX_NLEV, MAX_NLON, MAX_TRUNCATION
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -119,48 +117,11 @@ def test_from_netcdf_rejects_crafted_overflow_dimensions(tmp_path: Path) -> None
 
 def test_cpp_grid_validation_unit_suite(tmp_path: Path, session_cmake_build: object) -> None:
     """Execute the standalone C++ unit test suite for Grid/C ABI validation."""
-    prebuilt = find_ctest_binary("cpp_grid_validation_test")
-    if prebuilt is not None:
-        run = run_native_binary(prebuilt)
-        assert run.returncode == 0, (
-            f"Prebuilt C++ test failed ({prebuilt}):\n{run.stdout}\n{run.stderr}"
-        )
-        assert "All C++ grid dimension validation tests passed." in run.stdout
-        return
-
-    if sys.platform == "win32":
-        out_bin = session_cmake_build.build_ctest_target("cpp_grid_validation_test")  # type: ignore[attr-defined]
-        run = run_native_binary(out_bin)
-        assert run.returncode == 0, f"C++ test failed:\n{run.stdout}\n{run.stderr}"
-        assert "All C++ grid dimension validation tests passed." in run.stdout
-        return
-
-    cxx = shutil.which("g++")
-    if cxx is None:
-        pytest.skip("g++ not available")
-
-    test_src = REPO_ROOT / "tests" / "cpp_grid_validation_test.cpp"
-    lib_dir = find_library().resolve().parent
-    out_bin = tmp_path / "cpp_grid_validation_test"
-
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(test_src),
-        f"-L{lib_dir}",
-        f"-Wl,-rpath,{lib_dir}",
-        "-lopenlbm",
-        "-o",
-        str(out_bin),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, f"C++ test compile failed:\n{comp.stderr}"
-
-    run = run_native_binary(out_bin)
-    assert run.returncode == 0, f"C++ test failed:\n{run.stdout}\n{run.stderr}"
-    assert "All C++ grid dimension validation tests passed." in run.stdout
+    run_cpp_ctest_target(
+        "cpp_grid_validation_test",
+        REPO_ROOT / "tests" / "cpp_grid_validation_test.cpp",
+        "All C++ grid dimension validation tests passed.",
+        tmp_path,
+        session_cmake_build,
+        extra_compile_flags=("-O2",),
+    )
