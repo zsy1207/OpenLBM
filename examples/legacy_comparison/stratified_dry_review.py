@@ -19,7 +19,7 @@ ABS = ("reference_rms", "reference_linf", "estimate_rms", "rmse", "absolute_linf
 REL = ("relative_l2", "normalized_linf", "anomaly_correlation")
 SPREAD = ("reference_anomaly_rms", "estimate_anomaly_rms")
 REQUIRED = {*AXES, *ABS, *REL, "units", "correlation_defined"}
-LIMITS = {
+LIMITS_V1 = {
     "units",
     "weak_reference_rms_at_most",
     "weak_reference_anomaly_rms_at_most",
@@ -29,6 +29,9 @@ LIMITS = {
     "normalized_linf_at_most",
     "correlation_at_least",
 }
+LIMITS_V2 = LIMITS_V1 | {"weak_reference_linf_at_most"}
+DESIGNS = {"dry-strata-design-1": LIMITS_V1, "dry-strata-design-2": LIMITS_V2}
+
 SCOPE = (
     "Numerical reporting for this CSV only; not independent old-run verification, "
     "scientific equivalence, or release approval."
@@ -65,7 +68,10 @@ def number(v):
 def design_check(d):
     keys = {"schema", "case", "days", "sigma", "rationale", "reference_ledger_sha256", "limits"}
     need(
-        isinstance(d, dict) and set(d) == keys and d["schema"] == "dry-strata-design-1",
+        isinstance(d, dict)
+        and set(d) == keys
+        and isinstance(d["schema"], str)
+        and d["schema"] in DESIGNS,
         "invalid design schema",
     )
     case, days, levels = d["case"], d["days"], d["sigma"]
@@ -101,13 +107,14 @@ def design_check(d):
         isinstance(d["limits"], dict) and set(d["limits"]) == set(FIELDS),
         "incomplete per-field limits",
     )
+    allowed = DESIGNS[d["schema"]]
     for key, units in FIELDS.items():
         p = d["limits"][key]
         need(
-            isinstance(p, dict) and set(p) == LIMITS and p["units"] == units,
+            isinstance(p, dict) and set(p) == allowed and p["units"] == units,
             "incomplete limits or wrong SI units",
         )
-        for name in LIMITS - {"units"}:
+        for name in allowed - {"units"}:
             n = number(p[name])
             need((-1 <= n <= 1) if name == "correlation_at_least" else n >= 0, f"invalid {name}")
 
@@ -214,16 +221,25 @@ def parse_row(raw):
     return (field, region, time, level, weight), m
 
 
+def weak_peak(m, p, weak_rms):
+    """V1 retains its recorded RMS coupling. V2 preregisters an independent peak."""
+    if "weak_reference_linf_at_most" not in p:
+        return weak_rms
+    return m["reference_linf"] <= p["weak_reference_linf_at_most"]
+
+
 def verdict(m, p):
     failed = []
     for k in ("rmse", "absolute_linf"):
         if m[k] > p[k + "_at_most"]:
             failed.append(k)
     weak = m["reference_rms"] <= p["weak_reference_rms_at_most"]
-    if not weak:
-        for k in ("relative_l2", "normalized_linf"):
-            if m[k] is None or m[k] > p[k + "_at_most"]:
-                failed.append(k)
+    if not weak and (m["relative_l2"] is None or m["relative_l2"] > p["relative_l2_at_most"]):
+        failed.append("relative_l2")
+    if not weak_peak(m, p, weak) and (
+        m["normalized_linf"] is None or m["normalized_linf"] > p["normalized_linf_at_most"]
+    ):
+        failed.append("normalized_linf")
     sr, se = (m[k] for k in SPREAD)
     if m["absolute_linf"] == 0:
         classification = "exactly_identical"
@@ -260,6 +276,8 @@ def audit(csv_bytes, d):
     unavailable = []
     reasons = {}
     counts = dict(weak=0, strong=0)
+    peak_counts = dict(weak=0, strong=0)
+    v2 = d["schema"] == "dry-strata-design-2"
     screened = {}
     for raw in reader:
         need(None not in raw and all(v is not None for v in raw.values()), "invalid CSV row width")
@@ -289,7 +307,10 @@ def audit(csv_bytes, d):
             if old is None or rank < old[0]:
                 g["worst"][name] = (rank, dict(**coord, **m))
         if d["limits"] is not None:
-            weak, reason, why = verdict(m, d["limits"][field])
+            policy = d["limits"][field]
+            weak, reason, why = verdict(m, policy)
+            peak_weak = weak_peak(m, policy, weak)
+            peak_counts["weak" if peak_weak else "strong"] += 1
             counts["weak" if weak else "strong"] += 1
             reasons[reason] = reasons.get(reason, 0) + 1
             if reason == "scale_unavailable":
@@ -304,6 +325,7 @@ def audit(csv_bytes, d):
                         **coord,
                         units=FIELDS[field],
                         weak=weak,
+                        **({"weak_reference_linf": peak_weak} if v2 else {}),
                         correlation_rule=reason,
                         failed=why,
                         **m,
@@ -335,8 +357,8 @@ def audit(csv_bytes, d):
             else ("needs_centered_scale_review" if unavailable else "limits_met")
         )
     )
-    return dict(
-        schema="dry-strata-report-1",
+    report = dict(
+        schema="dry-strata-report-2" if v2 else "dry-strata-report-1",
         case=d["case"],
         scope=SCOPE,
         status=status,
@@ -356,6 +378,14 @@ def audit(csv_bytes, d):
         correlation_rule_counts=reasons if d["limits"] is not None else None,
         needs_centered_scale_review=unavailable,
     )
+    if v2:
+        report.update(
+            design_schema=d["schema"],
+            relative_l2_weakness_policy="reference_rms",
+            normalized_linf_weakness_policy="reference_linf",
+            peak_classified_counts=peak_counts if d["limits"] is not None else None,
+        )
+    return report
 
 
 def bind(d, run, csv_sha):

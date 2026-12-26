@@ -472,3 +472,150 @@ def test_exact_error_cannot_have_legacy_negative_correlation(rows):
     )
     with pytest.raises(ValueError, match="identical fields"):
         REVIEW.audit(table(rows), design())
+
+
+def design_v2(*, limits=True):
+    d = design(limits=limits)
+    d["schema"] = "dry-strata-design-2"
+    if limits:
+        for p in d["limits"].values():
+            p["weak_reference_linf_at_most"] = 0.01
+    return d
+
+
+def test_v2_peak_not_waived_by_weak_area_rms():
+    # A genuinely localized artificial response: both reference and estimate
+    # share this one nonzero cell. Compute all strata from actual arrays and
+    # weights, not synthetic metric ratios pasted into a CSV.
+    ny, nx = 16, 32
+    mu, w = np.polynomial.legendre.leggauss(ny)
+    lat = np.rad2deg(np.arcsin(mu))[::-1]
+    lon = np.arange(nx) * 360.0 / nx
+    sc = np.array([35, 36])
+    old = dict(
+        lat_north_to_south=lat,
+        lon=lon,
+        gaussian_weights=w[::-1],
+        sigma=np.array([0.75, 0.25]),
+        sigma_half=np.array([1.0, 0.5, 0.0]),
+        time_midpoint_seconds=np.array([0.5, 1.5]) * 86400.0,
+        day_sample_count=sc,
+        day_duration_seconds=sc * 2400,
+    )
+    for key in METRICS.PRIMARY:
+        old[key] = np.zeros((2, ny, nx) if key == "ps_Pa" else (2, 2, ny, nx))
+    j = np.flatnonzero((lat >= 20) & (lat <= 45))[0]
+    i = np.flatnonzero((lon >= 105) & (lon <= 145))[0]
+    old["T"][0, 1, j, i] = 0.02
+    new = {k: a.copy() for k, a in old.items()}
+    new["T"][0, 1, j, i] += 0.00002
+    data = table(METRICS.metrics_rows(old, new))
+    # Explicit illustration only; these are not default or approved limits.
+    v1 = design()
+    v2 = design_v2()
+    for d in (v1, v2):
+        for p in d["limits"].values():
+            p.update(
+                rmse_at_most=1e-5,
+                absolute_linf_at_most=1e-4,
+                relative_l2_at_most=1e-5,
+                normalized_linf_at_most=1e-4,
+                weak_reference_rms_at_most=0.01,
+                weak_reference_anomaly_rms_at_most=0.01,
+                correlation_at_least=0.999999,
+            )
+    a = REVIEW.audit(data, v1)
+    b = REVIEW.audit(data, v2)
+    assert a["schema"] == "dry-strata-report-1" and a["status"] == "limits_met"
+    assert "peak_classified_counts" not in a
+    assert b["schema"] == "dry-strata-report-2" and b["status"] == "limits_not_met"
+    row = next(
+        r
+        for r in b["failed_strata"]
+        if r["field"] == "T" and r["region"] == "global" and r["time"] == "1" and r["level"] == 0.25
+    )
+    assert row["weak"] and row["weak_reference_linf"] is False
+    assert row["failed"] == ["normalized_linf"] and row["normalized_linf"] == pytest.approx(0.001)
+    assert b["relative_l2_weakness_policy"] == "reference_rms"
+    assert b["normalized_linf_weakness_policy"] == "reference_linf"
+    assert sum(b["peak_classified_counts"].values()) == b["expected_strata"]
+    # Exactly at a preregistered peak floor, the peak is weak; slightly
+    # below, it is strong. No inferred floor or modification of v1.
+    v2["limits"]["T"]["weak_reference_linf_at_most"] = 0.02
+    c = REVIEW.audit(data, v2)
+    assert c["status"] == "limits_met"
+    v2["limits"]["T"]["weak_reference_linf_at_most"] = float(np.nextafter(0.02, 0.0))
+    assert REVIEW.audit(data, v2)["status"] == "limits_not_met"
+
+
+def test_v2_can_explicitly_distinguish_peak_and_rms():
+    r = np.ones(4)
+    x = r + 2e-5
+    values = METRICS.primary_metrics(r, x, np.ones(4))
+    policy = {
+        **design_v2()["limits"]["T"],
+        "weak_reference_rms_at_most": 0.5,
+        "weak_reference_linf_at_most": 2.0,
+        "relative_l2_at_most": 1e-5,
+        "normalized_linf_at_most": 1e-5,
+    }
+    # This is an explicit second threshold, not an automatic conversion of
+    # a frozen v1 design. RMS remains strong, while peak is weak.
+    weak, reason, failed = REVIEW.verdict(values, policy)
+    assert not weak and REVIEW.weak_peak(values, policy, weak)
+    assert reason == "weak_reference_variation" and failed == ["relative_l2"]
+    del policy["weak_reference_linf_at_most"]
+    assert REVIEW.verdict(values, policy)[2] == ["relative_l2", "normalized_linf"]
+    # Exact zero and high-mean low-variability collapse remain as before.
+    p = design_v2()["limits"]["T"]
+    z = METRICS.primary_metrics(np.zeros(4), np.zeros(4), np.ones(4))
+    assert REVIEW.verdict(z, p) == (True, "exactly_identical", [])
+    r = np.array([1.0, 1.0 + 1e-9])
+    y = np.ones(2)
+    v = METRICS.primary_metrics(r, y, np.ones(2))
+    assert REVIEW.verdict(v, p)[2] == ["estimate_anomaly_collapsed"]
+
+
+@pytest.mark.parametrize("issue", ["missing", "v1-extra", "negative", "bool", "nan", "unit"])
+def test_v2_requires_explicit_valid_peak_floor(issue):
+    d = design_v2()
+    p = d["limits"]["T"]
+    if issue == "missing":
+        del p["weak_reference_linf_at_most"]
+    if issue == "v1-extra":
+        d["schema"] = "dry-strata-design-1"
+    if issue == "negative":
+        p["weak_reference_linf_at_most"] = -0.01
+    if issue == "bool":
+        p["weak_reference_linf_at_most"] = True
+    if issue == "nan":
+        p["weak_reference_linf_at_most"] = float("nan")
+    if issue == "unit":
+        p["units"] = "Pa"
+    with pytest.raises(ValueError):
+        REVIEW.design_check(d)
+
+
+def test_v2_diagnostics_and_old_csv_remain_explicit(rows):
+    data = table(rows)
+    a = REVIEW.audit(data, design_v2(limits=False))
+    assert a["schema"] == "dry-strata-report-2" and a["status"] == "diagnostic_only"
+    assert a["classified_counts"] is None and a["peak_classified_counts"] is None
+    # Older CSVs do not contain the centered scales. All permissive synthetic
+    # absolute/relative limits still must not turn this into a formal pass.
+    fields = tuple(k for k in METRICS.CSV_FIELDS if k not in REVIEW.SPREAD)
+    stream = io.StringIO()
+    w = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+    w.writeheader()
+    w.writerows(rows)
+    d = design_v2()
+    for p in d["limits"].values():
+        p.update(
+            rmse_at_most=1.0,
+            absolute_linf_at_most=1.0,
+            relative_l2_at_most=100.0,
+            normalized_linf_at_most=100.0,
+            correlation_at_least=-1.0,
+        )
+    b = REVIEW.audit(stream.getvalue().encode(), d)
+    assert b["status"] == "needs_centered_scale_review" and b["needs_centered_scale_review"]
