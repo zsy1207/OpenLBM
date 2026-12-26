@@ -512,7 +512,7 @@ public:
                 const std::size_t back_bytes = slabs_.back().bytes;
                 const std::size_t remaining =
                     (col_ptrs_.size() >= back_cols) ? (col_ptrs_.size() - back_cols) : 0;
-                if (remaining == 0 && col_ptrs_.size() > new_max_sz) {
+                if (remaining == 0) {
                     // Single remaining slab exceeds new_max: release it so slabs don't stay
                     // oversized.
                     clear_slabs();

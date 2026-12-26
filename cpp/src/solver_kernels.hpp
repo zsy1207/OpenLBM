@@ -49,7 +49,6 @@ struct BicgstabKernelResult {
 
 namespace openlbm::kernels::baseline {
 
-double dot_impl(const double* a, const double* b, std::size_t n) noexcept;
 double norm2_impl(const double* a, std::size_t n) noexcept;
 void axpy_impl(double alpha, const double* x, double* y, std::size_t n) noexcept;
 void scale_vec_impl(const double* in, const double* weights, double* out, std::size_t n,
@@ -68,7 +67,6 @@ detail::BicgstabKernelResult solve_bicgstab_ex_impl(const detail::BicgstabKernel
 #if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
 namespace openlbm::kernels::avx2 {
 
-double dot_impl(const double* a, const double* b, std::size_t n) noexcept;
 double norm2_impl(const double* a, std::size_t n) noexcept;
 void axpy_impl(double alpha, const double* x, double* y, std::size_t n) noexcept;
 void scale_vec_impl(const double* in, const double* weights, double* out, std::size_t n,
@@ -86,13 +84,6 @@ detail::BicgstabKernelResult solve_bicgstab_ex_impl(const detail::BicgstabKernel
 #endif
 
 namespace openlbm::detail {
-
-inline double dispatch_dot(const double* a, const double* b, std::size_t n) noexcept {
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (use_avx2_fma()) return kernels::avx2::dot_impl(a, b, n);
-#endif
-    return kernels::baseline::dot_impl(a, b, n);
-}
 
 inline double dispatch_norm2(const double* a, std::size_t n) noexcept {
 #if defined(OPENLBM_ENABLE_AVX2_DISPATCH)

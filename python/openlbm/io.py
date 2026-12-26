@@ -299,16 +299,6 @@ def _validate_numeric_dtype(obj: Any, *, name: str) -> int:
     return element_bytes
 
 
-def _checked_float64_bytes(
-    shape: tuple[int, ...],
-    *,
-    name: str,
-    max_bytes: int | None,
-) -> int:
-    """Compute float64 byte size of ``shape`` using overflow-safe Python int arithmetic."""
-    return _checked_var_bytes(None, shape, name=name, max_bytes=max_bytes)
-
-
 def _checked_var_bytes(
     obj: Any,
     shape: tuple[int, ...],
@@ -1839,26 +1829,6 @@ def _vertical_type_of_field(
         ):
             return f"{vdim} ({_OTHER_DIMENSION} '{sigma_name}')"
     return _detect_cf_vertical_coord_type(get_attrs(sigma)) if own is None else None
-
-
-def _extract_coord_aliases(
-    container: Mapping[str, Any],
-    extractor: Callable[[Any], Any],
-    *,
-    before_extract: Callable[[str, Any], None] | None = None,
-) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
-    """Extract ``(sigma, lat, lon)`` from a container using standard coordinate aliases."""
-    found: dict[str, np.ndarray | None] = {}
-    for key, aliases in _COORD_ALIASES.items():
-        found[key] = None
-        for cname in aliases:
-            if cname in container:
-                item = container[cname]
-                if before_extract is not None:
-                    before_extract(cname, item)
-                found[key] = _validate_1d_coord(_unmask_float64(extractor(item)), cname)
-                break
-    return found["sigma"], found["lat"], found["lon"]
 
 
 def _io_coordinate_info(
