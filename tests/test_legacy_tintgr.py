@@ -243,6 +243,45 @@ def test_daily_weighting_and_pa(native):
     np.testing.assert_array_equal(second.ps_Pa, continued.ps_Pa)
 
 
+@pytest.mark.parametrize("kind", ["readonly-strided", "mixed-broadcast", "integer"])
+def test_historical_ke_keeps_wind_buffers_and_promotion(native, monkeypatch, kind):
+    """An overridden wind diagnostic can return borrowed, read-only, or mixed arrays."""
+    step = _stepper(native, ke=True)
+    shape = (native.nlev, native.nlat, native.nlon)
+    u = np.linspace(-3.25, 2.125, np.prod(shape)).reshape(shape)
+    if kind == "readonly-strided":
+        # Two overlapping, non-contiguous views of one caller-owned buffer.
+        data = np.full((*shape[:-1], 2 * shape[-1]), -13.0)
+        data[..., ::2] = u
+        u = data[..., ::2]
+        v = u[..., ::-1]
+        u.setflags(write=False)
+        v.setflags(write=False)
+    elif kind == "mixed-broadcast":
+        u = u.astype(np.float32)
+        v = u[:, :1, :].astype(np.float64) + np.float64(0.123456789)
+    else:
+        u = (u * 7).astype(np.int16)
+        v = u[..., ::-1]
+    expected = 0.5 * (u * u + v * v)
+    before_u, before_v = u.copy(), v.copy()
+    analyze = native.grid_to_spec_3d
+    kept = []
+
+    def checked_ke(grid):
+        assert grid.dtype == expected.dtype
+        np.testing.assert_array_equal(grid, expected)
+        kept.append(True)
+        return analyze(grid)
+
+    monkeypatch.setattr(native, "vordiv_to_uv", lambda *_: (u, v))
+    monkeypatch.setattr(native, "grid_to_spec_3d", checked_ke)
+    step.advance(step.start())
+    assert kept == [True]
+    np.testing.assert_array_equal(u, before_u)
+    np.testing.assert_array_equal(v, before_v)
+
+
 def test_separate_dry_mechanism_and_config_guard(native):
     ke = _stepper(native, ke=True, vd=False)
     lin = _stepper(native, ke=False, vd=False)

@@ -491,8 +491,15 @@ class LegacyTintgrDry:
             tendency = total.reshape(x.shape)
             if self._KE:
                 u, v = self._model.vordiv_to_uv(x[:K], x[K : 2 * K])
-                ke = 0.5 * (u * u + v * v)
-                tendency[K : 2 * K] -= self._lap * self._model.grid_to_spec_3d(ke)
+                # Rebind, never mutate, wind diagnostics: providers may return
+                # read-only or overlapping views. Drop the work grids before
+                # allocating the historical midpoint workspace.
+                u = u * u
+                v = v * v
+                speed_squared = u + v
+                del u, v
+                tendency[K : 2 * K] -= self._lap * self._model.grid_to_spec_3d(0.5 * speed_squared)
+                del speed_squared
             if not np.isfinite(total).all() or np.any(tendency[: 2 * K, 0] != 0.0):
                 raise ValueError("invalid dry historical tendency")
             next_state = self._time.advance(state, total)
