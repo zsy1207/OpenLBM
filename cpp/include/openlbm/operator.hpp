@@ -174,6 +174,10 @@ public:
      * tables, gw_mat_/imex_*, persistent/transient workspaces or peak build/apply/transform/
      * preconditioner scratch (ws_, precond_ws_pool_, TeamScratchLease), or transient
      * transactional rebuild candidates.
+     *
+     * Callers must serialize budget updates with one another and with basic-state
+     * mutation. A concurrent preconditioner application uses one complete immutable table
+     * snapshot; a cold update is serialized with the first lazy publication.
      */
     OPENLBM_API void set_precond_max_bytes(std::size_t max_bytes);
 

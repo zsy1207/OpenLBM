@@ -730,28 +730,22 @@ void LinearOperator::set_basic_state_impl(const BasicState& bs, bool steady_capa
 
 void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
     const std::size_t resolved = (max_bytes == 0) ? Config::kDefaultPrecondMaxBytes : max_bytes;
-    if (resolved == cfg_.precond_max_bytes) {
-        return;
-    }
-    if (!bs_ || bs_->is_rest || !has_steady_preconditioner()) {
-        cfg_.precond_max_bytes = resolved;
-        return;
-    }
-
-    bool is_warm = false;
     int old_cutoff = -1;
     std::shared_ptr<const detail::ZonalPreconditioner> current_zonal;
     {
         std::lock_guard<std::mutex> lock(btd_mutex_);
-        is_warm = (btd_table_ != nullptr);
+        if (resolved == cfg_.precond_max_bytes) {
+            return;
+        }
+        if (!bs_ || bs_->is_rest || !has_steady_preconditioner() || !btd_table_) {
+            // Commit a cold budget under the same lock that guards the first lazy
+            // build. Otherwise a reader can publish old-budget tables between the
+            // cold-state check and the configuration write, losing this update.
+            cfg_.precond_max_bytes = resolved;
+            return;
+        }
         current_zonal = zonal_precond_;
         old_cutoff = current_zonal ? current_zonal->schur_cutoff() : -1;
-    }
-    if (!is_warm) {
-        // Preconditioner tables have not been built yet: store the resolved budget without
-        // allocating so it takes effect on the first apply_preconditioner() call.
-        cfg_.precond_max_bytes = resolved;
-        return;
     }
 
     const int T = grid_.T;
@@ -759,6 +753,7 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
         (T >= 1) ? detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff_, resolved)
                  : -1;
     if (new_cutoff == old_cutoff) {
+        std::lock_guard<std::mutex> lock(btd_mutex_);
         cfg_.precond_max_bytes = resolved;
         return;
     }
