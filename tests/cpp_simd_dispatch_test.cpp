@@ -1,8 +1,11 @@
+#include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <iostream>
 #include <vector>
 
+#include "openlbm/c_api.hpp"
 #include "openlbm/operator.hpp"
 #include "openlbm/solver.hpp"
 #include "openlbm/spectral.hpp"
@@ -24,6 +27,31 @@ void check(bool cond, const char* expr, int line) {
 }
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
+
+bool equals_ignore_case(const char* a, const char* b) noexcept {
+    while (*a != '\0' && *b != '\0') {
+        const unsigned char ca = static_cast<unsigned char>(*a++);
+        const unsigned char cb = static_cast<unsigned char>(*b++);
+        if (std::tolower(ca) != std::tolower(cb)) {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+bool env_requests_avx2_fma_analysis_panels() noexcept {
+    const char* env_val = nullptr;
+#if defined(_MSC_VER)
+    char env_buf[64] = {};
+    std::size_t env_len = 0;
+    if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OPENLBM_SIMD") == 0 && env_len > 1) {
+        env_val = env_buf;
+    }
+#else
+    env_val = std::getenv("OPENLBM_SIMD");
+#endif
+    return env_val != nullptr && equals_ignore_case(env_val, "avx2-fma-panels");
+}
 
 double rel_l2_diff(const std::vector<double>& a, const std::vector<double>& b) {
     double diff_sq = 0.0;
@@ -166,6 +194,11 @@ DispatchRunResult run_workload() {
 } // namespace
 
 int main() {
+    const bool env_requests_panels = env_requests_avx2_fma_analysis_panels();
+    if (!env_requests_panels) {
+        CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
+    }
+
     DispatchRunResult default_res = run_workload();
     CHECK(default_res.gmres_info.pinned_converged == 1);
     CHECK(default_res.gmres_info.pinned_rel_residual <= 1e-10);
@@ -266,7 +299,9 @@ int main() {
 
     // Exercise both runtime-dispatched AVX2+FMA (when supported) and forced SSE2 baseline
     // in the same process and verify numerical parity across every hot kernel.
-    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+    const bool expected_initial_panels = env_requests_panels && openlbm::detail::use_avx2_fma();
+    CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == expected_initial_panels);
+    CHECK(openlbm_avx2_analysis_panels_enabled() == (expected_initial_panels ? 1 : 0));
     openlbm::detail::set_force_baseline_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma());
     CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
@@ -301,7 +336,8 @@ int main() {
     CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == openlbm::detail::use_avx2_fma());
     DispatchRunResult panels_res = run_workload();
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
-    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+    CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == expected_initial_panels);
+    CHECK(openlbm_avx2_analysis_panels_enabled() == (expected_initial_panels ? 1 : 0));
 
     CHECK(panels_res.gmres_info.pinned_converged == 1);
     CHECK(panels_res.gmres_info.pinned_rel_residual <= 1e-10);
