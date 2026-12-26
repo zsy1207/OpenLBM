@@ -354,3 +354,69 @@ def test_unrepresentable_absolute_pressure_and_fractional_clock_fail_closed():
     with pytest.raises(ValueError, match="clock"):
         stepper.sample_clock(replace(ready, nominal_step=0.5), total_days=1)
     np.testing.assert_array_equal(start.current_spec, 0.0)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_packed_modal_chunks_independent_full_coupled_system(reverse):
+    # T23 has 576 real packed modes and traverses the internal chunk boundary.
+    # A degree appears throughout the m-major storage; do not infer a factor
+    # from contiguous chunk index. Both orientations and every real coefficient
+    # exercise distinct pivots/damping and the independent full coupled solve.
+    t, k, delta = 23, 3, 1200
+    split = _make_split(t, k, reverse=reverse)
+    stepper = _toy(t, k, delta, split)
+    nm = stepper.nmodes
+    scales = np.r_[np.full(2 * k, 1e-6), np.ones(k), 1e-3]
+    rng = np.random.default_rng(1729)
+    state = stepper.start((rng.normal(size=(3 * k + 1, nm)) * scales[:, None]).ravel())
+    assert stepper.factor_bytes == 3 * (t + 1) * (k * k + k) * 8
+    for dt in (delta / 4, delta / 2, delta, delta):
+        force = rng.normal(size=(3 * k + 1, nm)) * scales[:, None] * 1e-5
+        previous = state.previous_spec.reshape(3 * k + 1, nm).copy()
+        current = state.current_spec.reshape(previous.shape).copy()
+        next_state = stepper.advance(state, force.ravel())
+        expected = np.column_stack(
+            [
+                _dense(previous[:, i], current[:, i], force[:, i], dt, n, split)
+                for i, n in enumerate(_mode_degree(t))
+            ]
+        )
+        np.testing.assert_allclose(
+            next_state.current_spec.reshape(previous.shape) / scales[:, None],
+            expected / scales[:, None],
+            rtol=2e-12,
+            atol=2e-13,
+        )
+        np.testing.assert_array_equal(state.previous_spec.reshape(previous.shape), previous)
+        np.testing.assert_array_equal(state.current_spec.reshape(previous.shape), current)
+        state = next_state
+
+
+def test_packed_modal_chunks_concurrent_local_scratch():
+    from concurrent.futures import ThreadPoolExecutor
+
+    t, k = 23, 3
+    stepper = _toy(t, k, split=_make_split(t, k))
+    rng = np.random.default_rng(481)
+    scales = np.repeat(np.r_[np.full(2 * k, 1e-6), np.ones(k), 1e-3], stepper.nmodes)
+    histories = [stepper.start(scales * rng.normal(size=stepper.state_size)) for _ in range(3)]
+    forces = [scales * 1e-5 * rng.normal(size=stepper.state_size) for _ in histories]
+
+    def run_one(pair):
+        state, force = pair
+        for _ in range(5):
+            state = stepper.advance(state, force)
+        return state
+
+    pairs = list(zip(histories, forces, strict=True))
+    expected = list(map(run_one, pairs))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        observed = list(pool.map(run_one, pairs))
+    for a, b in zip(expected, observed, strict=True):
+        for field in (
+            "current_spec",
+            "previous_spec",
+            "current_pressure_anomaly_pa",
+            "previous_pressure_anomaly_pa",
+        ):
+            np.testing.assert_array_equal(getattr(a, field), getattr(b, field))

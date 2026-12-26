@@ -153,8 +153,9 @@ Each yielded day includes an immutable current/previous time-level
 history and separate physical pressure state. Daily accumulation can
 resume at a complete day boundary; to continue an arbitrary stage
 use the stepper's `advance` on a restored two-level checkpoint.
-Restore on the same deterministic numerical runtime; exact transforms may
-round differently across native builds or OpenMP teams. A checkpoint identifies
+Exact bitwise continuation requires the same software revision and deterministic
+numerical runtime; transforms and Python floating-point reductions may round
+differently across revisions, native builds or OpenMP teams. A checkpoint identifies
 the experiment content, physical configuration,
 projection, force, time/damping options and native version label.
 It is not a cryptographic proof of identical compiled executables or
