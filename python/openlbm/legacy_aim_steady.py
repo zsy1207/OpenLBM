@@ -1,0 +1,598 @@
+"""Experimental same-zonal-base NSTP1 dry AIM fixed-point solver.
+
+This computes a NEW diagnostic equation, not verified old executable
+results and not the default continuous dry steady solver.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from numbers import Integral, Real
+from threading import Lock
+
+import numpy as np
+
+from .legacy_aim import LegacyAIMDry
+from .legacy_history import _copy_f64, _readonly
+from .legacy_tintgr import _revision
+from .model import DryLBM
+
+
+def _positive_integer(value, name):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return int(value)
+
+
+def _nonnegative_real(value, name):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be finite and nonnegative")
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be representable") from exc
+    if not math.isfinite(val) or val < 0.0 or (val == 0.0 and value != 0):
+        raise ValueError(f"{name} must be finite and nonnegative")
+    return val
+
+
+def _norm(value):
+    """Stable FP64 norm; distinguish exact zero from squared underflow."""
+    if not np.isfinite(value).all():
+        raise FloatingPointError("nonfinite scaled vector")
+    peak = float(np.max(np.abs(value), initial=0.0))
+    if peak == 0.0:
+        return 0.0
+    result = peak * float(np.linalg.norm(value / peak))
+    if not math.isfinite(result) or result == 0.0:
+        raise FloatingPointError("scaled norm outside representable range")
+    return result
+
+
+def _lapack():
+    try:
+        from scipy.linalg.lapack import cgbtrf, cgbtrs, sgbtrf, sgbtrs
+    except ImportError as exc:
+        raise ImportError(
+            "Experimental AIM steady solver requires SciPy; install openlbm[aim] "
+            "or install scipy in your existing environment."
+        ) from exc
+    return sgbtrf, sgbtrs, cgbtrf, cgbtrs
+
+
+def scalar_zonal_basic_state(model: DryLBM) -> dict[str, np.ndarray]:
+    """Return the NEW scalar harmonic m=0 mapping of the actual raw dry base.
+
+    Analyze each scalar field separately, retain m=0, synthesize, then
+    canonicalize roundoff-only longitude variation. Absolute pressure
+    [Pa] is projected before taking its logarithm. This is not a claim
+    about a historical compiler, native old transform or executable.
+    """
+    if not isinstance(model, DryLBM):
+        raise TypeError("require an actual DryLBM model")
+    revision = _revision(model)
+    raw = model.get_basic_state()
+    if (
+        any(not np.isfinite(raw[k]).all() for k in ("u", "v", "T", "ps"))
+        or np.any(raw["T"] <= 0.0)
+        or np.any(raw["ps"] < 1.0)
+    ):
+        raise ValueError(
+            "raw base must have finite fields, positive temperature and pressure >= 1 Pa"
+        )
+    out = {}
+    m0 = model.truncation + 1
+    for key in ("u", "v", "T", "ps"):
+        values = raw[key]
+        if key == "ps":
+            spec = model.grid_to_spec_2d(values)
+            spec[m0:] = 0.0
+            reconstructed = model.spec_to_grid_2d(spec)
+        else:
+            spec = model.grid_to_spec_3d(values)
+            spec[:, m0:] = 0.0
+            reconstructed = model.spec_to_grid_3d(spec)
+        canonical = np.broadcast_to(reconstructed[..., :1], reconstructed.shape)
+        error = _norm(reconstructed - canonical)
+        if error > 1e-12 * max(1.0, _norm(reconstructed)):
+            raise ValueError("scalar m=0 synthesis is not zonal to transform roundoff")
+        out[key] = canonical.copy()
+    if _revision(model) != revision:
+        raise ValueError("basic state changed during scalar zonal mapping")
+    if np.any(out["T"] <= 0.0) or np.any(out["ps"] < 1.0):
+        raise ValueError("scalar zonal map has invalid absolute temperature or pressure")
+    return out
+
+
+def _same_vertical(a, b):
+    for fa, fb in zip(a._diffusion._factors, b._diffusion._factors, strict=True):
+        if (fa is None) != (fb is None):
+            return False
+        if fa is not None and any(
+            not np.array_equal(getattr(fa, k), getattr(fb, k))
+            for k in ("_rhs_scale", "_from_previous", "_from_next")
+        ):
+            return False
+    return True
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyAIMSteadyResult:
+    """Independent final residuals; all packed states/residuals are detached and readonly.
+
+    Norms use fixed field scales (vor/div 1e-6, T 1 K, lnPs 1e-3).
+    Discrete and full-stage residual denominators use the modified forcing;
+    unprojected modern L residual uses the supplied projected forcing.
+    For exact zero forcing, denominator zero means report absolute scaled norm.
+    """
+
+    state_spec: np.ndarray
+    supplied_forcing_spec: np.ndarray
+    modified_forcing_spec: np.ndarray
+    projected_discrete_residual_spec: np.ndarray
+    projected_full_stage_residual_spec: np.ndarray
+    unprojected_modern_residual_spec: np.ndarray
+    modified_forcing_scaled_norm: float
+    supplied_forcing_scaled_norm: float
+    relative_projected_discrete_residual: float
+    relative_projected_full_stage_residual: float
+    relative_unprojected_modern_residual: float
+    candidate_relative_discrete_residual: float
+    converged: bool
+    termination: str
+    verification: str
+    iterations: int
+    target_matvecs: int
+    final_streamed_order_calls: int
+    factor_retained_bytes: int
+    metadata_bytes: int
+    estimated_factor_build_bytes: int
+    estimated_mapping_bytes: int
+    estimated_workspace_bytes: int
+    batched_setup_calls: int
+    setup_calls_this_solve: int
+    requested_restart: int
+    effective_restart: int
+    effective_degree_band: int
+    modified_forcing_field_scaled_norms: tuple[float, ...]
+    discrete_residual_field_scaled_norms: tuple[float, ...]
+    supplied_forcing_field_scaled_norms: tuple[float, ...]
+    modern_residual_field_scaled_norms: tuple[float, ...]
+    relative_discrete_field_residuals: tuple[float | None, ...]
+
+
+class LegacyAIMSteadyDry:
+    """Experimental exact-target FGMRES with an approximate FP32 banded preconditioner.
+
+    Require full and genuinely same-Z scalar-mapped dry diagnostics, actual
+    same fast coefficients/configuration/vertical factors, and explicit
+    NSTP1. The checked map is the NEW scalar mapping, not old runtime
+    attestation. Only the preconditioner truncates degree couplings and
+    uses single precision. The outer target is D_full - D_zonal + W_zonal,
+    and a final independent sum of separately sampled m blocks gates
+    convergence. The modern unprojected L residual is distinct, not a gate.
+
+    Factor-build and solve-workspace budgets conservatively estimate
+    Python-owned numerical arrays, checked before corresponding allocations.
+    They exclude Python object overhead, caller models/diagnostics and their
+    own transform storage, external BLAS/LAPACK workspace, allocator/runtime
+    overhead and total process RSS. Use an external process limit if
+    an actual peak bound is required. No shared native default changes.
+    """
+
+    def __init__(
+        self,
+        full: LegacyAIMDry,
+        zonal: LegacyAIMDry,
+        *,
+        nstp: int = 1,
+        degree_band: int = 2,
+        max_block_bytes: int = 384 * 1024**2,
+        max_workspace_bytes: int = 320 * 1024**2,
+        preconditioner_shift: float = 0.0,
+    ):
+        if not isinstance(full, LegacyAIMDry) or not isinstance(zonal, LegacyAIMDry):
+            raise TypeError("require two LegacyAIMDry diagnostics")
+        if isinstance(nstp, (bool, np.bool_)) or not isinstance(nstp, Integral) or nstp != 1:
+            raise ValueError("experimental AIM steady solver supports only nstp=1")
+        self._full, self._zonal = full, zonal
+        self._K, self._nm = int(full._K), int(full._nm)
+        self._T = int(full._dims[0])
+        self._fields = 3 * self._K + 1
+        self._N = self._fields * self._nm
+        self._q = self._fields * (self._nm - 1)
+        self._band = min(_positive_integer(degree_band, "degree_band"), self._T)
+        self._shift = _nonnegative_real(preconditioner_shift, "preconditioner_shift")
+        self._block_cap = _positive_integer(max_block_bytes, "max_block_bytes")
+        self._work_cap = _positive_integer(max_workspace_bytes, "max_workspace_bytes")
+
+        # Analytic estimates before building q-sized index metadata or factors.
+        sizes = []
+        for m in range(self._T + 1):
+            n, b = self._dims_for_m(m)
+            # Conservative 64-bit pivot allowance, FP32/complex64 band storage.
+            sizes.append((3 * b + 1) * n * (4 if m == 0 else 8) + 8 * n)
+        self._metadata_estimate = 8 * self._q + 8 * self._fields
+        self._build_estimate = (
+            sum(sizes) + 2 * max(sizes) + 12 * self._N * 8 + self._metadata_estimate
+        )
+        grid_elements = self._fields * int(full._dims[2]) * int(full._dims[3])
+        self._mapping_estimate = (4 * grid_elements + 4 * self._N) * 8 + self._metadata_estimate
+        if self._mapping_estimate > self._block_cap:
+            raise ValueError(
+                f"estimated AIM scalar mapping bytes {self._mapping_estimate} "
+                f"exceed cap {self._block_cap}"
+            )
+        if self._build_estimate > self._block_cap:
+            raise ValueError(
+                f"estimated AIM banded factor-build bytes {self._build_estimate} "
+                f"exceed cap {self._block_cap}"
+            )
+
+        if not full.shares_fast_split(zonal):
+            raise ValueError("full/zonal fast coefficient split must match exactly")
+        if not zonal._zonal:
+            raise ValueError("require strictly zonal reference basic-state fields")
+        c1 = {k: v for k, v in full._cfg.items() if k != "transient_only"}
+        c2 = {k: v for k, v in zonal._cfg.items() if k != "transient_only"}
+        if c1 != c2 or not _same_vertical(full, zonal):
+            raise ValueError("full/zonal physical configuration and vertical post-step must match")
+        if (full._omit_ke, full._subtract_mean, full._allow_pressure_forcing) != (
+            zonal._omit_ke,
+            zonal._subtract_mean,
+            zonal._allow_pressure_forcing,
+        ):
+            raise ValueError("full/zonal compatibility options must match")
+        expected = scalar_zonal_basic_state(full._model)
+        actual = zonal._model.get_basic_state()
+        if any(not np.array_equal(expected[k], actual[k]) for k in expected):
+            raise ValueError("actual zonal base differs from the verified NEW scalar m=0 mapping")
+        self._require_fixed()
+        self._scale = np.array([1e-6] * (2 * self._K) + [1.0] * self._K + [1e-3])
+        self._scale.setflags(write=False)
+        indexes = []
+        for m in range(self._T + 1):
+            modes = np.flatnonzero(zonal._order == m)
+            real = modes[1:] if m == 0 else modes[::2]
+            imag = None if m == 0 else modes[1::2]
+            rows = np.arange(self._fields, dtype=np.int64)[None, :] * (self._nm - 1)
+            r = _readonly((real[:, None] - 1 + rows).ravel().astype(np.int64, copy=False))
+            i = (
+                None
+                if imag is None
+                else _readonly((imag[:, None] - 1 + rows).ravel().astype(np.int64, copy=False))
+            )
+            if len(r) != self._dims_for_m(m)[0]:
+                raise ValueError("unexpected packed order layout")
+            indexes.append((r, i))
+        self._indexes = tuple(indexes)
+        self._metadata_bytes = self._scale.nbytes + sum(
+            r.nbytes + (0 if i is None else i.nbytes) for r, i in self._indexes
+        )
+        if self._metadata_bytes > self._metadata_estimate:
+            raise RuntimeError("unexpected solver index storage")
+        self._factors = None
+        self._lapack_functions = None
+        self._factor_bytes = 0
+        self._setup_calls = 0
+        self._calls = 0
+        self._lock = Lock()
+
+    def _dims_for_m(self, m):
+        n = self._fields * (self._T if m == 0 else self._T - m + 1)
+        return n, min(n - 1, (self._band + 1) * self._fields - 1)
+
+    def _require_fixed(self):
+        self._full._require_fixed()
+        self._zonal._require_fixed()
+
+    def _pack(self, v):
+        out = np.zeros((self._fields, self._nm))
+        out[:, 1:] = v.reshape(self._fields, self._nm - 1) * self._scale[:, None]
+        if not np.isfinite(out).all():
+            raise FloatingPointError("nonfinite packed state")
+        return out.ravel()
+
+    def _compact(self, packed):
+        out = packed.reshape(self._fields, self._nm)[:, 1:] / self._scale[:, None]
+        if not np.isfinite(out).all():
+            raise FloatingPointError("nonfinite scaled projected state")
+        return out.ravel()
+
+    def _scaled_full_norm(self, x):
+        return _norm(x.reshape(self._fields, self._nm) / self._scale[:, None])
+
+    def _target(self, v):
+        self._calls += 1
+        x = self._pack(v)
+        return -self._compact(
+            self._full.apply_operator(x)
+            - self._zonal.apply_operator(x)
+            + self._zonal.apply_zonal_matrix_tendency(x)
+        )
+
+    def _streamed_target(self, x):
+        z = self._zonal
+        view = x.reshape(self._fields, self._nm)
+        W = np.zeros_like(view)
+        for m in range(self._T + 1):
+            mask = z._order == m
+            part = np.zeros_like(view)
+            part[:, mask] = view[:, mask]
+            W += z.sample_zonal_matrix_tendency(part.ravel(), zonal_order=m).reshape(view.shape)
+        return self._full.apply_operator(x) - z.apply_operator(x) + W.ravel()
+
+    def _ensure_factors(self):
+        if self._factors is not None:
+            return
+        functions = _lapack()
+        sgbtrf, _, cgbtrf, _ = functions
+        self._require_fixed()
+        arrays = []
+        for m in range(self._T + 1):
+            n, b = self._dims_for_m(m)
+            arrays.append(
+                np.zeros((3 * b + 1, n), dtype=np.float32 if m == 0 else np.complex64, order="F")
+            )
+        base = np.zeros(self._q)
+        calls = max(len(r) for r, _ in self._indexes)
+        for j in range(calls):
+            active = [m for m, (r, _) in enumerate(self._indexes) if j < len(r)]
+            for m in active:
+                base[self._indexes[m][0][j]] = 1.0
+            out = -self._compact(self._zonal.apply_zonal_matrix_tendency(self._pack(base)))
+            for m in active:
+                r, i = self._indexes[m]
+                n, b = self._dims_for_m(m)
+                lo = max(0, (j // self._fields - self._band) * self._fields)
+                hi = min(n, (j // self._fields + self._band + 1) * self._fields)
+                values = out[r[lo:hi]].copy()
+                if i is not None:
+                    values = values + 1j * out[i[lo:hi]]
+                values[j - lo] += self._shift
+                arrays[m][2 * b + np.arange(lo, hi) - j, j] = values
+                base[r[j]] = 0.0
+        factors = []
+        for m, a in enumerate(arrays):
+            if not np.isfinite(a).all():
+                raise FloatingPointError("nonfinite FP32 banded coefficients")
+            _, b = self._dims_for_m(m)
+            lu, piv, info = (sgbtrf if m == 0 else cgbtrf)(a, b, b, overwrite_ab=True)
+            if info != 0 or not np.isfinite(lu).all():
+                raise FloatingPointError(f"banded preconditioner LU failed for m={m}, info={info}")
+            arrays[m] = None
+            factors.append((_readonly(lu), _readonly(piv), b))
+        self._require_fixed()
+        self._factor_bytes = sum(lu.nbytes + piv.nbytes for lu, piv, _ in factors)
+        self._setup_calls = calls
+        self._factors = tuple(factors)
+        self._lapack_functions = functions
+
+    def _precondition(self, v):
+        _, sgbtrs, _, cgbtrs = self._lapack_functions
+        out = np.zeros_like(v)
+        for m, ((r, i), (lu, piv, b)) in enumerate(zip(self._indexes, self._factors, strict=True)):
+            vals = v[r] if i is None else v[r] + 1j * v[i]
+            peak = float(np.max(np.abs(vals), initial=0.0))
+            if peak == 0.0:
+                continue
+            rhs = np.asarray(vals / peak, dtype=lu.dtype, order="F")[:, None]
+            y, info = (sgbtrs if m == 0 else cgbtrs)(lu, b, b, rhs, piv, overwrite_b=True)
+            if info != 0 or not np.isfinite(y).all():
+                raise FloatingPointError(
+                    f"banded preconditioner solve failed for m={m}, info={info}"
+                )
+            out[r] = y[:, 0].real.astype(np.float64) * peak
+            if i is not None:
+                out[i] = y[:, 0].imag.astype(np.float64) * peak
+        if not np.isfinite(out).all():
+            raise FloatingPointError("nonfinite preconditioned state")
+        return out
+
+    def _iterate(self, b, tol, restart, max_iter):
+        # b has been normalized to unit scaled L2. These two Krylov bases
+        # are allocated exactly once, reused for every restart, and released
+        # on return before the independent final streamed verification.
+        V = np.empty((self._q, restart + 1), order="F")
+        Z = np.empty((self._q, restart), order="F")
+        H = np.empty((restart + 1, restart))
+        rhs = np.empty(restart + 1)
+        x = np.zeros(self._q)
+        r = b.copy()
+        nit = 0
+        term = "iteration_limit"
+        while nit < max_iter:
+            beta = _norm(r)
+            if beta <= tol:
+                term = "candidate_converged"
+                break
+            kmax = min(restart, max_iter - nit)
+            H.fill(0.0)
+            rhs.fill(0.0)
+            V[:, 0] = r / beta
+            rhs[0] = beta
+            for j in range(kmax):
+                Z[:, j] = self._precondition(V[:, j])
+                w = self._target(Z[:, j])
+                wn = _norm(w)
+                for _ in range(2):
+                    h = V[:, : j + 1].T @ w
+                    H[: j + 1, j] += h
+                    w -= V[:, : j + 1] @ h
+                hn = _norm(w)
+                H[j + 1, j] = hn
+                nit += 1
+                breakdown = hn <= 32 * np.finfo(float).eps * wn
+                if not breakdown:
+                    V[:, j + 1] = w / hn
+                sub = H[: j + 2, : j + 1]
+                desired = rhs[: j + 2]
+                y = np.linalg.lstsq(sub, desired, rcond=None)[0]
+                estimate = _norm(sub @ y - desired)
+                if estimate <= tol or breakdown or j + 1 == kmax:
+                    x = x + Z[:, : j + 1] @ y
+                    r = b - self._target(x)
+                    rn = _norm(r)
+                    if rn <= tol:
+                        term = "candidate_converged"
+                    elif breakdown:
+                        term = "arnoldi_breakdown"
+                    break
+            if term != "iteration_limit":
+                break
+        return x, nit, term
+
+    def solve(self, forcing_spec, *, tol=1e-10, restart=128, max_iter=512):
+        """Solve the projected equation, independently checking its final residual.
+
+        Forcing is already packed and must explicitly exclude n=0 and
+        pressure forcing. Do not silently discard any source component.
+        A failed iteration limit returns a finite unconverged result.
+        Concurrent solves on one instance or external mutation of either
+        underlying model are unsupported.
+        """
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("concurrent solves on one AIM solver are unsupported")
+        try:
+            with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+                return self._solve(forcing_spec, tol, restart, max_iter)
+        finally:
+            self._lock.release()
+
+    def _solve(self, forcing_spec, tol, restart, max_iter):
+        tol = _nonnegative_real(tol, "tol")
+        if not 0.0 < tol < 1.0:
+            raise ValueError("tol must be strictly between zero and one")
+        requested_restart = _positive_integer(restart, "restart")
+        max_iter = _positive_integer(max_iter, "max_iter")
+        restart = min(requested_restart, max_iter, self._q)
+        # One V/Z pair + H/rhs and conservative auxiliary vector allowance;
+        # library LAPACK/BLAS and the diagnostic/native workspaces are excluded.
+        workspace = (self._q * (2 * restart + 22) + 3 * (restart + 1) ** 2 + 12 * self._N) * 8
+        if workspace > self._work_cap:
+            raise ValueError(
+                f"estimated AIM workspace bytes {workspace} exceed cap {self._work_cap}"
+            )
+        self._require_fixed()
+        source = np.asarray(forcing_spec)
+        f = _copy_f64(forcing_spec, "forcing_spec", (self._N,))
+        if np.any((source != 0) & (f == 0)):
+            raise ValueError("nonzero forcing component is not representable in float64")
+        if not np.isfinite(f).all():
+            raise ValueError("forcing conversion must remain finite in float64")
+        if np.any(f.reshape(self._fields, self._nm)[:, 0]):
+            raise ValueError("forcing must explicitly exclude degree-zero coefficients")
+        if np.any(f[-self._nm :]):
+            raise ValueError("historical pressure forcing is not verified; require zero")
+        fm = self._full.modify_forcing(f)
+        if not np.array_equal(fm, self._zonal.modify_forcing(f)):
+            raise ValueError("modified forcing differs between full and zonal diagnostics")
+        b = self._compact(fm)
+        bnorm = _norm(b)
+        fnorm = self._scaled_full_norm(f)
+        self._calls = 0
+        setup_this_solve = 0
+        if not np.any(b):
+            if np.any(f):
+                raise FloatingPointError("nonzero source yielded exactly zero modified forcing")
+            x = np.zeros(self._N)
+            nit = 0
+            term = "analytic_zero"
+        else:
+            new_setup = self._factors is None
+            self._ensure_factors()
+            setup_this_solve = self._setup_calls if new_setup else 0
+            v, nit, term = self._iterate(b / bnorm, tol, restart, max_iter)
+            x = self._pack(v * bnorm)
+        # Krylov arrays owned by _iterate have been released at this point.
+        fstage = self._full.apply_operator(x) + fm
+        physical = self._full._model.apply_operator(x) + f
+        if term == "analytic_zero":
+            discrete = fstage.copy()
+            if np.any(fstage) or np.any(physical):
+                raise FloatingPointError("analytic zero target produced nonzero residual")
+            candidate = 0.0
+            verification = "analytic_zero"
+            stream_calls = 0
+        else:
+            candidate = _norm(b - self._target(self._compact(x))) / bnorm
+            discrete = self._streamed_target(x) + fm
+            verification = "independent_streamed_same_order"
+            stream_calls = self._T + 1
+        dp = _norm(self._compact(discrete))
+        ds = _norm(self._compact(fstage))
+        pm = self._scaled_full_norm(physical)
+        dr = dp / bnorm if bnorm else dp
+        fs = ds / bnorm if bnorm else ds
+        pr = pm / fnorm if fnorm else pm
+        if not all(math.isfinite(v) for v in (dr, fs, pr, candidate)):
+            raise FloatingPointError("nonfinite final AIM residual")
+        converged = dr <= tol
+        if converged and verification != "analytic_zero":
+            term = "independent_streamed_converged"
+        elif not converged and term == "candidate_converged":
+            term = "independent_streamed_tolerance_not_met"
+        # Per-field scaled norms in (vor, div, T, lnPs) order; zero-denominator
+        # relative entries are None, with their absolute scaled residual retained.
+        groups = (
+            slice(0, self._K),
+            slice(self._K, 2 * self._K),
+            slice(2 * self._K, 3 * self._K),
+            slice(3 * self._K, self._fields),
+        )
+
+        def field_norms(packed):
+            scaled = packed.reshape(self._fields, self._nm) / self._scale[:, None]
+            return tuple(_norm(scaled[sl]) for sl in groups)
+
+        mf = field_norms(fm)
+        df = field_norms(discrete)
+        ff = field_norms(f)
+        pf = field_norms(physical)
+        ratios = tuple(a / b if b else None for a, b in zip(df, mf, strict=True))
+        if any(r is not None and not math.isfinite(r) for r in ratios):
+            raise FloatingPointError("nonfinite per-field residual")
+        self._require_fixed()
+        return LegacyAIMSteadyResult(
+            *map(_readonly, (x, f, fm, discrete, fstage, physical)),
+            bnorm,
+            fnorm,
+            dr,
+            fs,
+            pr,
+            candidate,
+            converged,
+            term,
+            verification,
+            nit,
+            self._calls,
+            stream_calls,
+            self._factor_bytes,
+            self._metadata_bytes,
+            self._build_estimate,
+            self._mapping_estimate,
+            workspace,
+            self._setup_calls,
+            setup_this_solve,
+            requested_restart,
+            restart,
+            self._band,
+            mf,
+            df,
+            ff,
+            pf,
+            ratios,
+        )
+
+    def clear_factors(self):
+        """Release the cached solver band factors; keep only index metadata."""
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("cannot clear factors during an AIM solve")
+        try:
+            self._factors = None
+            self._lapack_functions = None
+            self._factor_bytes = 0
+            self._setup_calls = 0
+        finally:
+            self._lock.release()

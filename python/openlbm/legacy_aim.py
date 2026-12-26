@@ -286,9 +286,25 @@ class LegacyAIMDry:
         return x
 
     def project(self, value):
-        """Explicit P on full real dry packing; returns a detached vector."""
+        """Explicit P on full real dry packing; returns a detached vector.
+
+        A nonzero retained coefficient must remain nonzero when converted to
+        float64; projection explicitly discards only degree-zero coefficients.
+        """
         self._require_fixed()
-        x = self._vector(value, "state or forcing", require_projected=False)
+        raw = np.asarray(value)
+        # A standard integer or <=64-bit real floating-point nonzero cannot
+        # become zero in float64. Avoid extra full-state boolean allocations
+        # for those ordinary inputs. Keep _vector's existing input checks,
+        # including masked-array rejection, on the original value.
+        if raw.dtype.kind == "f" and raw.dtype.itemsize > np.dtype(np.float64).itemsize:
+            with np.errstate(under="ignore"):
+                x = self._vector(value, "state or forcing", require_projected=False)
+            retained = raw.reshape(self._shape)[:, 1:]
+            if np.any((retained != 0) & (x[:, 1:] == 0.0)):
+                raise ValueError("nonzero retained coefficient is not representable in float64")
+        else:
+            x = self._vector(value, "state or forcing", require_projected=False)
         x[:, 0] = 0.0
         return x.ravel()
 
