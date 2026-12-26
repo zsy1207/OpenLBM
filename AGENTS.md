@@ -110,9 +110,10 @@ python -m pip wheel --no-deps --wheel-dir wheelhouse dist/openlbm-*.tar.gz
 
 ## Lint and formatting checks
 
-Use Ruff 0.17.6 and clang-format 18.1.8 (included in the development extras).
-Run `make lint` and `make format-check` from a Git checkout before opening a PR.
+Use Ruff 0.17.6, clang-format 18.1.8, and mypy 2.4.1 (included in the development extras).
+Run `make lint`, `make typecheck`, and `make format-check` from a Git checkout before opening a PR.
+`make typecheck` runs `mypy` on `python/openlbm` and `.github/scripts` using `[tool.mypy]` in `pyproject.toml`.
 `make format` applies formatting to tracked Python, C and C++ source/test files.
-The corresponding Lint workflow runs on pull requests and pushes to `main`.
-Optional pre-commit hooks pin the same formatter versions; inspect lint fixes
-before applying them and do not change numerical behavior to satisfy formatting.
+The corresponding Lint workflow (`.github/workflows/lint.yml`) runs `make lint`, `make typecheck`, and `make format-check` on pull requests and pushes to `main`.
+Optional pre-commit hooks (`.pre-commit-config.yaml`) pin the same Ruff, clang-format, and mypy versions; inspect lint fixes
+before applying them and do not change numerical behavior to satisfy formatting or type checks.

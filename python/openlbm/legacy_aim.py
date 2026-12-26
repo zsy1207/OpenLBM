@@ -122,7 +122,7 @@ class LegacyAIMDry:
             raise ValueError("historical AIM requires basic pressure >= 1 Pa")
         self._u = _readonly(_copy_f64(basic["u"], "basic u"))
         self._v = _readonly(_copy_f64(basic["v"], "basic v"))
-        self._zonal = all(
+        self._zonal: bool = all(
             np.array_equal(v, np.broadcast_to(v[..., :1], v.shape)) for v in basic.values()
         )
         # A historical full/zonal pair may share an original full-grid

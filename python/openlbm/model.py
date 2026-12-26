@@ -14,7 +14,7 @@ from enum import IntEnum
 from numbers import Real
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, overload
 
 import numpy as np
 
@@ -76,6 +76,8 @@ DEFAULT_MAX_TRUNCATION: int = 128
 DEFAULT_MAX_NLEV: int = 128
 
 _DOUBLE_P = ctypes.POINTER(ctypes.c_double)
+if TYPE_CHECKING:
+    _DoublePtr: TypeAlias = ctypes._Pointer[ctypes.c_double]
 
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
@@ -321,7 +323,7 @@ def _extract_and_validate_resolved_fields(
             )
             selected[target_name] = arr
             source_key_by_target[target_name] = key
-            if selected_var_vtypes is not None and key in var_vtypes:
+            if selected_var_vtypes is not None and var_vtypes is not None and key in var_vtypes:
                 selected_var_vtypes[target_name] = var_vtypes[key]
 
     _validate_io_field_axes(data, selected_source_keys)
@@ -640,16 +642,26 @@ def _load_metadata_first(
 ) -> tuple[dict[str, Any], dict[str, str | None], tuple[tuple[int, ...], ...]]:
     """Run two-pass metadata-first resolution, selective reading, and warning emission."""
     limit_bytes = _validate_max_bytes(max_bytes)
+    inspect_vars: Callable[
+        [Any],
+        tuple[
+            dict[str, tuple[int, ...]],
+            dict[str, tuple[str, ...]],
+            dict[str, dict[str, Any]],
+            Collection[str],
+        ],
+    ]
+    read_selected: Callable[..., dict[str, Any]]
     if backend == "netcdf":
         ctx: AbstractContextManager[Any] = _open_netcdf_dataset(source)
-        coord_attr, inspect_vars, read_selected = (
-            "variables",
-            _inspect_netcdf_data_vars,
-            _read_netcdf_dataset,
-        )
+        coord_attr = "variables"
+        inspect_vars = _inspect_netcdf_data_vars
+        read_selected = _read_netcdf_dataset
     elif backend == "xarray":
         ctx = nullcontext(source)
-        coord_attr, inspect_vars, read_selected = "coords", _inspect_xarray_data_vars, _from_xarray
+        coord_attr = "coords"
+        inspect_vars = _inspect_xarray_data_vars
+        read_selected = _from_xarray
     else:
         raise ValueError(f"Unsupported metadata-first loader backend: {backend!r}")
 
@@ -683,11 +695,27 @@ def _validate_1d_coord(arr: Any, name: str) -> np.ndarray | None:
     return _io_validate_1d_coord(arr, name)
 
 
+@overload
+def _as_c_double(
+    arr: None,
+    expected_shape: tuple[int, ...] | None = None,
+    name: str = "array",
+) -> tuple[None, _DoublePtr]: ...
+
+
+@overload
+def _as_c_double(
+    arr: np.ndarray,
+    expected_shape: tuple[int, ...] | None = None,
+    name: str = "array",
+) -> tuple[np.ndarray, _DoublePtr]: ...
+
+
 def _as_c_double(
     arr: np.ndarray | None,
     expected_shape: tuple[int, ...] | None = None,
     name: str = "array",
-) -> tuple[np.ndarray | None, _DOUBLE_P]:
+) -> tuple[np.ndarray | None, _DoublePtr]:
     if arr is None:
         return None, _DOUBLE_P()
     a = np.ascontiguousarray(_unmask_float64(arr))
@@ -1354,19 +1382,19 @@ class DryLBM:
             cfg.hdiff_efold_sec = val
         if rayleigh_vor is not None:
             a, p = _as_c_double(rayleigh_vor, (nlev,), "rayleigh_vor")
-            if not np.all(np.isfinite(a) & (a >= 0.0)):
+            if a is not None and not np.all(np.isfinite(a) & (a >= 0.0)):
                 raise ValueError("rayleigh_vor must contain only finite values >= 0")
             _keep.append(a)
             cfg.rayleigh_vor = p
         if rayleigh_div is not None:
             a, p = _as_c_double(rayleigh_div, (nlev,), "rayleigh_div")
-            if not np.all(np.isfinite(a) & (a >= 0.0)):
+            if a is not None and not np.all(np.isfinite(a) & (a >= 0.0)):
                 raise ValueError("rayleigh_div must contain only finite values >= 0")
             _keep.append(a)
             cfg.rayleigh_div = p
         if newtonian_T is not None:
             a, p = _as_c_double(newtonian_T, (nlev,), "newtonian_T")
-            if not np.all(np.isfinite(a) & (a >= 0.0)):
+            if a is not None and not np.all(np.isfinite(a) & (a >= 0.0)):
                 raise ValueError("newtonian_T must contain only finite values >= 0")
             _keep.append(a)
             cfg.newtonian_T = p
@@ -1959,8 +1987,8 @@ class DryLBM:
         return u, v
 
     def _remove_global_mean(
-        self, name: str, field: np.ndarray | None, ptr: _DOUBLE_P, *, stacklevel: int
-    ) -> tuple[np.ndarray | None, _DOUBLE_P]:
+        self, name: str, field: np.ndarray | None, ptr: _DoublePtr, *, stacklevel: int
+    ) -> tuple[np.ndarray | None, _DoublePtr]:
         """Return vorticity or divergence without its global mean, which no wind field has.
 
         The native library does this itself. The field is changed here only for older libraries
@@ -2046,7 +2074,7 @@ class DryLBM:
         self,
     ) -> tuple[
         dict[str, np.ndarray],
-        tuple[_DOUBLE_P, _DOUBLE_P, _DOUBLE_P, _DOUBLE_P, _DOUBLE_P, _DOUBLE_P],
+        tuple[_DoublePtr, _DoublePtr, _DoublePtr, _DoublePtr, _DoublePtr, _DoublePtr],
     ]:
         shape3 = (self.nlev, self.nlat, self.nlon)
         shape2 = (self.nlat, self.nlon)
@@ -2075,7 +2103,7 @@ class DryLBM:
         forcing_ps: np.ndarray | None,
     ) -> tuple[
         tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None],
-        tuple[_DOUBLE_P, _DOUBLE_P, _DOUBLE_P, _DOUBLE_P],
+        tuple[_DoublePtr, _DoublePtr, _DoublePtr, _DoublePtr],
     ]:
         shape3 = (self.nlev, self.nlat, self.nlon)
         shape2 = (self.nlat, self.nlon)
@@ -2251,20 +2279,22 @@ class DryLBM:
         nsteps: int,
         scheme_enum: TimeScheme,
     ) -> SolveInfo:
-        transient_meta = {
-            "mode": "transient",
-            "dt": dt_val,
-            "nsteps": nsteps,
-            "scheme": scheme_enum.name.lower(),
-            "total_time_sec": float(nsteps * dt_val),
-        }
         if has_ex:
             c_info_ex = OpenLBMSolveInfoEx(struct_size=ctypes.sizeof(OpenLBMSolveInfoEx))
             self._check(getattr(self._lib, ex_symbol)(*call_args, ctypes.byref(c_info_ex)))
-            return replace(SolveInfo.from_c_ex(c_info_ex), **transient_meta)
-        c_info = OpenLBMSolveInfo()
-        self._check(getattr(self._lib, legacy_symbol)(*call_args, ctypes.byref(c_info)))
-        return replace(SolveInfo.from_c(c_info), **transient_meta)
+            info = SolveInfo.from_c_ex(c_info_ex)
+        else:
+            c_info = OpenLBMSolveInfo()
+            self._check(getattr(self._lib, legacy_symbol)(*call_args, ctypes.byref(c_info)))
+            info = SolveInfo.from_c(c_info)
+        return replace(
+            info,
+            mode="transient",
+            dt=dt_val,
+            nsteps=nsteps,
+            scheme=scheme_enum.name.lower(),
+            total_time_sec=float(nsteps * dt_val),
+        )
 
     def solve_steady_spec(
         self,
@@ -2633,7 +2663,7 @@ class DryLBM:
         x_curr_p = x_curr.ctypes.data_as(_DOUBLE_P)
         _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
 
-        def _store_snapshot(slot: int, state_ptr: _DOUBLE_P, t_sec: float) -> None:
+        def _store_snapshot(slot: int, state_ptr: _DoublePtr, t_sec: float) -> None:
             u_slot = out_u[slot]
             v_slot = out_v[slot]
             vor_slot = out_vor[slot]
@@ -2833,7 +2863,9 @@ class DryLBM:
         flip_sigma_input = False
         if sigma is not None:
             flip_sigma_input = _validate_sigma_values(sigma)
-        sigma_ordered = np.ascontiguousarray(sigma[::-1]) if flip_sigma_input else sigma
+        sigma_ordered = (
+            np.ascontiguousarray(sigma[::-1]) if sigma is not None and flip_sigma_input else sigma
+        )
 
         init_kwargs = dict(kwargs)
         if "sigma_half" not in init_kwargs:

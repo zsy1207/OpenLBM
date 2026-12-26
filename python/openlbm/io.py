@@ -16,22 +16,28 @@ import secrets
 import stat
 import sys
 import warnings
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
 
 import numpy as np
 
+netCDF4: Any
 try:
-    import netCDF4
+    import netCDF4 as _netCDF4
 except ImportError:  # pragma: no cover
-    netCDF4 = None  # type: ignore[assignment]
+    netCDF4 = None
+else:
+    netCDF4 = _netCDF4
 
+xr: Any
 try:
-    import xarray as xr
+    import xarray as _xr
 except ImportError:  # pragma: no cover
-    xr = None  # type: ignore[assignment]
+    xr = None
+else:
+    xr = _xr
 
 
 # Default resource limits to prevent OOM DoS from untrusted NetCDF4/GRIB2 files
@@ -962,8 +968,10 @@ def convert_fields_to_si(
     out_attrs = {name: dict(attrs) for name, attrs in (var_attrs or {}).items()}
     for name, attrs in out_attrs.items():
         raw_units = _decode_str_attr(attrs.get("units"))
-        role = _known_role(name, attrs) if raw_units is not None else None
-        if role is None or name not in out_fields:
+        if raw_units is None or name not in out_fields:
+            continue
+        role = _known_role(name, attrs)
+        if role is None:
             continue
         parsed = _parse_unit(raw_units)
         si_unit = FIELD_META[role]["units"]
@@ -1119,16 +1127,16 @@ def resolve_fields(
     canonical_exact: dict[str, str] = {role: role for role in alias_table}
     canonical_lower: dict[str, str] = {role.lower(): role for role in alias_table}
     alias_lower: dict[str, str] = {}
-    for role, aliases in alias_table.items():
+    for alias_role, aliases in alias_table.items():
         for alias in aliases:
-            alias_lower.setdefault(alias.lower(), role)
+            alias_lower.setdefault(alias.lower(), alias_role)
 
     meta_req_lower: dict[str, str] = {}
     if metadata_required_aliases:
-        for role, aliases in metadata_required_aliases.items():
-            if role in alias_table:
+        for alias_role, aliases in metadata_required_aliases.items():
+            if alias_role in alias_table:
                 for alias in aliases:
-                    meta_req_lower.setdefault(alias.lower(), role)
+                    meta_req_lower.setdefault(alias.lower(), alias_role)
 
     matches_by_role: dict[str, list[str]] = {role: [] for role in alias_table}
     unrecognized: list[str] = []
@@ -1173,7 +1181,8 @@ def resolve_fields(
             if incompat is not None:
                 rejected_metadata[var_name] = incompat
                 if (
-                    (not requires_positive_metadata or raw_std is not None)
+                    attrs is not None
+                    and (not requires_positive_metadata or raw_std is not None)
                     and ndim_of(var_name) in (FIELD_META[role]["ndim"], 4)
                     and _has_only_wrong_units(role, attrs)
                 ):
@@ -1253,7 +1262,7 @@ def resolve_fields(
         )
 
     hint = ""
-    if any(
+    if var_attrs is not None and any(
         (_parse_unit(str(var_attrs[v]["units"])) or ("",))[0] == _ROLE_CF_SPECS[r]["expected_units"]
         for v, r in wrong_units.items()
     ):
@@ -1797,7 +1806,7 @@ def _vertical_type_of_field(
         vtype = _detect_cf_vertical_coord_type(get_attrs(own))
         if vtype is not None:
             return vtype
-    if sigma is None:
+    if sigma_name is None or sigma is None:
         return None
     sigma_dims = get_dims(sigma)
     if vdim is not None and sigma_dims and vdim not in sigma_dims:
@@ -2606,7 +2615,7 @@ class _DatasetByteBudget:
 
 
 def _validate_selected_variables(
-    available_names: Collection[str],
+    available_names: Iterable[str],
     selected_vars: frozenset[str] | None,
     *,
     backend: str,
@@ -4327,13 +4336,13 @@ def read_grib(
                     discipline = int(eccodes.codes_get_long(h, "discipline"))
                     category = int(eccodes.codes_get_long(h, "parameterCategory"))
                     number = int(eccodes.codes_get_long(h, "parameterNumber"))
-                    name = _GRIB2_TRIPLET_TO_NAME.get((discipline, category, number))
+                    candidate_name = _GRIB2_TRIPLET_TO_NAME.get((discipline, category, number))
                     if (
                         number >= _GRIB2_LOCAL_USE
                         and int(eccodes.codes_get_long(h, "centre")) != _GRIB2_CENTRE
                     ):
-                        name = None
-                    if name is None:
+                        candidate_name = None
+                    if candidate_name is None:
                         try:
                             sname = str(eccodes.codes_get_string(h, "shortName")).strip().lower()
                             name = _GRIB_SHORTNAME_TO_NAME.get(
@@ -4341,6 +4350,8 @@ def read_grib(
                             )
                         except (eccodes.CodesInternalError, RuntimeError):
                             name = f"var_{discipline}_{category}_{number}"
+                    else:
+                        name = candidate_name
                 else:
                     sname = str(eccodes.codes_get_string(h, "shortName")).strip().lower()
                     name = _GRIB_SHORTNAME_TO_NAME.get(sname, sname or "unknown")
@@ -4409,7 +4420,7 @@ def read_grib(
                 total_bytes += msg_bytes
                 j_scans_pos = int(_grib_optional(eccodes, h, "jScansPositively", default=0))
                 dlat, dlon = _grib_grid_axes(eccodes, h, ni, nj, grid_type)
-                if need_coords:
+                if lat_out is None or lon_out is None:
                     first_j_scans_pos = j_scans_pos
                     lat_out, lon_out = dlat, dlon
                     total_bytes += coord_bytes

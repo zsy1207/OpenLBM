@@ -11,7 +11,7 @@ OPENLBM_TEST_WERROR     ?= ON
 OPENLBM_REQUIRE_ECCODES ?= 1
 CMAKE_ARGS              ?=
 
-.PHONY: all clean rebuild ctest test lint format format-check
+.PHONY: all clean rebuild ctest test lint typecheck format format-check
 
 all:
 	$(CMAKE) -S . -B $(BUILD_DIR) \
@@ -42,10 +42,14 @@ test: ctest
 # Lint/format commands are contributor checks run from a Git checkout.
 RUFF         ?= ruff
 CLANG_FORMAT ?= clang-format
+MYPY         ?= mypy
 CPP_PATHS    := 'cpp/*.c' 'cpp/*.cc' 'cpp/*.cpp' 'cpp/*.cxx' 'cpp/*.h' 'cpp/*.hh' 'cpp/*.hpp' 'cpp/*.hxx' 'tests/*.c' 'tests/*.cc' 'tests/*.cpp' 'tests/*.cxx' 'tests/*.h' 'tests/*.hh' 'tests/*.hpp' 'tests/*.hxx'
 
 lint:
 	git ls-files -z -- '*.py' | xargs -0 -r $(RUFF) check
+
+typecheck:
+	$(MYPY) python/openlbm .github/scripts
 
 format:
 	git ls-files -z -- '*.py' | xargs -0 -r $(RUFF) format

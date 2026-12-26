@@ -24,3 +24,11 @@ repos:
       - id: clang-format
         types_or: [c++, c]
         args: [-i, --style=file]
+
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: ad26ebfa797fcb9b8f83275937c1c1d6e126719c  # v2.4.1
+    hooks:
+      - id: mypy
+        files: ^(python/openlbm|\.github/scripts)/.*\.py$
+        pass_filenames: false
+        args: [--config-file=pyproject.toml, python/openlbm, .github/scripts]

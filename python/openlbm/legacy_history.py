@@ -175,7 +175,7 @@ class LegacyTwoLevelTime:
         synthesize_log_pressure: Callable[[np.ndarray], np.ndarray],
         analyze_log_pressure: Callable[[np.ndarray], np.ndarray],
         max_factor_bytes: int = 64 * 1024**2,
-    ):
+    ) -> None:
         if (
             isinstance(truncation, (bool, np.bool_))
             or not isinstance(truncation, Integral)
@@ -197,38 +197,43 @@ class LegacyTwoLevelTime:
             raise ValueError("radius must be representable") from err
         if not math.isfinite(r) or r <= 0.0:
             raise ValueError("radius must be positive and finite")
-        self._truncation = int(truncation)
-        self._delta = int(delta)
-        self._steps_per_day = _DAY // self.delta
-        self._h = _readonly(_copy_f64(hydro, "hydro"))
+        self._truncation: int = int(truncation)
+        self._delta: int = int(delta)
+        self._steps_per_day: int = _DAY // self.delta
+        self._h: np.ndarray = _readonly(_copy_f64(hydro, "hydro"))
         if (
             self._h.ndim != 2
             or self._h.shape[0] != self._h.shape[1]
             or not 1 <= self._h.shape[0] <= MAX_NLEV
         ):
             raise ValueError("hydro must be a square K-by-K matrix in valid model bounds")
-        self._nlev = k = self._h.shape[0]
-        self._nmodes = (self.truncation + 1) ** 2
-        self._state_size = (3 * k + 1) * self.nmodes
-        self._m = _readonly(_copy_f64(temperature_divergence, "temperature_divergence", (k, k)))
-        self._g = _readonly(_copy_f64(pressure_geopotential, "pressure_geopotential", (k,)))
-        self._s = _readonly(_copy_f64(sigma_thickness, "sigma_thickness", (k,)))
+        k = int(self._h.shape[0])
+        self._nlev: int = k
+        self._nmodes: int = (self.truncation + 1) ** 2
+        self._state_size: int = (3 * k + 1) * self.nmodes
+        self._m: np.ndarray = _readonly(
+            _copy_f64(temperature_divergence, "temperature_divergence", (k, k))
+        )
+        self._g: np.ndarray = _readonly(
+            _copy_f64(pressure_geopotential, "pressure_geopotential", (k,))
+        )
+        self._s: np.ndarray = _readonly(_copy_f64(sigma_thickness, "sigma_thickness", (k,)))
         if np.any(self._s <= 0.0) or not np.isclose(self._s.sum(), 1.0, atol=1e-12, rtol=0.0):
             raise ValueError("sigma_thickness must be positive and sum to one")
         shape = (k, self.truncation + 1)
-        self._rv = _readonly(_copy_f64(rayleigh_vor, "rayleigh_vor", shape))
-        self._rd = _readonly(_copy_f64(rayleigh_div, "rayleigh_div", shape))
-        self._rt = _readonly(_copy_f64(newtonian_T, "newtonian_T", shape))
+        self._rv: np.ndarray = _readonly(_copy_f64(rayleigh_vor, "rayleigh_vor", shape))
+        self._rd: np.ndarray = _readonly(_copy_f64(rayleigh_div, "rayleigh_div", shape))
+        self._rt: np.ndarray = _readonly(_copy_f64(newtonian_T, "newtonian_T", shape))
         if any(np.any(a < 0.0) for a in (self._rv, self._rd, self._rt)):
             raise ValueError("damping rates must be nonnegative")
-        self._base = _readonly(_copy_f64(basic_pressure_pa, "basic_pressure_pa"))
+        self._base: np.ndarray = _readonly(_copy_f64(basic_pressure_pa, "basic_pressure_pa"))
         if self._base.ndim != 2 or self._base.size == 0 or np.any(self._base < 1.0):
             raise ValueError("basic_pressure_pa must be a nonempty 2D pressure grid >= 1 Pa")
         if not callable(synthesize_log_pressure) or not callable(analyze_log_pressure):
             raise ValueError("explicit scalar pressure transforms are required")
-        self._synthesize = synthesize_log_pressure
-        self._analyze = analyze_log_pressure
-        self._owner = object()
+        self._synthesize: Callable[[np.ndarray], np.ndarray] = synthesize_log_pressure
+        self._analyze: Callable[[np.ndarray], np.ndarray] = analyze_log_pressure
+        self._owner: object = object()
 
         degrees = np.concatenate(
             [np.arange(self.truncation + 1)]
@@ -244,7 +249,11 @@ class LegacyTwoLevelTime:
             self._lap = _readonly(-(n * (n + 1.0) / r) / r)
         if not np.isfinite(self._lap).all() or not np.all(self._lap[1:] < 0.0):
             raise ValueError("Laplacian eigenvalues must be representable")
-        self._stages = (self.delta / 4.0, self.delta / 2.0, float(self.delta))
+        self._stages: tuple[float, float, float] = (
+            self.delta / 4.0,
+            self.delta / 2.0,
+            float(self.delta),
+        )
         # A matrix and its permutation per degree/stage; count actual
         # float64/int64 elements. The temporary setup product is O(K²).
         if (
@@ -258,7 +267,7 @@ class LegacyTwoLevelTime:
             raise ValueError(
                 f"historical midpoint factors require {estimate} bytes; cap is {max_factor_bytes}"
             )
-        self._factor_bytes = estimate
+        self._factor_bytes: int = estimate
         hm = self._h @ self._m
         self._factors = {}
         with np.errstate(over="raise", invalid="raise", divide="raise"):

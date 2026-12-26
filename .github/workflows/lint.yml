@@ -28,12 +28,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Ruff and clang-format
+      - name: Install Ruff, clang-format, and mypy
         run: >-
-          python -m pip install --no-cache-dir --only-binary=:all: ruff==0.17.6 clang-format==18.1.8
+          python -m pip install --no-cache-dir --only-binary=:all: ruff==0.17.6 clang-format==18.1.8 mypy==2.4.1
 
       - name: Check Python lint and formatting
         run: make lint
+
+      - name: Check Python static types
+        run: make typecheck
 
       - name: Check Python and C/C++ formatting
         run: make format-check
