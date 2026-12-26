@@ -369,13 +369,24 @@ class LegacyAIMSteadyDry:
         self._factors = tuple(factors)
         self._lapack_functions = functions
 
-    def _precondition(self, v):
+    def _precondition(self, v, packed_column=None, order_peaks=None):
+        # Every true FP64 output is precisely one LAPACK FP32 value times
+        # the order's recorded FP64 scale. Save those two original operands
+        # rather than rounding the physical preconditioned vector again.
+        cursor = 0
         _, sgbtrs, _, cgbtrs = self._lapack_functions
         out = np.zeros_like(v)
         for m, ((r, i), (lu, piv, b)) in enumerate(zip(self._indexes, self._factors, strict=True)):
             vals = v[r] if i is None else v[r] + 1j * v[i]
             peak = float(np.max(np.abs(vals), initial=0.0))
+            n = len(r)
+            width = n if i is None else 2 * n
+            if packed_column is not None:
+                order_peaks[m] = peak
             if peak == 0.0:
+                if packed_column is not None:
+                    packed_column[cursor : cursor + width] = 0.0
+                cursor += width
                 continue
             rhs = np.asarray(vals / peak, dtype=lu.dtype, order="F")[:, None]
             y, info = (sgbtrs if m == 0 else cgbtrs)(lu, b, b, rhs, piv, overwrite_b=True)
@@ -383,6 +394,11 @@ class LegacyAIMSteadyDry:
                 raise FloatingPointError(
                     f"banded preconditioner solve failed for m={m}, info={info}"
                 )
+            if packed_column is not None:
+                packed_column[cursor : cursor + n] = y[:, 0].real
+                if i is not None:
+                    packed_column[cursor + n : cursor + width] = y[:, 0].imag
+            cursor += width
             out[r] = y[:, 0].real.astype(np.float64) * peak
             if i is not None:
                 out[i] = y[:, 0].imag.astype(np.float64) * peak
@@ -390,12 +406,38 @@ class LegacyAIMSteadyDry:
             raise FloatingPointError("nonfinite preconditioned state")
         return out
 
-    def _iterate(self, b, tol, restart, max_iter):
+    def _add_cached_update(self, x, cache, order_peaks, coefficients, tile):
+        # Restore exact preconditioned FP64 entries in row batches. The
+        # outer Arnoldi action and final residual never use a rounded Z.
+        cols = len(coefficients)
+        cursor = 0
+        for m, (r, i) in enumerate(self._indexes):
+            for ids in (r,) if i is None else (r, i):
+                for lo in range(0, len(ids), len(tile)):
+                    count = min(len(tile), len(ids) - lo)
+                    values = tile[:count, :cols]
+                    start = cursor + lo
+                    np.multiply(
+                        cache[start : start + count, :cols],
+                        order_peaks[m, :cols],
+                        out=values,
+                    )
+                    x[ids[lo : lo + count]] += values @ coefficients
+                cursor += len(ids)
+
+    def _iterate(self, b, tol, restart, max_iter, compressed):
         # b has been normalized to unit scaled L2. These two Krylov bases
         # are allocated exactly once, reused for every restart, and released
         # on return before the independent final streamed verification.
         V = np.empty((self._q, restart + 1), order="F")
-        Z = np.empty((self._q, restart), order="F")
+        if compressed:
+            Z = np.empty((self._q, restart), dtype=np.float32, order="F")
+            peaks = np.empty((self._T + 1, restart), dtype=np.float64, order="F")
+            tile = np.empty(
+                (min(128, self._T * self._fields), restart), dtype=np.float64, order="F"
+            )
+        else:
+            Z = np.empty((self._q, restart), dtype=np.float64, order="F")
         H = np.empty((restart + 1, restart))
         rhs = np.empty(restart + 1)
         x = np.zeros(self._q)
@@ -413,8 +455,11 @@ class LegacyAIMSteadyDry:
             V[:, 0] = r / beta
             rhs[0] = beta
             for j in range(kmax):
-                Z[:, j] = self._precondition(V[:, j])
-                w = self._target(Z[:, j])
+                if compressed:
+                    w = self._target(self._precondition(V[:, j], Z[:, j], peaks[:, j]))
+                else:
+                    Z[:, j] = self._precondition(V[:, j])
+                    w = self._target(Z[:, j])
                 wn = _norm(w)
                 for _ in range(2):
                     h = V[:, : j + 1].T @ w
@@ -431,7 +476,10 @@ class LegacyAIMSteadyDry:
                 y = np.linalg.lstsq(sub, desired, rcond=None)[0]
                 estimate = _norm(sub @ y - desired)
                 if estimate <= tol or breakdown or j + 1 == kmax:
-                    x = x + Z[:, : j + 1] @ y
+                    if compressed:
+                        self._add_cached_update(x, Z, peaks, y, tile)
+                    else:
+                        x = x + Z[:, : j + 1] @ y
                     r = b - self._target(x)
                     rn = _norm(r)
                     if rn <= tol:
@@ -469,7 +517,19 @@ class LegacyAIMSteadyDry:
         restart = min(requested_restart, max_iter, self._q)
         # One V/Z pair + H/rhs and conservative auxiliary vector allowance;
         # library LAPACK/BLAS and the diagnostic/native workspaces are excluded.
-        workspace = (self._q * (2 * restart + 22) + 3 * (restart + 1) ** 2 + 12 * self._N) * 8
+        # The FP64 V basis, exact FP32 component cache plus FP64 peaks,
+        # and a bounded FP64 update tile. Include a full reconstructed
+        # column and margin for a BLAS copy of a final noncontiguous tile.
+        dense_workspace = (self._q * (2 * restart + 22) + 3 * (restart + 1) ** 2 + 12 * self._N) * 8
+        packed_workspace = (
+            (self._q * (restart + 23) + 3 * (restart + 1) ** 2 + 12 * self._N) * 8
+            + self._q * restart * 4
+            + (self._T + 1 + 2 * min(128, self._T * self._fields)) * restart * 8
+        )
+        # Small problems/restarts may cost *more* to tile and store scales.
+        # Keep their original FP64 path and valid pre-existing budget.
+        compressed = packed_workspace < dense_workspace
+        workspace = min(packed_workspace, dense_workspace)
         if workspace > self._work_cap:
             raise ValueError(
                 f"estimated AIM workspace bytes {workspace} exceed cap {self._work_cap}"
@@ -503,7 +563,7 @@ class LegacyAIMSteadyDry:
             new_setup = self._factors is None
             self._ensure_factors()
             setup_this_solve = self._setup_calls if new_setup else 0
-            v, nit, term = self._iterate(b / bnorm, tol, restart, max_iter)
+            v, nit, term = self._iterate(b / bnorm, tol, restart, max_iter, compressed)
             x = self._pack(v * bnorm)
         # Krylov arrays owned by _iterate have been released at this point.
         fstage = self._full.apply_operator(x) + fm
