@@ -146,6 +146,85 @@ def test_agents_and_makefile_ci_parity():
     ) in makefile
 
 
+def test_linux_ccache_ci_contract():
+    yaml = pytest.importorskip("yaml")
+    repo_root = Path(__file__).resolve().parents[1]
+    ci_doc = yaml.load(
+        (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    agents_md = (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+
+    build_job = ci_doc["jobs"]["build-and-test"]
+    cpp_job = ci_doc["jobs"]["cpp-tests"]
+
+    # Preserve parallel execution between build-and-test and cpp-tests.
+    assert "needs" not in build_job
+    assert "needs" not in cpp_job
+
+    for job, install_step_name in (
+        (build_job, "Install system dependencies (Ubuntu)"),
+        (cpp_job, "Install C++ build dependencies (Ubuntu)"),
+    ):
+        steps = job["steps"]
+        cfg_step = next(s for s in steps if s.get("name") == "Configure ccache (Linux)")
+        cfg_run = cfg_step["run"]
+        assert 'echo "CMAKE_C_COMPILER_LAUNCHER=ccache"' in cfg_run
+        assert 'echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"' in cfg_run
+        assert '"$GITHUB_ENV"' in cfg_run
+
+        install_step = next(s for s in steps if s.get("name") == install_step_name)
+        install_run = install_step["run"]
+        apt_idx = install_run.index("apt-get install")
+        path_snippet = 'echo "/usr/lib/ccache" >> "$GITHUB_PATH"'
+        assert path_snippet in install_run
+        assert install_run.index(path_snippet) > apt_idx
+
+    build_steps = build_job["steps"]
+    linux_cache = next(
+        s for s in build_steps if s.get("name") == "Cache ccache compiler objects (Linux)"
+    )
+    win_cache = next(
+        s for s in build_steps if s.get("name") == "Cache sccache compiler objects (Windows)"
+    )
+    expected_hash = (
+        "hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp', 'tests/*.c')"
+    )
+    assert expected_hash in linux_cache["with"]["key"]
+    assert expected_hash in win_cache["with"]["key"]
+
+    linux_install = next(
+        s
+        for s in build_steps
+        if s.get("name") == "Install editable package and test extras (Linux)"
+    )
+    cmake_args = linux_install["env"]["CMAKE_ARGS"]
+    assert "-DCMAKE_C_COMPILER_LAUNCHER=ccache" in cmake_args
+    assert "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" in cmake_args
+    assert "ccache --print-stats" in linux_install["run"]
+    assert 'test "${cacheable}" -gt 0' in linux_install["run"]
+
+    step_names = [s.get("name") for s in build_steps]
+    pytest_idx = step_names.index("Run test suite")
+    stats_idx = step_names.index("Report ccache stats (Linux)")
+    assert stats_idx > pytest_idx
+    stats_step = build_steps[stats_idx]
+    assert stats_step["if"] == "runner.os == 'Linux' && always()"
+    assert "ccache -s -v || true" in stats_step["run"]
+
+    cpp_build = next(
+        s
+        for s in cpp_job["steps"]
+        if s.get("name") == "Configure and build C++ libraries and tests with CMake (Linux)"
+    )
+    assert "-DCMAKE_C_COMPILER_LAUNCHER=ccache" in cpp_build["run"]
+    assert "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" in cpp_build["run"]
+
+    assert "CMAKE_C_COMPILER_LAUNCHER=ccache" in agents_md
+    assert "CMAKE_CXX_COMPILER_LAUNCHER=ccache" in agents_md
+    assert "/usr/lib/ccache" in agents_md
+
+
 @pytest.mark.skipif(
     sys.platform == "win32" or not all(shutil.which(cmd) for cmd in ("make", "cmake", "ctest")),
     reason="Makefile ctest integration requires POSIX make, cmake, and ctest",
