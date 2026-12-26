@@ -125,7 +125,11 @@ if(_openlbm_enable_avx2_dispatch)
         cpp/src/solver_kernels_avx2.cpp
     )
     list(APPEND _openlbm_sources ${_openlbm_avx2_sources})
-    if(MSVC)
+    if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
+            COMPILE_OPTIONS "/arch:AVX2;/clang:-fno-lto"
+        )
+    elseif(MSVC)
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2;/GL-"
         )
@@ -208,10 +212,9 @@ function(_openlbm_configure_library target_name)
             "${CMAKE_CURRENT_BINARY_DIR}/generated"
     )
 
-    target_compile_definitions(${target_name}
-        PRIVATE
-            $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX>
-    )
+    if(WIN32)
+        target_compile_definitions(${target_name} PRIVATE NOMINMAX)
+    endif()
     if(_openlbm_enable_avx2_dispatch)
         target_compile_definitions(${target_name} PRIVATE OPENLBM_ENABLE_AVX2_DISPATCH=1)
     endif()

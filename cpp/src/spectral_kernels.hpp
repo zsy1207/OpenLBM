@@ -76,109 +76,80 @@ inline SpectralScratchView make_scratch_view(SpectralTransform::ThreadScratch& s
 }
 
 } // namespace detail
-
-namespace kernels::baseline {
-
-void g2s_2d_impl(const detail::SpectralKernelContext& ctx, const double* grid_in, double* spec_out,
-                 const detail::SpectralScratchView& sc) noexcept;
-
-void s2g_2d_impl(const detail::SpectralKernelContext& ctx, const double* spec_in, double* grid_out,
-                 const detail::SpectralScratchView& sc) noexcept;
-
-void g2s_batch_impl(const detail::SpectralKernelContext& ctx, const double* grid_in,
-                    double* spec_out, int nlev, std::size_t grid_stride,
-                    const detail::SpectralScratchView& sc) noexcept;
-
-void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double* const* grid_in,
-                          double* const* spec_out, int nfields, int nlev, std::size_t grid_stride,
-                          const detail::SpectralScratchView& sc) noexcept;
-
-void s2g_batch_impl(const detail::SpectralKernelContext& ctx, const double* spec_in,
-                    double* grid_out, int nlev, std::size_t grid_stride,
-                    const detail::SpectralScratchView& sc) noexcept;
-
-void s2g_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double* const* spec_in,
-                          double* const* grid_out, int nfields, int nlev, std::size_t grid_stride,
-                          const detail::SpectralScratchView& sc) noexcept;
-
-void grad_2d_impl(const detail::SpectralKernelContext& ctx, const double* f_spec, double* df_dx,
-                  double* df_dy, const detail::SpectralScratchView& sc) noexcept;
-
-void vordiv_to_uv_2d_impl(const detail::SpectralKernelContext& ctx, const double* vor_spec,
-                          const double* div_spec, double* u_grid, double* v_grid,
-                          const detail::SpectralScratchView& sc) noexcept;
-
-void vordiv_to_uv_batch_impl(const detail::SpectralKernelContext& ctx, const double* vor_spec,
-                             const double* div_spec, double* u_grid, double* v_grid, int nlev,
-                             std::size_t grid_stride,
-                             const detail::SpectralScratchView& sc) noexcept;
-
-void curl_div_2d_impl(const detail::SpectralKernelContext& ctx, const double* A_grid,
-                      const double* B_grid, double* curl_spec, double* div_spec,
-                      const detail::SpectralScratchView& sc) noexcept;
-
-void curl_div_batch_impl(const detail::SpectralKernelContext& ctx, const double* A_grid,
-                         const double* B_grid, double* curl_spec, double* div_spec, int nlev,
-                         std::size_t grid_stride, const detail::SpectralScratchView& sc) noexcept;
-
-void zonal_projection_matrix_impl(const detail::SpectralKernelContext& ctx, int m,
-                                  const double* g_lat, double* M_out,
-                                  const detail::SpectralScratchView& sc) noexcept;
-
-} // namespace kernels::baseline
-
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-namespace kernels::avx2 {
-
-void g2s_2d_impl(const detail::SpectralKernelContext& ctx, const double* grid_in, double* spec_out,
-                 const detail::SpectralScratchView& sc) noexcept;
-
-void s2g_2d_impl(const detail::SpectralKernelContext& ctx, const double* spec_in, double* grid_out,
-                 const detail::SpectralScratchView& sc) noexcept;
-
-void g2s_batch_impl(const detail::SpectralKernelContext& ctx, const double* grid_in,
-                    double* spec_out, int nlev, std::size_t grid_stride,
-                    const detail::SpectralScratchView& sc) noexcept;
-
-void g2s_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double* const* grid_in,
-                          double* const* spec_out, int nfields, int nlev, std::size_t grid_stride,
-                          const detail::SpectralScratchView& sc) noexcept;
-
-void s2g_batch_impl(const detail::SpectralKernelContext& ctx, const double* spec_in,
-                    double* grid_out, int nlev, std::size_t grid_stride,
-                    const detail::SpectralScratchView& sc) noexcept;
-
-void s2g_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double* const* spec_in,
-                          double* const* grid_out, int nfields, int nlev, std::size_t grid_stride,
-                          const detail::SpectralScratchView& sc) noexcept;
-
-void grad_2d_impl(const detail::SpectralKernelContext& ctx, const double* f_spec, double* df_dx,
-                  double* df_dy, const detail::SpectralScratchView& sc) noexcept;
-
-void vordiv_to_uv_2d_impl(const detail::SpectralKernelContext& ctx, const double* vor_spec,
-                          const double* div_spec, double* u_grid, double* v_grid,
-                          const detail::SpectralScratchView& sc) noexcept;
-
-void vordiv_to_uv_batch_impl(const detail::SpectralKernelContext& ctx, const double* vor_spec,
-                             const double* div_spec, double* u_grid, double* v_grid, int nlev,
-                             std::size_t grid_stride,
-                             const detail::SpectralScratchView& sc) noexcept;
-
-void curl_div_2d_impl(const detail::SpectralKernelContext& ctx, const double* A_grid,
-                      const double* B_grid, double* curl_spec, double* div_spec,
-                      const detail::SpectralScratchView& sc) noexcept;
-
-void curl_div_batch_impl(const detail::SpectralKernelContext& ctx, const double* A_grid,
-                         const double* B_grid, double* curl_spec, double* div_spec, int nlev,
-                         std::size_t grid_stride, const detail::SpectralScratchView& sc) noexcept;
-
-void zonal_projection_matrix_impl(const detail::SpectralKernelContext& ctx, int m,
-                                  const double* g_lat, double* M_out,
-                                  const detail::SpectralScratchView& sc) noexcept;
-
-} // namespace kernels::avx2
-#endif
-
 } // namespace openlbm
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_g2s_2d, g2s_2d_impl,
+                                 (const detail::SpectralKernelContext& ctx, const double* grid_in,
+                                  double* spec_out, const detail::SpectralScratchView& sc),
+                                 (ctx, grid_in, spec_out, sc));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_s2g_2d, s2g_2d_impl,
+                                 (const detail::SpectralKernelContext& ctx, const double* spec_in,
+                                  double* grid_out, const detail::SpectralScratchView& sc),
+                                 (ctx, spec_in, grid_out, sc));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_g2s_batch, g2s_batch_impl,
+                                 (const detail::SpectralKernelContext& ctx, const double* grid_in,
+                                  double* spec_out, int nlev, std::size_t grid_stride,
+                                  const detail::SpectralScratchView& sc),
+                                 (ctx, grid_in, spec_out, nlev, grid_stride, sc));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_g2s_batch_multi, g2s_batch_multi_impl,
+                                 (const detail::SpectralKernelContext& ctx,
+                                  const double* const* grid_in, double* const* spec_out,
+                                  int nfields, int nlev, std::size_t grid_stride,
+                                  const detail::SpectralScratchView& sc),
+                                 (ctx, grid_in, spec_out, nfields, nlev, grid_stride, sc));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_s2g_batch, s2g_batch_impl,
+                                 (const detail::SpectralKernelContext& ctx, const double* spec_in,
+                                  double* grid_out, int nlev, std::size_t grid_stride,
+                                  const detail::SpectralScratchView& sc),
+                                 (ctx, spec_in, grid_out, nlev, grid_stride, sc));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_s2g_batch_multi, s2g_batch_multi_impl,
+                                 (const detail::SpectralKernelContext& ctx,
+                                  const double* const* spec_in, double* const* grid_out,
+                                  int nfields, int nlev, std::size_t grid_stride,
+                                  const detail::SpectralScratchView& sc),
+                                 (ctx, spec_in, grid_out, nfields, nlev, grid_stride, sc));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_grad_2d, grad_2d_impl,
+                                 (const detail::SpectralKernelContext& ctx, const double* f_spec,
+                                  double* df_dx, double* df_dy,
+                                  const detail::SpectralScratchView& sc),
+                                 (ctx, f_spec, df_dx, df_dy, sc));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_vordiv_to_uv_2d, vordiv_to_uv_2d_impl,
+                                 (const detail::SpectralKernelContext& ctx, const double* vor_spec,
+                                  const double* div_spec, double* u_grid, double* v_grid,
+                                  const detail::SpectralScratchView& sc),
+                                 (ctx, vor_spec, div_spec, u_grid, v_grid, sc));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_vordiv_to_uv_batch, vordiv_to_uv_batch_impl,
+                                 (const detail::SpectralKernelContext& ctx, const double* vor_spec,
+                                  const double* div_spec, double* u_grid, double* v_grid, int nlev,
+                                  std::size_t grid_stride, const detail::SpectralScratchView& sc),
+                                 (ctx, vor_spec, div_spec, u_grid, v_grid, nlev, grid_stride, sc));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_curl_div_2d, curl_div_2d_impl,
+                                 (const detail::SpectralKernelContext& ctx, const double* A_grid,
+                                  const double* B_grid, double* curl_spec, double* div_spec,
+                                  const detail::SpectralScratchView& sc),
+                                 (ctx, A_grid, B_grid, curl_spec, div_spec, sc));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_curl_div_batch, curl_div_batch_impl,
+                                 (const detail::SpectralKernelContext& ctx, const double* A_grid,
+                                  const double* B_grid, double* curl_spec, double* div_spec,
+                                  int nlev, std::size_t grid_stride,
+                                  const detail::SpectralScratchView& sc),
+                                 (ctx, A_grid, B_grid, curl_spec, div_spec, nlev, grid_stride, sc));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_zonal_projection_matrix,
+                                 zonal_projection_matrix_impl,
+                                 (const detail::SpectralKernelContext& ctx, int m,
+                                  const double* g_lat, double* M_out,
+                                  const detail::SpectralScratchView& sc),
+                                 (ctx, m, g_lat, M_out, sc));
 
 #endif // OPENLBM_SPECTRAL_KERNELS_HPP

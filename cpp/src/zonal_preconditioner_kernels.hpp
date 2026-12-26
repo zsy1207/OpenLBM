@@ -104,52 +104,15 @@ struct ZonalApplyKernelContext {
 
 } // namespace openlbm::detail
 
-namespace openlbm::kernels::baseline {
+OPENLBM_DUAL_ISA_KERNEL(void, dispatch_zonal_build_wavenumber,
+                        zonal_preconditioner_build_wavenumber,
+                        (int m, const detail::ZonalBuildKernelContext& ctx,
+                         const detail::ZonalBuildScratchView& sc),
+                        (m, ctx, sc));
 
-void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernelContext& ctx,
-                                           const detail::ZonalBuildScratchView& sc);
-
-void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ctx, const double* r,
-                                double* z, float* scratch) noexcept;
-
-} // namespace openlbm::kernels::baseline
-
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-namespace openlbm::kernels::avx2 {
-
-void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernelContext& ctx,
-                                           const detail::ZonalBuildScratchView& sc);
-
-void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ctx, const double* r,
-                                double* z, float* scratch) noexcept;
-
-} // namespace openlbm::kernels::avx2
-#endif
-
-namespace openlbm::detail {
-
-inline void dispatch_zonal_build_wavenumber(int m, const ZonalBuildKernelContext& ctx,
-                                            const ZonalBuildScratchView& sc) {
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (use_avx2_fma()) {
-        kernels::avx2::zonal_preconditioner_build_wavenumber(m, ctx, sc);
-        return;
-    }
-#endif
-    kernels::baseline::zonal_preconditioner_build_wavenumber(m, ctx, sc);
-}
-
-inline void dispatch_zonal_apply(int m, const ZonalApplyKernelContext& ctx, const double* r,
-                                 double* z, float* scratch) noexcept {
-#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
-    if (use_avx2_fma()) {
-        kernels::avx2::zonal_preconditioner_apply(m, ctx, r, z, scratch);
-        return;
-    }
-#endif
-    kernels::baseline::zonal_preconditioner_apply(m, ctx, r, z, scratch);
-}
-
-} // namespace openlbm::detail
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_zonal_apply, zonal_preconditioner_apply,
+                                 (int m, const detail::ZonalApplyKernelContext& ctx,
+                                  const double* r, double* z, float* scratch),
+                                 (m, ctx, r, z, scratch));
 
 #endif // OPENLBM_ZONAL_PRECONDITIONER_KERNELS_HPP
