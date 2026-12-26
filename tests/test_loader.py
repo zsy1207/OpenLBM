@@ -96,6 +96,7 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         "openlbm_solve_steady_spec_with_norm",
         "openlbm_solve_steady_grid_with_norm",
         "openlbm_compute_residual_diagnostics",
+        "openlbm_integrate_skips_null_info",
         "openlbm_integrate_spec_ex",
         "openlbm_integrate_grid_ex",
     ):
@@ -1416,6 +1417,7 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
         "openlbm_solve_steady_spec_with_norm",
         "openlbm_solve_steady_grid_with_norm",
         "openlbm_compute_residual_diagnostics",
+        "openlbm_integrate_skips_null_info",
         "openlbm_integrate_spec_ex",
         "openlbm_integrate_grid_ex",
     }
@@ -1444,6 +1446,8 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
     v01_core.lib = _V01LibProxy(real_core.lib)
     v01_core._bind()
     assert v01_core.has_supports_solver_type is False
+    assert v01_core.has_integrate_skips_null_info is False
+    assert v01_core.integrate_skips_null_info() is False
     assert v01_core.supports_solver_type(SolverType.GMRES) is True
     assert v01_core.supports_solver_type(SolverType.BICGSTAB) is True
     assert v01_core.supports_solver_type(SolverType.GMRES_LOWMEM) is False

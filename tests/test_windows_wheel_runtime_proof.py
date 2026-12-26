@@ -280,6 +280,7 @@ openlbm_grid_to_spec_2d
 openlbm_grid_to_spec_3d
 openlbm_integrate_grid
 openlbm_integrate_grid_ex
+openlbm_integrate_skips_null_info
 openlbm_integrate_spec
 openlbm_integrate_spec_ex
 openlbm_is_grid_quadratic
@@ -381,7 +382,7 @@ def _mock_pe(monkeypatch, *, direct=(), delayed=(), export_problem=None, native=
     return image
 
 
-def test_actual_export_table_requires_all_51_and_exact_omp(monkeypatch):
+def test_actual_export_table_requires_all_52_and_exact_omp(monkeypatch):
     module = _load()
     _mock_pe(monkeypatch, direct=("KERNEL32.dll", "vcomp140.dll"))
     assert set(module.actual_c_exports(b"synthetic")) == EXPECTED_C_EXPORTS

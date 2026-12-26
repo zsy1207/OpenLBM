@@ -342,6 +342,7 @@ def _audit_elf_isa_isolation(
             "zonal_preconditioner_apply",
             "zonal_preconditioner_build_wavenumber",
             "apply_phase2_tile_impl",
+            "apply_phase4_tile_impl",
             "solve_bicgstab_ex_impl",
         ]
         for kernel in required_avx2_entrypoints:
@@ -355,6 +356,7 @@ def _audit_elf_isa_isolation(
             "zonal_preconditioner_apply",
             "zonal_preconditioner_build_wavenumber",
             "apply_phase2_tile_impl",
+            "apply_phase4_tile_impl",
             "solve_bicgstab_ex_impl",
         ):
             matches = [counts for fn, counts in avx2_kernel_stats.items() if kernel in fn]
@@ -563,3 +565,336 @@ def test_x86_64_hidden_visibility_isa_isolation_and_wheel_audit(tmp_path: Path, 
     assert wheel_summary["non_avx2_leaks"] == 0
     assert wheel_summary["avx2_ymm_instructions"] > 0
     assert wheel_summary["avx2_fma_instructions"] > 0
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="Linux x86-64 GNU gold linker compatibility check",
+)
+def test_cmake_gold_linker_compatibility_and_skbuild_fail_closed(tmp_path: Path):
+    """GNU gold must succeed on standalone builds, fail closed on SKBUILD, and invalidate cache."""
+    cmake = shutil.which("cmake")
+    ctest = shutil.which("ctest")
+    ld_gold = shutil.which("ld.gold")
+    if cmake is None or ctest is None or ld_gold is None:
+        pytest.skip("cmake, ctest, or ld.gold not available")
+
+    # 1. Standalone Linux build with GNU gold skips the unsupported INSERT AFTER
+    #    linker script, links libopenlbm.so, and passes cpp_simd_dispatch_test.
+    gold_build_dir = tmp_path / "gold-standalone-build"
+    cfg_gold = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(gold_build_dir),
+            "-DSKBUILD=OFF",
+            "-DBUILD_TESTING=ON",
+            "-DOPENLBM_BUILD_STATIC=OFF",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=gold",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "continuing standalone build without dedicated .text.openlbm.avx2" in cfg_gold.stdout
+
+    subprocess.run(
+        [
+            cmake,
+            "--build",
+            str(gold_build_dir),
+            "--target",
+            "openlbm",
+            "cpp_simd_dispatch_test",
+            "--parallel",
+        ],
+        check=True,
+    )
+    gold_lib = gold_build_dir / "libopenlbm.so"
+    assert gold_lib.is_file(), f"Missing built library {gold_lib}"
+
+    subprocess.run(
+        [
+            ctest,
+            "--test-dir",
+            str(gold_build_dir),
+            "--output-on-failure",
+            "-R",
+            "^cpp_simd_dispatch_test",
+        ],
+        check=True,
+    )
+
+    # 2. Re-configuring the same standalone build directory for a wheel build
+    #    (SKBUILD=ON) must still fail closed even though the reused cache holds
+    #    OPENLBM_REQUIRE_AVX2_SECTION=OFF from the standalone configure.
+    cfg_reused_skbuild = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(gold_build_dir),
+            "-DSKBUILD=ON",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=gold",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cfg_reused_skbuild.returncode != 0, (
+        "Expected reused standalone build dir reconfigured with SKBUILD=ON + -fuse-ld=gold to fail"
+    )
+    reused_err = cfg_reused_skbuild.stdout + "\n" + cfg_reused_skbuild.stderr
+    assert "SKBUILD" in reused_err
+    assert "GNU ld" in reused_err and "LLD" in reused_err
+
+    # 3. Re-configuring the same build directory back to standalone with default
+    #    linker flags must invalidate the cached probe result and re-enable
+    #    .text.openlbm.avx2.
+    readelf = shutil.which("readelf")
+    if readelf is not None:
+        gold_sections, _ = _read_exec_sections(readelf, gold_lib)
+        assert _AVX2_SECTION_NAME not in gold_sections
+
+        subprocess.run(
+            [
+                cmake,
+                "-S",
+                str(_REPO_ROOT),
+                "-B",
+                str(gold_build_dir),
+                "-DSKBUILD=OFF",
+                "-DBUILD_TESTING=OFF",
+                "-DOPENLBM_BUILD_STATIC=OFF",
+                "-DOPENLBM_NATIVE_ARCH=OFF",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DCMAKE_SHARED_LINKER_FLAGS=",
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [cmake, "--build", str(gold_build_dir), "--target", "openlbm", "--parallel"],
+            check=True,
+        )
+        reconfigured_sections, _ = _read_exec_sections(readelf, gold_lib)
+        assert _AVX2_SECTION_NAME in reconfigured_sections
+
+    # 4. Fresh wheel builds (SKBUILD=ON) must fail closed at CMake configure time
+    #    when the linker rejects the script, and standalone builds with explicit
+    #    OPENLBM_REQUIRE_AVX2_SECTION=ON must likewise fail closed.
+    skbuild_gold_dir = tmp_path / "gold-skbuild-build"
+    cfg_skbuild = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(skbuild_gold_dir),
+            "-DSKBUILD=ON",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=gold",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cfg_skbuild.returncode != 0, "Expected SKBUILD=ON + -fuse-ld=gold to fail at configure"
+    combined_err = cfg_skbuild.stdout + "\n" + cfg_skbuild.stderr
+    assert "SKBUILD" in combined_err
+    assert "GNU ld" in combined_err and "LLD" in combined_err
+
+    cfg_standalone_strict = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(tmp_path / "gold-standalone-strict-build"),
+            "-DSKBUILD=OFF",
+            "-DOPENLBM_REQUIRE_AVX2_SECTION=ON",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=gold",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cfg_standalone_strict.returncode != 0, (
+        "Expected SKBUILD=OFF + OPENLBM_REQUIRE_AVX2_SECTION=ON + -fuse-ld=gold to fail"
+    )
+    strict_err = cfg_standalone_strict.stdout + "\n" + cfg_standalone_strict.stderr
+    assert "OPENLBM_REQUIRE_AVX2_SECTION=ON" in strict_err
+    assert "GNU ld" in strict_err and "LLD" in strict_err
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="Linux x86-64 Ninja Multi-Config linker validation check",
+)
+def test_cmake_ninja_multi_config_release_linker_validation(tmp_path: Path):
+    """Ninja Multi-Config must probe Release-specific linker flags independently."""
+    cmake = shutil.which("cmake")
+    ninja = shutil.which("ninja")
+    ld_gold = shutil.which("ld.gold")
+    if cmake is None or ninja is None or ld_gold is None:
+        pytest.skip("cmake, ninja, or ld.gold not available")
+
+    # 1. Standalone Ninja Multi-Config with Release-only GNU gold must omit the
+    #    unsupported linker script only for Release while keeping it for Debug,
+    #    and building --config Release must succeed.
+    mc_dir = tmp_path / "ninja-mc-build"
+    cfg_standalone = subprocess.run(
+        [
+            cmake,
+            "-G",
+            "Ninja Multi-Config",
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(mc_dir),
+            "-DSKBUILD=OFF",
+            "-DBUILD_TESTING=OFF",
+            "-DOPENLBM_BUILD_STATIC=OFF",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=-fuse-ld=gold",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Release" in cfg_standalone.stdout
+    assert (
+        "continuing standalone build without dedicated .text.openlbm.avx2" in cfg_standalone.stdout
+    )
+
+    debug_link_flags = "\n".join(
+        line
+        for line in (mc_dir / "CMakeFiles" / "impl-Debug.ninja")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if "LINK_FLAGS =" in line
+    )
+    release_link_flags = "\n".join(
+        line
+        for line in (mc_dir / "CMakeFiles" / "impl-Release.ninja")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if "LINK_FLAGS =" in line
+    )
+    assert "openlbm_avx2_section.ld" in debug_link_flags
+    assert "openlbm_avx2_section.ld" not in release_link_flags
+    assert "-fuse-ld=gold" in release_link_flags
+
+    subprocess.run(
+        [
+            cmake,
+            "--build",
+            str(mc_dir),
+            "--config",
+            "Release",
+            "--target",
+            "openlbm",
+            "--parallel",
+        ],
+        check=True,
+    )
+    release_lib = mc_dir / "Release" / "libopenlbm.so"
+    assert release_lib.is_file(), f"Missing built library {release_lib}"
+    readelf = shutil.which("readelf")
+    if readelf is not None:
+        release_sections, _ = _read_exec_sections(readelf, release_lib)
+        assert _AVX2_SECTION_NAME not in release_sections
+
+    # 2. Re-configuring the same multi-config build directory for a wheel build
+    #    (SKBUILD=ON) with Release-only GNU gold must fail closed at configure time.
+    cfg_reused_skbuild = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(mc_dir),
+            "-DSKBUILD=ON",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=-fuse-ld=gold",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cfg_reused_skbuild.returncode != 0, (
+        "Expected reused Ninja Multi-Config dir with SKBUILD=ON + Release gold to fail"
+    )
+    reused_err = cfg_reused_skbuild.stdout + "\n" + cfg_reused_skbuild.stderr
+    assert "Release" in reused_err
+    assert "SKBUILD" in reused_err
+    assert "GNU ld" in reused_err and "LLD" in reused_err
+
+    # 3. Fresh Ninja Multi-Config wheel configure with Release-only GNU gold
+    #    (empty CMAKE_BUILD_TYPE) must also fail closed at configure time.
+    cfg_fresh_skbuild = subprocess.run(
+        [
+            cmake,
+            "-G",
+            "Ninja Multi-Config",
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(tmp_path / "ninja-mc-skbuild-gold"),
+            "-DSKBUILD=ON",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=-fuse-ld=gold",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cfg_fresh_skbuild.returncode != 0, (
+        "Expected fresh Ninja Multi-Config SKBUILD=ON + Release gold to fail at configure"
+    )
+    fresh_err = cfg_fresh_skbuild.stdout + "\n" + cfg_fresh_skbuild.stderr
+    assert "Release" in fresh_err
+    assert "SKBUILD" in fresh_err
+    assert "GNU ld" in fresh_err and "LLD" in fresh_err
+
+    # 4. Clearing Release gold flags in the multi-config build directory must
+    #    invalidate the Release probe cache, allow SKBUILD=ON configure, and
+    #    emit .text.openlbm.avx2 in Release/libopenlbm.so.
+    subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(mc_dir),
+            "-DSKBUILD=ON",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            cmake,
+            "--build",
+            str(mc_dir),
+            "--config",
+            "Release",
+            "--target",
+            "openlbm",
+            "--parallel",
+        ],
+        check=True,
+    )
+    if readelf is not None:
+        reconfigured_sections, _ = _read_exec_sections(readelf, release_lib)
+        assert _AVX2_SECTION_NAME in reconfigured_sections

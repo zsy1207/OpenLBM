@@ -700,6 +700,17 @@ OPENLBM_C_API int openlbm_solve_steady_grid_with_norm(
     double* out_T, double* out_ps, OpenLBMSolveInfoEx* info_ex, OpenLBMResidualDiagnostics* diag);
 
 /**
+ * Return 1 if openlbm_integrate_spec() and openlbm_integrate_spec_ex() (as well
+ * as their grid wrappers) skip the trailing tendency-residual operator evaluation
+ * when the info output pointer is NULL, and 0 otherwise.
+ *
+ * Exporting this symbol advertises that passing NULL info avoids the extra
+ * trailing matvec, allowing callers (such as chunked trajectory drivers) to
+ * aggregate truthful matvec counts on both current and older native libraries.
+ */
+OPENLBM_C_API int openlbm_integrate_skips_null_info(void);
+
+/**
  * Integrate dx/dt = L(x) + f in spectral space for nsteps steps of size dt [s].
  * - x0_spec[state_size]: optional initial spectral state (NULL = zero).
  * - f_spec[state_size]: optional constant forcing spectral vector (NULL = zero).
