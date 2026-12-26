@@ -8,12 +8,13 @@ import operator
 import time as _time
 import warnings
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, fields, replace
 from enum import IntEnum
 from numbers import Real
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import numpy as np
 
@@ -623,6 +624,57 @@ def _inspect_xarray_data_vars(
         meta_dims[var_name] = dims
         meta_attrs[var_name] = dict(getattr(da, "attrs", {}))
     return meta_shapes, meta_dims, meta_attrs, time_dims
+
+
+def _load_metadata_first(
+    source: Any,
+    *,
+    backend: Literal["netcdf", "xarray"],
+    alias_table: Mapping[str, tuple[str, ...]],
+    kind: str,
+    allow_empty: bool,
+    max_bytes: int | None,
+    metadata_required_aliases: Mapping[str, tuple[str, ...]] | None = None,
+    pre_read_validate: Callable[..., None] | None = None,
+    stacklevel: int = 4,
+) -> tuple[dict[str, Any], dict[str, str | None], tuple[tuple[int, ...], ...]]:
+    """Run two-pass metadata-first resolution, selective reading, and warning emission."""
+    limit_bytes = _validate_max_bytes(max_bytes)
+    if backend == "netcdf":
+        ctx: AbstractContextManager[Any] = _open_netcdf_dataset(source)
+        coord_attr, inspect_vars, read_selected = (
+            "variables",
+            _inspect_netcdf_data_vars,
+            _read_netcdf_dataset,
+        )
+    elif backend == "xarray":
+        ctx = nullcontext(source)
+        coord_attr, inspect_vars, read_selected = "coords", _inspect_xarray_data_vars, _from_xarray
+    else:
+        raise ValueError(f"Unsupported metadata-first loader backend: {backend!r}")
+
+    with ctx as ds:
+        coord_lens = _validate_1d_coord_shapes_from_mapping(getattr(ds, coord_attr))
+        meta_shapes, meta_dims, meta_attrs, time_dims = inspect_vars(ds)
+        resolve_kwargs: dict[str, Any] = {
+            "var_attrs": meta_attrs,
+            "metadata_required_aliases": metadata_required_aliases,
+            "kind": kind,
+            "allow_empty": allow_empty,
+            "field_ndims": {name: len(shape) for name, shape in meta_shapes.items()},
+        }
+        resolved_meta = resolve_fields(
+            meta_shapes, alias_table, warn_unrecognized=False, **resolve_kwargs
+        )
+        if pre_read_validate is not None:
+            pre_read_validate(coord_lens, resolved_meta, meta_shapes, meta_dims, time_dims)
+        selected_vars = tuple(key for key in resolved_meta.values() if key is not None)
+        data = read_selected(ds, max_bytes=limit_bytes, variables=selected_vars)
+
+    resolve_fields(
+        meta_shapes, alias_table, warn_unrecognized=True, stacklevel=stacklevel, **resolve_kwargs
+    )
+    return data, resolved_meta, tuple(meta_shapes.values())
 
 
 def _validate_1d_coord(arr: Any, name: str) -> np.ndarray | None:
@@ -2904,32 +2956,13 @@ class DryLBM:
         ``hdiff_momentum_mode=HdiffMomentumMode.SHIFTED`` explicitly to migrate.
         """
         _preflight_transient_only_io(kwargs)
-        limit_bytes = _validate_max_bytes(max_bytes)
-        with _open_netcdf_dataset(path) as ds:
-            _validate_1d_coord_shapes_from_mapping(ds.variables)
-            meta_shapes, _meta_dims, meta_attrs, _time_dims = _inspect_netcdf_data_vars(ds)
-            meta_ndims = {name: len(shape) for name, shape in meta_shapes.items()}
-            resolved_meta = resolve_fields(
-                meta_shapes,
-                BASIC_STATE_ALIASES,
-                var_attrs=meta_attrs,
-                kind="basic-state",
-                allow_empty=allow_empty,
-                warn_unrecognized=False,
-                field_ndims=meta_ndims,
-            )
-            selected_vars = tuple(key for key in resolved_meta.values() if key is not None)
-            data = _read_netcdf_dataset(ds, max_bytes=limit_bytes, variables=selected_vars)
-
-        resolve_fields(
-            meta_shapes,
-            BASIC_STATE_ALIASES,
-            var_attrs=meta_attrs,
+        data, resolved_meta, fallback_shapes = _load_metadata_first(
+            path,
+            backend="netcdf",
+            alias_table=BASIC_STATE_ALIASES,
             kind="basic-state",
             allow_empty=allow_empty,
-            warn_unrecognized=True,
-            field_ndims=meta_ndims,
-            stacklevel=3,
+            max_bytes=max_bytes,
         )
         return cls._from_io_dict(
             data,
@@ -2938,7 +2971,7 @@ class DryLBM:
             max_nlev=max_nlev,
             allow_empty=allow_empty,
             resolved=resolved_meta,
-            fallback_shapes=tuple(meta_shapes.values()),
+            fallback_shapes=fallback_shapes,
             **kwargs,
         )
 
@@ -3020,67 +3053,49 @@ class DryLBM:
         damping settings; pass overrides explicitly when needed.
         """
         _preflight_transient_only_io(kwargs)
-        # Validate and inspect 1D coordinate shapes from metadata first (matching
-        # _from_io_dict order so 2D lat/lon diagnostics fire before field resolution).
-        limit_bytes = _validate_max_bytes(max_bytes)
-        nlev_meta, nlat_meta, nlon_meta = _validate_1d_coord_shapes_from_mapping(dataset.coords)
 
-        # Resolve basic-state roles from metadata (names + attrs) only, without
-        # touching .values, so dimension inference matches _from_io_dict.
-        meta_shapes, meta_dims, meta_attrs, time_dims = _inspect_xarray_data_vars(dataset)
-        meta_ndims = {name: len(shape) for name, shape in meta_shapes.items()}
+        def _validate_xarray_grid_before_read(
+            coord_lens: tuple[int | None, int | None, int | None],
+            resolved_meta: Mapping[str, str | None],
+            meta_shapes: Mapping[str, tuple[int, ...]],
+            meta_dims: Mapping[str, tuple[str, ...]],
+            time_dims: Collection[str],
+        ) -> None:
+            selected_shapes: list[tuple[int, ...]] = []
+            for key in resolved_meta.values():
+                if key is not None:
+                    shape = meta_shapes[key]
+                    _validate_selected_field_shape(
+                        key, shape, dims=meta_dims.get(key), time_dims=time_dims
+                    )
+                    selected_shapes.append(shape)
 
-        resolved_meta = resolve_fields(
-            meta_shapes,
-            BASIC_STATE_ALIASES,
-            var_attrs=meta_attrs,
+            infer_shapes = (
+                tuple(selected_shapes)
+                if selected_shapes
+                else (tuple(meta_shapes.values()) if allow_empty else ())
+            )
+            nlev_meta, nlat_meta, nlon_meta = coord_lens
+            nlev_meta, nlat_meta, nlon_meta, eff_trunc, _ = _infer_and_validate_io_grid(
+                nlev=nlev_meta,
+                nlat=nlat_meta,
+                nlon=nlon_meta,
+                fallback_shapes=infer_shapes,
+                attrs=dict(getattr(dataset, "attrs", {}) or {}),
+                truncation=truncation,
+                max_nlev=max_nlev,
+                max_truncation=max_truncation,
+            )
+            _validate_dimensions(eff_trunc, nlev_meta, nlat_meta, nlon_meta)
+
+        data, resolved_meta, fallback_shapes = _load_metadata_first(
+            dataset,
+            backend="xarray",
+            alias_table=BASIC_STATE_ALIASES,
             kind="basic-state",
             allow_empty=allow_empty,
-            warn_unrecognized=False,
-            field_ndims=meta_ndims,
-        )
-
-        selected_shapes: list[tuple[int, ...]] = []
-        for key in resolved_meta.values():
-            if key is not None:
-                shape = meta_shapes[key]
-                _validate_selected_field_shape(
-                    key,
-                    shape,
-                    dims=meta_dims.get(key),
-                    time_dims=time_dims,
-                )
-                selected_shapes.append(shape)
-
-        infer_shapes = (
-            tuple(selected_shapes)
-            if selected_shapes
-            else (tuple(meta_shapes.values()) if allow_empty else ())
-        )
-        attrs_meta = dict(getattr(dataset, "attrs", {}) or {})
-        nlev_meta, nlat_meta, nlon_meta, eff_trunc, _ = _infer_and_validate_io_grid(
-            nlev=nlev_meta,
-            nlat=nlat_meta,
-            nlon=nlon_meta,
-            fallback_shapes=infer_shapes,
-            attrs=attrs_meta,
-            truncation=truncation,
-            max_nlev=max_nlev,
-            max_truncation=max_truncation,
-        )
-        _validate_dimensions(eff_trunc, nlev_meta, nlat_meta, nlon_meta)
-
-        selected_vars = tuple(key for key in resolved_meta.values() if key is not None)
-        data = _from_xarray(dataset, max_bytes=limit_bytes, variables=selected_vars)
-        resolve_fields(
-            meta_shapes,
-            BASIC_STATE_ALIASES,
-            var_attrs=meta_attrs,
-            kind="basic-state",
-            allow_empty=allow_empty,
-            warn_unrecognized=True,
-            field_ndims=meta_ndims,
-            stacklevel=3,
+            max_bytes=max_bytes,
+            pre_read_validate=_validate_xarray_grid_before_read,
         )
         return cls._from_io_dict(
             data,
@@ -3089,7 +3104,7 @@ class DryLBM:
             max_nlev=max_nlev,
             allow_empty=allow_empty,
             resolved=resolved_meta,
-            fallback_shapes=tuple(meta_shapes.values()),
+            fallback_shapes=fallback_shapes,
             **kwargs,
         )
 
@@ -3370,34 +3385,14 @@ class DryLBM:
             data = read_grib(p, max_bytes=max_bytes)
             return self._read_forcing_from_io_dict(data, allow_empty=allow_empty)
 
-        limit_bytes = _validate_max_bytes(max_bytes)
-        with _open_netcdf_dataset(p) as ds:
-            _validate_1d_coord_shapes_from_mapping(ds.variables)
-            meta_shapes, _meta_dims, meta_attrs, _time_dims = _inspect_netcdf_data_vars(ds)
-            meta_ndims = {name: len(shape) for name, shape in meta_shapes.items()}
-            resolved_meta = resolve_fields(
-                meta_shapes,
-                FORCING_ALIASES,
-                var_attrs=meta_attrs,
-                metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
-                kind="forcing",
-                allow_empty=allow_empty,
-                warn_unrecognized=False,
-                field_ndims=meta_ndims,
-            )
-            selected_vars = tuple(key for key in resolved_meta.values() if key is not None)
-            data = _read_netcdf_dataset(ds, max_bytes=limit_bytes, variables=selected_vars)
-
-        resolve_fields(
-            meta_shapes,
-            FORCING_ALIASES,
-            var_attrs=meta_attrs,
+        data, resolved_meta, _fallback_shapes = _load_metadata_first(
+            p,
+            backend="netcdf",
+            alias_table=FORCING_ALIASES,
             metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
             kind="forcing",
             allow_empty=allow_empty,
-            warn_unrecognized=True,
-            field_ndims=meta_ndims,
-            stacklevel=3,
+            max_bytes=max_bytes,
         )
         return self._read_forcing_from_io_dict(
             data, allow_empty=allow_empty, resolved=resolved_meta
@@ -3417,32 +3412,14 @@ class DryLBM:
         tendency ``standard_name`` / SI ``units`` metadata, applying the same
         axis, unit, and orientation checks as :meth:`read_forcing`.
         """
-        limit_bytes = _validate_max_bytes(max_bytes)
-        _validate_1d_coord_shapes_from_mapping(dataset.coords)
-        meta_shapes, _meta_dims, meta_attrs, _time_dims = _inspect_xarray_data_vars(dataset)
-        meta_ndims = {name: len(shape) for name, shape in meta_shapes.items()}
-        resolved_meta = resolve_fields(
-            meta_shapes,
-            FORCING_ALIASES,
-            var_attrs=meta_attrs,
+        data, resolved_meta, _fallback_shapes = _load_metadata_first(
+            dataset,
+            backend="xarray",
+            alias_table=FORCING_ALIASES,
             metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
             kind="forcing",
             allow_empty=allow_empty,
-            warn_unrecognized=False,
-            field_ndims=meta_ndims,
-        )
-        selected_vars = tuple(key for key in resolved_meta.values() if key is not None)
-        data = _from_xarray(dataset, max_bytes=limit_bytes, variables=selected_vars)
-        resolve_fields(
-            meta_shapes,
-            FORCING_ALIASES,
-            var_attrs=meta_attrs,
-            metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
-            kind="forcing",
-            allow_empty=allow_empty,
-            warn_unrecognized=True,
-            field_ndims=meta_ndims,
-            stacklevel=3,
+            max_bytes=max_bytes,
         )
         return self._read_forcing_from_io_dict(
             data, allow_empty=allow_empty, resolved=resolved_meta
