@@ -16,7 +16,7 @@ import secrets
 import stat
 import sys
 import warnings
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -2601,7 +2601,7 @@ class _DatasetByteBudget:
 
 
 def _validate_selected_variables(
-    available_names: Collection[str],
+    available_names: Iterable[str],
     selected_vars: frozenset[str] | None,
     *,
     backend: str,
