@@ -277,6 +277,7 @@ class LegacyAIMSteadyDry:
         self._factor_bytes = 0
         self._setup_calls = 0
         self._calls = 0
+        self._literal_target = False
         self._lock = Lock()
 
     def _dims_for_m(self, m):
@@ -306,11 +307,56 @@ class LegacyAIMSteadyDry:
     def _target(self, v):
         self._calls += 1
         x = self._pack(v)
-        return -self._compact(
-            self._full.apply_operator(x)
-            - self._zonal.apply_operator(x)
-            + self._zonal.apply_zonal_matrix_tendency(x)
-        )
+        z = self._zonal
+        # Only the constructor-verified same-Z, NSTP1 reference has this
+        # identity. Do not discard even a tiny nonzonal log-pressure term,
+        # or assume a derived diagnostic/model implements the same stages.
+        if (
+            self._literal_target
+            or type(self._full) is not LegacyAIMDry
+            or type(self._full._model) is not DryLBM
+            or type(z) is not LegacyAIMDry
+            or type(z._model) is not DryLBM
+            or np.any(z._lap_logps[self._T + 1 :])
+            # Keep the explicit seam-grid temporary within the existing
+            # auxiliary-vector budget, including unusually oversampled grids.
+            or (z._subtract_mean and self._K * z._dims[2] * z._dims[3] > 2 * self._N)
+        ):
+            return -self._compact(
+                self._full.apply_operator(x)
+                - z.apply_operator(x)
+                + z.apply_zonal_matrix_tendency(x)
+            )
+        z._require_fixed()
+        stage = self._full.apply_operator(x).reshape(self._fields, self._nm)
+        if z._subtract_mean and np.any(z._lap_logps[1 : self._T + 1]):
+            # D_z - W_z is only the seam-inclusive mean of m>0 temperatures
+            # acting on the m=0 basic pressure gradient. Propagate that one
+            # divergence source through the *same* implicit and post stages;
+            # substituting D_full alone drops a real off-order coupling.
+            K, dt = self._K, z.delta
+            high = x.reshape(stage.shape)[2 * K : 3 * K].copy()
+            high[:, : self._T + 1] = 0
+            temp = z._model.spec_to_grid_3d(high)
+            mean = (temp.sum(axis=(1, 2)) + temp[..., 0].sum(axis=1)) / (
+                z._model.nlat * (z._model.nlon + 1)
+            )
+            del temp, high
+            pre = np.zeros_like(stage)
+            for n in range(1, self._T + 1):
+                c = 1 + 2 * dt * z._rt[:, n]
+                fd = (z._pressure_r * mean) * z._lap_logps[n]
+                center = z._factors[n].solve((dt * c * fd)[:, None])[:, 0]
+                pre[K : 2 * K, n] = 2 * center
+                pre[2 * K : 3 * K, n] = -2 * dt * (z._M @ center) / c
+                pre[-1, n] = -2 * dt * (z._s @ center)
+            post = z._diffusion.apply(pre.ravel()).reshape(stage.shape)
+            m0 = slice(1, self._T + 1)
+            pre[:, m0] = pre[:, m0] / (2 * dt) + (post[:, m0] - pre[:, m0]) / dt
+            # Use our own buffer, never modify an array returned by a diagnostic.
+            stage = np.subtract(stage, pre, out=pre)
+        z._require_fixed()
+        return -self._compact(stage)
 
     def _streamed_target(self, x):
         z = self._zonal
@@ -512,6 +558,9 @@ class LegacyAIMSteadyDry:
         tol = _nonnegative_real(tol, "tol")
         if not 0.0 < tol < 1.0:
             raise ValueError("tol must be strictly between zero and one")
+        # Exact-arithmetic factorization changes FP64 grouping. Keep the
+        # literal target near rounding noise; this is not a tolerance floor.
+        self._literal_target = tol <= 128 * np.finfo(np.float64).eps
         requested_restart = _positive_integer(restart, "restart")
         max_iter = _positive_integer(max_iter, "max_iter")
         restart = min(requested_restart, max_iter, self._q)
