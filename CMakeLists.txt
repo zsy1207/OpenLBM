@@ -285,132 +285,229 @@ if(_openlbm_enable_avx2_dispatch AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         file(WRITE "${_openlbm_avx2_ldscript}" "${_openlbm_avx2_ldscript_content}")
     endif()
 
-    set(_openlbm_avx2_probe_cfg "")
-    if(CMAKE_BUILD_TYPE)
-        string(TOUPPER "${CMAKE_BUILD_TYPE}" _openlbm_avx2_probe_cfg)
-    endif()
-    set(_openlbm_avx2_probe_cfg_cxx_flags "")
-    set(_openlbm_avx2_probe_cfg_shared_flags "")
-    if(_openlbm_avx2_probe_cfg)
-        set(_openlbm_avx2_probe_cfg_cxx_flags "${CMAKE_CXX_FLAGS_${_openlbm_avx2_probe_cfg}}")
-        set(_openlbm_avx2_probe_cfg_shared_flags "${CMAKE_SHARED_LINKER_FLAGS_${_openlbm_avx2_probe_cfg}}")
-    endif()
-
-    set(_openlbm_avx2_ldscript_probe_raw_key
-        "compiler=${CMAKE_CXX_COMPILER}|arg1=${CMAKE_CXX_COMPILER_ARG1}|cxx=${CMAKE_CXX_FLAGS}|cxx_cfg=${_openlbm_avx2_probe_cfg_cxx_flags}|shared=${CMAKE_SHARED_LINKER_FLAGS}|shared_cfg=${_openlbm_avx2_probe_cfg_shared_flags}|linker_type=${CMAKE_LINKER_TYPE}|ldflags=$ENV{LDFLAGS}|script=${_openlbm_avx2_ldscript_content}"
-    )
-    string(SHA256 _openlbm_avx2_ldscript_probe_key "${_openlbm_avx2_ldscript_probe_raw_key}")
-    set(_openlbm_avx2_probe_log "${CMAKE_CURRENT_BINARY_DIR}/generated/avx2_ldscript_probe.log")
-
-    if(NOT DEFINED _OPENLBM_HAS_AVX2_LDSCRIPT
-       OR NOT "${_OPENLBM_AVX2_LDSCRIPT_PROBE_KEY}" STREQUAL "${_openlbm_avx2_ldscript_probe_key}")
-        unset(_OPENLBM_HAS_AVX2_LDSCRIPT CACHE)
-        set(_openlbm_avx2_probe_src "${CMAKE_CURRENT_BINARY_DIR}/generated/avx2_ldscript_probe")
-        set(_openlbm_avx2_probe_bin "${CMAKE_CURRENT_BINARY_DIR}/generated/avx2_ldscript_probe_build")
-        file(REMOVE_RECURSE "${_openlbm_avx2_probe_bin}")
-        file(MAKE_DIRECTORY "${_openlbm_avx2_probe_src}")
-        file(WRITE "${_openlbm_avx2_probe_src}/CMakeLists.txt"
-            "cmake_minimum_required(VERSION 3.18)\n"
-            "project(openlbm_avx2_ldscript_probe LANGUAGES CXX)\n"
-            "add_library(probe SHARED probe_avx2.cpp)\n"
-            "target_link_options(probe PRIVATE \"LINKER:-T,\${OPENLBM_AVX2_LDSCRIPT}\")\n"
-        )
-        file(WRITE "${_openlbm_avx2_probe_src}/probe_avx2.cpp"
-            "extern \"C\" int openlbm_avx2_ldscript_probe() { return 0; }\n"
-        )
-
-        set(_openlbm_avx2_probe_cmake_flags
-            "-DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}"
-            "-DCMAKE_CXX_FLAGS:STRING=${CMAKE_CXX_FLAGS}"
-            "-DCMAKE_SHARED_LINKER_FLAGS:STRING=${CMAKE_SHARED_LINKER_FLAGS}"
-            "-DCMAKE_CXX_SCAN_FOR_MODULES:BOOL=OFF"
-            "-DOPENLBM_AVX2_LDSCRIPT:FILEPATH=${_openlbm_avx2_ldscript}"
-        )
-        if(CMAKE_CXX_COMPILER_ARG1)
-            list(APPEND _openlbm_avx2_probe_cmake_flags
-                "-DCMAKE_CXX_COMPILER_ARG1:STRING=${CMAKE_CXX_COMPILER_ARG1}"
-            )
-        endif()
-        if(CMAKE_BUILD_TYPE)
-            list(APPEND _openlbm_avx2_probe_cmake_flags
-                "-DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}"
-            )
-        endif()
-        if(_openlbm_avx2_probe_cfg AND _openlbm_avx2_probe_cfg_cxx_flags)
-            list(APPEND _openlbm_avx2_probe_cmake_flags
-                "-DCMAKE_CXX_FLAGS_${_openlbm_avx2_probe_cfg}:STRING=${_openlbm_avx2_probe_cfg_cxx_flags}"
-            )
-        endif()
-        if(_openlbm_avx2_probe_cfg AND _openlbm_avx2_probe_cfg_shared_flags)
-            list(APPEND _openlbm_avx2_probe_cmake_flags
-                "-DCMAKE_SHARED_LINKER_FLAGS_${_openlbm_avx2_probe_cfg}:STRING=${_openlbm_avx2_probe_cfg_shared_flags}"
-            )
-        endif()
-        if(DEFINED CMAKE_LINKER_TYPE AND NOT "${CMAKE_LINKER_TYPE}" STREQUAL "")
-            list(APPEND _openlbm_avx2_probe_cmake_flags
-                "-DCMAKE_LINKER_TYPE:STRING=${CMAKE_LINKER_TYPE}"
-            )
-        endif()
-        if(DEFINED CMAKE_TOOLCHAIN_FILE AND NOT "${CMAKE_TOOLCHAIN_FILE}" STREQUAL "")
-            list(APPEND _openlbm_avx2_probe_cmake_flags
-                "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE}"
-            )
-        endif()
-        if(DEFINED CMAKE_SYSROOT AND NOT "${CMAKE_SYSROOT}" STREQUAL "")
-            list(APPEND _openlbm_avx2_probe_cmake_flags
-                "-DCMAKE_SYSROOT:PATH=${CMAKE_SYSROOT}"
-            )
+    function(_openlbm_probe_avx2_ldscript_for_config _out_supported _out_log _cfg_name)
+        set(_cfg_upper "")
+        set(_cfg_cxx_flags "")
+        set(_cfg_shared_flags "")
+        set(_cache_suffix "")
+        if(_cfg_name)
+            string(TOUPPER "${_cfg_name}" _cfg_upper)
+            set(_cfg_cxx_flags "${CMAKE_CXX_FLAGS_${_cfg_upper}}")
+            set(_cfg_shared_flags "${CMAKE_SHARED_LINKER_FLAGS_${_cfg_upper}}")
+            string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _cache_suffix "_${_cfg_upper}")
         endif()
 
-        try_compile(
-            _OPENLBM_HAS_AVX2_LDSCRIPT
-            "${_openlbm_avx2_probe_bin}"
-            "${_openlbm_avx2_probe_src}"
-            openlbm_avx2_ldscript_probe
-            probe
-            CMAKE_FLAGS ${_openlbm_avx2_probe_cmake_flags}
-            OUTPUT_VARIABLE _openlbm_avx2_ldscript_probe_output
+        set(_result_var "_OPENLBM_HAS_AVX2_LDSCRIPT${_cache_suffix}")
+        set(_key_var "_OPENLBM_AVX2_LDSCRIPT_PROBE_KEY${_cache_suffix}")
+        set(_probe_log "${CMAKE_CURRENT_BINARY_DIR}/generated/avx2_ldscript_probe${_cache_suffix}.log")
+
+        set(_probe_raw_key
+            "gen=${CMAKE_GENERATOR}|multi=${_openlbm_is_multi_config}|cfg=${_cfg_name}|compiler=${CMAKE_CXX_COMPILER}|arg1=${CMAKE_CXX_COMPILER_ARG1}|cxx=${CMAKE_CXX_FLAGS}|cxx_cfg=${_cfg_cxx_flags}|shared=${CMAKE_SHARED_LINKER_FLAGS}|shared_cfg=${_cfg_shared_flags}|linker_type=${CMAKE_LINKER_TYPE}|ldflags=$ENV{LDFLAGS}|script=${_openlbm_avx2_ldscript_content}"
         )
-        file(WRITE "${_openlbm_avx2_probe_log}" "${_openlbm_avx2_ldscript_probe_output}")
-        set(_OPENLBM_AVX2_LDSCRIPT_PROBE_KEY
-            "${_openlbm_avx2_ldscript_probe_key}"
-            CACHE INTERNAL
-            "SHA-256 fingerprint of linker configuration for AVX2 linker script probe"
-        )
-    endif()
+        string(SHA256 _probe_key "${_probe_raw_key}")
+
+        if(NOT DEFINED ${_result_var} OR NOT "${${_key_var}}" STREQUAL "${_probe_key}")
+            unset(${_result_var} CACHE)
+            set(_probe_src "${CMAKE_CURRENT_BINARY_DIR}/generated/avx2_ldscript_probe")
+            set(_probe_bin "${CMAKE_CURRENT_BINARY_DIR}/generated/avx2_ldscript_probe_build${_cache_suffix}")
+            file(REMOVE_RECURSE "${_probe_bin}")
+            file(MAKE_DIRECTORY "${_probe_src}")
+            file(WRITE "${_probe_src}/CMakeLists.txt"
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(openlbm_avx2_ldscript_probe LANGUAGES CXX)\n"
+                "add_library(probe SHARED probe_avx2.cpp)\n"
+                "target_link_options(probe PRIVATE \"LINKER:-T,\${OPENLBM_AVX2_LDSCRIPT}\")\n"
+            )
+            file(WRITE "${_probe_src}/probe_avx2.cpp"
+                "extern \"C\" int openlbm_avx2_ldscript_probe() { return 0; }\n"
+            )
+
+            set(_probe_cmake_flags
+                "-DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}"
+                "-DCMAKE_CXX_FLAGS:STRING=${CMAKE_CXX_FLAGS}"
+                "-DCMAKE_SHARED_LINKER_FLAGS:STRING=${CMAKE_SHARED_LINKER_FLAGS}"
+                "-DCMAKE_CXX_SCAN_FOR_MODULES:BOOL=OFF"
+                "-DOPENLBM_AVX2_LDSCRIPT:FILEPATH=${_openlbm_avx2_ldscript}"
+            )
+            if(CMAKE_CXX_COMPILER_ARG1)
+                list(APPEND _probe_cmake_flags
+                    "-DCMAKE_CXX_COMPILER_ARG1:STRING=${CMAKE_CXX_COMPILER_ARG1}"
+                )
+            endif()
+            if(_openlbm_is_multi_config)
+                list(APPEND _probe_cmake_flags
+                    "-DCMAKE_CONFIGURATION_TYPES:STRING=${_cfg_name}"
+                )
+            elseif(_cfg_name)
+                list(APPEND _probe_cmake_flags
+                    "-DCMAKE_BUILD_TYPE:STRING=${_cfg_name}"
+                )
+            endif()
+            if(_cfg_upper)
+                if(DEFINED CMAKE_CXX_FLAGS_${_cfg_upper})
+                    list(APPEND _probe_cmake_flags
+                        "-DCMAKE_CXX_FLAGS_${_cfg_upper}:STRING=${_cfg_cxx_flags}"
+                    )
+                endif()
+                if(DEFINED CMAKE_SHARED_LINKER_FLAGS_${_cfg_upper})
+                    list(APPEND _probe_cmake_flags
+                        "-DCMAKE_SHARED_LINKER_FLAGS_${_cfg_upper}:STRING=${_cfg_shared_flags}"
+                    )
+                endif()
+            endif()
+            if(DEFINED CMAKE_LINKER_TYPE AND NOT "${CMAKE_LINKER_TYPE}" STREQUAL "")
+                list(APPEND _probe_cmake_flags
+                    "-DCMAKE_LINKER_TYPE:STRING=${CMAKE_LINKER_TYPE}"
+                )
+            endif()
+            if(DEFINED CMAKE_TOOLCHAIN_FILE AND NOT "${CMAKE_TOOLCHAIN_FILE}" STREQUAL "")
+                list(APPEND _probe_cmake_flags
+                    "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE}"
+                )
+            endif()
+            if(DEFINED CMAKE_SYSROOT AND NOT "${CMAKE_SYSROOT}" STREQUAL "")
+                list(APPEND _probe_cmake_flags
+                    "-DCMAKE_SYSROOT:PATH=${CMAKE_SYSROOT}"
+                )
+            endif()
+
+            if(_openlbm_is_multi_config AND _cfg_name)
+                set(CMAKE_TRY_COMPILE_CONFIGURATION "${_cfg_name}")
+            endif()
+
+            try_compile(
+                ${_result_var}
+                "${_probe_bin}"
+                "${_probe_src}"
+                openlbm_avx2_ldscript_probe
+                probe
+                CMAKE_FLAGS ${_probe_cmake_flags}
+                OUTPUT_VARIABLE _probe_output
+            )
+            file(WRITE "${_probe_log}" "${_probe_output}")
+            set(${_key_var}
+                "${_probe_key}"
+                CACHE INTERNAL
+                "SHA-256 fingerprint of linker configuration for AVX2 linker script probe"
+            )
+        endif()
+
+        set(${_out_supported} "${${_result_var}}" PARENT_SCOPE)
+        set(${_out_log} "${_probe_log}" PARENT_SCOPE)
+    endfunction()
+
+    get_property(_openlbm_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 
     set(_openlbm_require_avx2_section OFF)
     if(SKBUILD OR OPENLBM_REQUIRE_AVX2_SECTION)
         set(_openlbm_require_avx2_section ON)
     endif()
 
-    if(_OPENLBM_HAS_AVX2_LDSCRIPT)
-        target_link_options(openlbm PRIVATE "LINKER:-T,${_openlbm_avx2_ldscript}")
-        set_property(TARGET openlbm APPEND PROPERTY LINK_DEPENDS "${_openlbm_avx2_ldscript}")
-    elseif(_openlbm_require_avx2_section)
-        set(_openlbm_avx2_probe_details "")
-        if(EXISTS "${_openlbm_avx2_probe_log}")
-            file(READ "${_openlbm_avx2_probe_log}" _openlbm_avx2_probe_details)
+    if(_openlbm_is_multi_config)
+        set(_openlbm_probe_configs "${CMAKE_CONFIGURATION_TYPES}")
+        list(REMOVE_DUPLICATES _openlbm_probe_configs)
+        if(NOT _openlbm_probe_configs)
+            set(_openlbm_probe_configs "Release")
         endif()
-        if(SKBUILD)
-            set(_openlbm_avx2_require_reason "SKBUILD wheel builds require")
-        else()
-            set(_openlbm_avx2_require_reason "OPENLBM_REQUIRE_AVX2_SECTION=ON requires")
+
+        set(_openlbm_avx2_supported_configs "")
+        set(_openlbm_avx2_unsupported_configs "")
+        set(_openlbm_avx2_failed_probe_details "")
+
+        foreach(_openlbm_cfg IN LISTS _openlbm_probe_configs)
+            _openlbm_probe_avx2_ldscript_for_config(
+                _openlbm_cfg_has_ldscript
+                _openlbm_cfg_probe_log
+                "${_openlbm_cfg}"
+            )
+            if(_openlbm_cfg_has_ldscript)
+                list(APPEND _openlbm_avx2_supported_configs "${_openlbm_cfg}")
+            else()
+                list(APPEND _openlbm_avx2_unsupported_configs "${_openlbm_cfg}")
+                if(EXISTS "${_openlbm_cfg_probe_log}")
+                    file(READ "${_openlbm_cfg_probe_log}" _openlbm_cfg_log_text)
+                    string(APPEND _openlbm_avx2_failed_probe_details
+                        "--- Configuration: ${_openlbm_cfg} ---\n${_openlbm_cfg_log_text}\n"
+                    )
+                endif()
+            endif()
+        endforeach()
+
+        if(_openlbm_avx2_unsupported_configs AND _openlbm_require_avx2_section)
+            string(JOIN ", " _openlbm_failed_cfg_list ${_openlbm_avx2_unsupported_configs})
+            if(SKBUILD)
+                set(_openlbm_avx2_require_reason "SKBUILD wheel builds require")
+            else()
+                set(_openlbm_avx2_require_reason "OPENLBM_REQUIRE_AVX2_SECTION=ON requires")
+            endif()
+            message(FATAL_ERROR
+                "${_openlbm_avx2_require_reason} linker support for openlbm_avx2_section.ld "
+                "(GNU 'INSERT AFTER .text' syntax) to emit the dedicated .text.openlbm.avx2 ELF "
+                "section on portable Linux x86-64 builds, but probe failed for configuration(s): "
+                "${_openlbm_failed_cfg_list}. Use GNU ld (ld.bfd) or LLD (ld.lld) "
+                "(for standalone builds without wheel ISA section auditing, configure with "
+                "-DSKBUILD=OFF -DOPENLBM_REQUIRE_AVX2_SECTION=OFF).\n"
+                "Probe output:\n${_openlbm_avx2_failed_probe_details}"
+            )
         endif()
-        message(FATAL_ERROR
-            "${_openlbm_avx2_require_reason} linker support for openlbm_avx2_section.ld "
-            "(GNU 'INSERT AFTER .text' syntax) to emit the dedicated .text.openlbm.avx2 ELF "
-            "section on portable Linux x86-64 builds. Use GNU ld (ld.bfd) or LLD (ld.lld) "
-            "(for standalone builds without wheel ISA section auditing, configure with "
-            "-DSKBUILD=OFF -DOPENLBM_REQUIRE_AVX2_SECTION=OFF).\n"
-            "Probe output:\n${_openlbm_avx2_probe_details}"
-        )
+
+        if(_openlbm_avx2_supported_configs)
+            if(NOT _openlbm_avx2_unsupported_configs)
+                target_link_options(openlbm PRIVATE "LINKER:-T,${_openlbm_avx2_ldscript}")
+            else()
+                foreach(_openlbm_cfg IN LISTS _openlbm_avx2_supported_configs)
+                    target_link_options(openlbm PRIVATE
+                        "$<$<CONFIG:${_openlbm_cfg}>:LINKER:-T,${_openlbm_avx2_ldscript}>"
+                    )
+                endforeach()
+            endif()
+            set_property(TARGET openlbm APPEND PROPERTY LINK_DEPENDS "${_openlbm_avx2_ldscript}")
+        endif()
+
+        if(_openlbm_avx2_unsupported_configs)
+            string(JOIN ", " _openlbm_failed_cfg_list ${_openlbm_avx2_unsupported_configs})
+            message(STATUS
+                "Configured linker does not support openlbm_avx2_section.ld ('INSERT AFTER .text') "
+                "for configuration(s): ${_openlbm_failed_cfg_list}; "
+                "continuing standalone build without dedicated .text.openlbm.avx2 ELF section "
+                "for those configuration(s). Use GNU ld or LLD if wheel ISA section auditing is required."
+            )
+        endif()
     else()
-        message(STATUS
-            "Configured linker does not support openlbm_avx2_section.ld ('INSERT AFTER .text'); "
-            "continuing standalone build without dedicated .text.openlbm.avx2 ELF section. "
-            "Use GNU ld or LLD if wheel ISA section auditing is required."
+        _openlbm_probe_avx2_ldscript_for_config(
+            _openlbm_has_avx2_ldscript
+            _openlbm_avx2_probe_log
+            "${CMAKE_BUILD_TYPE}"
         )
+
+        if(_openlbm_has_avx2_ldscript)
+            target_link_options(openlbm PRIVATE "LINKER:-T,${_openlbm_avx2_ldscript}")
+            set_property(TARGET openlbm APPEND PROPERTY LINK_DEPENDS "${_openlbm_avx2_ldscript}")
+        elseif(_openlbm_require_avx2_section)
+            set(_openlbm_avx2_probe_details "")
+            if(EXISTS "${_openlbm_avx2_probe_log}")
+                file(READ "${_openlbm_avx2_probe_log}" _openlbm_avx2_probe_details)
+            endif()
+            if(SKBUILD)
+                set(_openlbm_avx2_require_reason "SKBUILD wheel builds require")
+            else()
+                set(_openlbm_avx2_require_reason "OPENLBM_REQUIRE_AVX2_SECTION=ON requires")
+            endif()
+            message(FATAL_ERROR
+                "${_openlbm_avx2_require_reason} linker support for openlbm_avx2_section.ld "
+                "(GNU 'INSERT AFTER .text' syntax) to emit the dedicated .text.openlbm.avx2 ELF "
+                "section on portable Linux x86-64 builds. Use GNU ld (ld.bfd) or LLD (ld.lld) "
+                "(for standalone builds without wheel ISA section auditing, configure with "
+                "-DSKBUILD=OFF -DOPENLBM_REQUIRE_AVX2_SECTION=OFF).\n"
+                "Probe output:\n${_openlbm_avx2_probe_details}"
+            )
+        else()
+            message(STATUS
+                "Configured linker does not support openlbm_avx2_section.ld ('INSERT AFTER .text'); "
+                "continuing standalone build without dedicated .text.openlbm.avx2 ELF section. "
+                "Use GNU ld or LLD if wheel ISA section auditing is required."
+            )
+        endif()
     endif()
 endif()
 
