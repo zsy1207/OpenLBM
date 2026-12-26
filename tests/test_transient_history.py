@@ -110,14 +110,409 @@ def test_integrate_stops_immediately_on_nonfinite_chunk() -> None:
     """Chunked integration stops with a clear RuntimeError if any chunk overflows."""
     with DryLBM(truncation=10, nlev=5, num_threads=1) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=2.0)
-        with pytest.raises(RuntimeError, match="Non-finite"):
-            model.integrate(
+        chunk_calls = 0
+        orig_fn = model._lib.openlbm_integrate_spec_ex
+
+        def spy_fn(*args: object) -> int:
+            nonlocal chunk_calls
+            chunk_calls += 1
+            return int(orig_fn(*args))
+
+        model._lib.openlbm_integrate_spec_ex = spy_fn
+        try:
+            with pytest.raises(
+                RuntimeError,
+                match=r"Non-finite state encountered during rk4 integration at step \d+/40 "
+                r"\(t=.*s, dt=1e\+06s\); try a smaller dt\.",
+            ):
+                model.integrate(
+                    forcing_T=Q,
+                    dt=1.0e6,
+                    nsteps=40,
+                    scheme=TimeScheme.RK4,
+                    output_interval=5,
+                )
+        finally:
+            model._lib.openlbm_integrate_spec_ex = orig_fn
+        assert 1 <= chunk_calls < 8
+
+
+def test_integrate_nonfinite_grid_snapshot_raises_runtime_error() -> None:
+    """Non-finite grid fields written directly into output slices raise RuntimeError."""
+    import ctypes
+
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        orig_fn = model._lib.openlbm_state_spec_to_grid
+
+        def inject_nan_u(
+            h: object,
+            state_p: object,
+            u_p: object,
+            v_p: object,
+            vor_p: object,
+            div_p: object,
+            T_p: object,
+            ps_p: object,
+        ) -> int:
+            rc = int(orig_fn(h, state_p, u_p, v_p, vor_p, div_p, T_p, ps_p))
+            ctypes.cast(u_p, ctypes.POINTER(ctypes.c_double))[0] = float("nan")
+            return rc
+
+        model._lib.openlbm_state_spec_to_grid = inject_nan_u
+        try:
+            with pytest.raises(
+                RuntimeError,
+                match=r"Non-finite grid field 'u' encountered during semi_implicit "
+                r"integration at t=0s \(dt=1800s\); try a smaller dt\.",
+            ):
+                model.integrate(
+                    forcing_T=Q,
+                    dt=1800.0,
+                    nsteps=2,
+                    scheme=TimeScheme.SEMI_IMPLICIT,
+                    output_interval=1,
+                    include_initial=True,
+                )
+        finally:
+            model._lib.openlbm_state_spec_to_grid = orig_fn
+
+
+@pytest.mark.parametrize("scheme", [TimeScheme.SEMI_IMPLICIT, TimeScheme.RK4])
+def test_integrate_trajectory_matvecs_and_null_info_chunks(scheme: TimeScheme) -> None:
+    """Intermediate trajectory chunks pass NULL info, reuse x_curr in place, and report exact matvecs."""
+    import ctypes
+
+    matvecs_per_step = 4 if scheme == TimeScheme.RK4 else 2
+    nsteps = 16
+    dt = 600.0
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+
+        # Spy on openlbm_integrate_spec_ex to ensure intermediate chunks pass None for info
+        # and alias x_out_spec == x0_spec in place.
+        calls: list[tuple[int, bool, bool]] = []
+        orig_ex = model._lib.openlbm_integrate_spec_ex
+
+        def spy_ex(
+            h: object,
+            x0_p: object,
+            f_p: object,
+            dt_arg: float,
+            n_arg: int,
+            scheme_arg: int,
+            x_out_p: object,
+            info_p: object,
+        ) -> int:
+            x0_addr = ctypes.cast(x0_p, ctypes.c_void_p).value
+            xout_addr = ctypes.cast(x_out_p, ctypes.c_void_p).value
+            calls.append((int(n_arg), info_p is None, x0_addr == xout_addr))
+            return int(orig_ex(h, x0_p, f_p, dt_arg, n_arg, scheme_arg, x_out_p, info_p))
+
+        model._lib.openlbm_integrate_spec_ex = spy_ex
+        try:
+            res = model.integrate(
                 forcing_T=Q,
-                dt=1.0e6,
-                nsteps=40,
-                scheme=TimeScheme.RK4,
-                output_interval=5,
+                dt=dt,
+                nsteps=nsteps,
+                scheme=scheme,
+                output_interval=1,
+                include_initial=True,
             )
+        finally:
+            model._lib.openlbm_integrate_spec_ex = orig_ex
+
+        assert res["info"].matvecs == matvecs_per_step * nsteps + 1
+        assert len(calls) == nsteps
+        assert all(n_arg == 1 and is_null and aliased for n_arg, is_null, aliased in calls[:-1])
+        assert calls[-1] == (1, False, True)
+
+        # Also verify uneven final chunk (nsteps=10, output_interval=4 -> chunks 4, 4, 2)
+        res_uneven = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=10,
+            scheme=scheme,
+            output_interval=4,
+            include_initial=True,
+        )
+        assert res_uneven["info"].matvecs == matvecs_per_step * 10 + 1
+
+        # Verify legacy fallback when openlbm_integrate_spec_ex is unavailable
+        legacy_calls: list[tuple[int, bool]] = []
+        orig_legacy = model._lib.openlbm_integrate_spec
+        orig_has_ex = model._core.has_integrate_spec_ex
+
+        def spy_legacy(
+            h: object,
+            x0_p: object,
+            f_p: object,
+            dt_arg: float,
+            n_arg: int,
+            scheme_arg: int,
+            x_out_p: object,
+            info_p: object,
+        ) -> int:
+            legacy_calls.append((int(n_arg), info_p is None))
+            return int(orig_legacy(h, x0_p, f_p, dt_arg, n_arg, scheme_arg, x_out_p, info_p))
+
+        model._core.has_integrate_spec_ex = False
+        model._lib.openlbm_integrate_spec = spy_legacy
+        try:
+            res_legacy = model.integrate(
+                forcing_T=Q,
+                dt=dt,
+                nsteps=6,
+                scheme=scheme,
+                output_interval=2,
+                include_initial=True,
+            )
+        finally:
+            model._core.has_integrate_spec_ex = orig_has_ex
+            model._lib.openlbm_integrate_spec = orig_legacy
+
+        assert res_legacy["info"].matvecs == matvecs_per_step * 6 + 1
+        assert legacy_calls == [(2, True), (2, True), (2, False)]
+
+
+@pytest.mark.parametrize("scheme", [TimeScheme.SEMI_IMPLICIT, TimeScheme.RK4])
+def test_integrate_trajectory_matches_single_chunk_outputs_and_info(scheme: TimeScheme) -> None:
+    """Trajectory outputs and final SolveInfo match single-chunk integration for both schemes."""
+    dt = 600.0
+    nsteps = 10
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+        single = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=nsteps,
+            scheme=scheme,
+        )
+        for interval in (1, 4):
+            traj = model.integrate(
+                forcing_T=Q,
+                dt=dt,
+                nsteps=nsteps,
+                scheme=scheme,
+                output_interval=interval,
+                include_initial=True,
+            )
+            expected_steps = [*range(0, nsteps, interval), nsteps]
+            np.testing.assert_allclose(
+                traj["time"],
+                np.array([s * dt for s in expected_steps], dtype=np.float64),
+                rtol=0.0,
+                atol=0.0,
+            )
+            for key in ("u", "v", "vor", "div", "T", "ps"):
+                np.testing.assert_allclose(traj[key][-1], single[key], rtol=1e-12, atol=1e-13)
+
+            info_t = traj["info"]
+            info_s = single["info"]
+            assert info_t.converged is True
+            assert info_t.iterations == info_s.iterations == nsteps
+            assert info_t.matvecs == info_s.matvecs
+            np.testing.assert_allclose(
+                info_t.abs_residual, info_s.abs_residual, rtol=1e-12, atol=1e-14
+            )
+            np.testing.assert_allclose(
+                info_t.rel_residual, info_s.rel_residual, rtol=1e-12, atol=1e-14
+            )
+            np.testing.assert_allclose(
+                info_t.pinned_abs_residual, info_s.pinned_abs_residual, rtol=1e-12, atol=1e-14
+            )
+            np.testing.assert_allclose(
+                info_t.pinned_rel_residual, info_s.pinned_rel_residual, rtol=1e-12, atol=1e-14
+            )
+
+
+@pytest.mark.parametrize("scheme", [TimeScheme.SEMI_IMPLICIT, TimeScheme.RK4])
+@pytest.mark.parametrize("mode", ["pre_pr210_with_ex", "v01_without_ex", "probe_returns_zero"])
+def test_integrate_trajectory_previous_native_library_matvecs_truthful(
+    monkeypatch: pytest.MonkeyPatch, scheme: TimeScheme, mode: str
+) -> None:
+    """Older native libraries retain the info-producing path so matvec counters stay truthful."""
+    import ctypes
+
+    import openlbm.core as core_mod
+    import openlbm.model as model_mod
+
+    real_core = core_mod.get_lib()
+    assert real_core.has_integrate_skips_null_info is True
+    assert real_core.integrate_skips_null_info() is True
+
+    hidden: set[str] = set()
+    if mode == "pre_pr210_with_ex":
+        hidden.add("openlbm_integrate_skips_null_info")
+    elif mode == "v01_without_ex":
+        hidden.update(
+            {
+                "openlbm_integrate_skips_null_info",
+                "openlbm_integrate_spec_ex",
+                "openlbm_integrate_grid_ex",
+            }
+        )
+
+    calls: list[tuple[str, int, bool]] = []
+    actual_matvecs = 0
+
+    class _PreviousNativeLibProxy:
+        """Faithful proxy of pre-PR #210 native integrate_spec* that always runs trailing op.apply."""
+
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+            if mode == "probe_returns_zero":
+                self.openlbm_integrate_skips_null_info = lambda: 0
+
+        def __getattr__(self, name: str) -> object:
+            if name in hidden:
+                raise AttributeError(f"function '{name}' not found")
+            attr = getattr(self._wrapped, name)
+            if name in ("openlbm_integrate_spec_ex", "openlbm_integrate_spec"):
+                is_ex = name == "openlbm_integrate_spec_ex"
+
+                def _legacy_integrate(
+                    h: object,
+                    x0_p: object,
+                    f_p: object,
+                    dt_arg: float,
+                    n_arg: int,
+                    scheme_arg: int,
+                    x_out_p: object,
+                    info_p: object,
+                ) -> int:
+                    nonlocal actual_matvecs
+                    calls.append((name, int(n_arg), info_p is None))
+                    if info_p is None:
+                        # Previous native run_integrate_spec always passed &full_info to
+                        # integrate_time_ex even when the caller passed NULL, executing
+                        # the trailing residual matvec.
+                        if is_ex:
+                            local_info = core_mod.OpenLBMSolveInfoEx()
+                            local_info.struct_size = ctypes.sizeof(core_mod.OpenLBMSolveInfoEx)
+                        else:
+                            local_info = core_mod.OpenLBMSolveInfo()
+                        rc = int(
+                            attr(
+                                h,
+                                x0_p,
+                                f_p,
+                                dt_arg,
+                                n_arg,
+                                scheme_arg,
+                                x_out_p,
+                                ctypes.byref(local_info),
+                            )
+                        )
+                        actual_matvecs += int(local_info.matvecs)
+                        return rc
+                    rc = int(attr(h, x0_p, f_p, dt_arg, n_arg, scheme_arg, x_out_p, info_p))
+                    struct_cls = core_mod.OpenLBMSolveInfoEx if is_ex else core_mod.OpenLBMSolveInfo
+                    actual_matvecs += int(
+                        ctypes.cast(info_p, ctypes.POINTER(struct_cls)).contents.matvecs
+                    )
+                    return rc
+
+                return _legacy_integrate
+            return attr
+
+    prev_core = object.__new__(core_mod.OpenLBMLib)
+    prev_core.path = real_core.path
+    prev_core.lib = _PreviousNativeLibProxy(real_core.lib)
+    prev_core._set_precond_max_bytes = None
+    prev_core._get_precond_max_bytes = None
+    prev_core._bind()
+
+    assert prev_core.integrate_skips_null_info() is False
+    if mode == "probe_returns_zero":
+        assert prev_core.has_integrate_skips_null_info is True
+    else:
+        assert prev_core.has_integrate_skips_null_info is False
+    if mode == "v01_without_ex":
+        assert prev_core.has_integrate_spec_ex is False
+    else:
+        assert prev_core.has_integrate_spec_ex is True
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: prev_core)
+
+    matvecs_per_step = 4 if scheme == TimeScheme.RK4 else 2
+    dt = 600.0
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        Q = _make_forcing(model)
+
+        # Reference single-chunk integration for numerical and diagnostic equivalence
+        single = model.integrate(forcing_T=Q, dt=dt, nsteps=3, scheme=scheme)
+
+        # 3 steps with sampling interval 1 -> 3 chunks of 1 step:
+        # RK4: 3 * (4*1 + 1) = 15 performed; IMEX: 3 * (2*1 + 1) = 9 performed.
+        calls.clear()
+        actual_matvecs = 0
+        traj = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=3,
+            scheme=scheme,
+            output_interval=1,
+            include_initial=True,
+        )
+        expected_symbol = (
+            "openlbm_integrate_spec" if mode == "v01_without_ex" else "openlbm_integrate_spec_ex"
+        )
+        expected_total_3 = 3 * (matvecs_per_step * 1 + 1)
+        assert expected_total_3 == (15 if scheme == TimeScheme.RK4 else 9)
+        assert actual_matvecs == expected_total_3
+        assert traj["info"].matvecs == actual_matvecs == expected_total_3
+        assert calls == [
+            (expected_symbol, 1, False),
+            (expected_symbol, 1, False),
+            (expected_symbol, 1, False),
+        ]
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(traj[key][-1], single[key], rtol=1e-12, atol=1e-13)
+        assert traj["info"].converged is True
+        assert traj["info"].iterations == 3
+        np.testing.assert_allclose(
+            traj["info"].abs_residual, single["info"].abs_residual, rtol=1e-12, atol=1e-14
+        )
+        np.testing.assert_allclose(
+            traj["info"].rel_residual, single["info"].rel_residual, rtol=1e-12, atol=1e-14
+        )
+        if mode == "v01_without_ex":
+            assert traj["info"].pinned_abs_residual is None
+            assert traj["info"].pinned_rel_residual is None
+        else:
+            np.testing.assert_allclose(
+                traj["info"].pinned_abs_residual,
+                single["info"].pinned_abs_residual,
+                rtol=1e-12,
+                atol=1e-14,
+            )
+            np.testing.assert_allclose(
+                traj["info"].pinned_rel_residual,
+                single["info"].pinned_rel_residual,
+                rtol=1e-12,
+                atol=1e-14,
+            )
+
+        # Uneven chunks: 5 steps with sampling interval 2 -> chunks [2, 2, 1]
+        calls.clear()
+        actual_matvecs = 0
+        traj_uneven = model.integrate(
+            forcing_T=Q,
+            dt=dt,
+            nsteps=5,
+            scheme=scheme,
+            output_interval=2,
+            include_initial=True,
+        )
+        expected_total_5 = (matvecs_per_step * 2 + 1) * 2 + (matvecs_per_step * 1 + 1)
+        assert actual_matvecs == expected_total_5
+        assert traj_uneven["info"].matvecs == actual_matvecs == expected_total_5
+        assert calls == [
+            (expected_symbol, 2, False),
+            (expected_symbol, 2, False),
+            (expected_symbol, 1, False),
+        ]
 
 
 # ---------------------------------------------------------------------------
