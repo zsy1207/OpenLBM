@@ -257,7 +257,7 @@ def test_verify_wheel_orchestration_without_network(
     smoke_cmd, smoke_kw = recorded[3]
     assert Path(smoke_cmd[0]).parts[-2:] == (expected_bin_dir, expected_python)
     assert smoke_cmd[1] == "-c"
-    assert smoke_cmd[2] == mod.SMOKE_CODE
+    assert smoke_cmd[2] == mod.SMOKE_CODE + mod.HISTORY_SMOKE_CODE
     assert smoke_cmd[3] == label
     assert label not in smoke_cmd[2]
     assert smoke_kw["check"] is True

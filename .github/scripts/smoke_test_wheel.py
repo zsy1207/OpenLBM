@@ -79,6 +79,153 @@ SMOKE_CODE = (
 )
 
 
+# Historical scientific API must also run from the actual installed artifact.
+HISTORY_SMOKE_CODE = """\
+# Exercise the packed midpoint on the installed package, independently of pytest.
+# The first case has a closed-form answer and the second solves the full
+# coupled (not Schur/LU-eliminated) midpoint across both packed chunks.
+from openlbm.legacy_history import LegacyTwoLevelTime
+from openlbm.legacy_tintgr import LegacyTintgrDry
+
+def verify_history(h):
+    for name in ("current_spec", "previous_spec",
+                 "current_pressure_anomaly_pa", "previous_pressure_anomaly_pa"):
+        a = getattr(h, name)
+        assert np.isfinite(a).all() and not a.flags.writeable, name
+
+def synthetic_stepper(truncation, hydro, M, g, s, rv, rd, rt):
+    nm = (truncation + 1) ** 2
+    return LegacyTwoLevelTime(
+        truncation=truncation, delta=1200, radius=6371000.,
+        hydro=hydro, temperature_divergence=M, pressure_geopotential=g,
+        sigma_thickness=s, rayleigh_vor=rv, rayleigh_div=rd, newtonian_T=rt,
+        basic_pressure_pa=np.full((1, nm), 100000.),
+        synthesize_log_pressure=lambda x: x.reshape(1, nm),
+        analyze_log_pressure=lambda x: x.ravel(),
+    )
+
+# A zero-length sum must never enter the batched triangular recurrence.
+# This fails deterministically even if an allocator happens to return zeros.
+original_einsum = np.einsum
+def nonempty_einsum(eq, *operands, **kwargs):
+    if eq == "mr,rm->m":
+        assert operands[0].shape[1] > 0, "Historical triangular empty reduction"
+    return original_einsum(eq, *operands, **kwargs)
+
+np.einsum = nonempty_einsum
+try:
+    zero = np.zeros((1, 2))
+    step = synthetic_stepper(1, np.zeros((1, 1)), np.zeros((1, 1)),
+                             np.zeros(1), np.ones(1), zero, zero, zero)
+    h = step.start()
+    f = np.zeros(step.state_size)
+    f[2 * step.nmodes:3 * step.nmodes] = np.arange(1., step.nmodes + 1.)
+    for factor, clock in ((600, (1, 0)), (1200, (2, 0)), (2400, (2, 1))):
+        h = step.advance(h, f)
+        verify_history(h)
+        np.testing.assert_array_equal(h.current_spec, f * factor)
+        assert (h.bootstrap_stages, h.nominal_step) == clock
+    print("Installed historical K1 analytic stages: 3 finite and exact")
+
+    t, k = 23, 4
+    degree = np.array([n for order in range(t + 1) for n in range(order, t + 1)
+                       for _ in range(1 if order == 0 else 2)])
+    nm = len(degree)
+    assert nm == 576
+    rng = np.random.default_rng(286)
+    H = 100. * np.tril(rng.uniform(0.1, 1., (k, k)))
+    M = 150. * rng.uniform(0.1, 1., (k, k))
+    g = rng.uniform(10000., 30000., k)
+    s = np.arange(1., k + 1.)
+    s /= s.sum()
+    rv, rd, rt = (rng.uniform(1e-6, 8e-5, (k, t + 1)) for _ in range(3))
+    step = synthetic_stepper(t, H, M, g, s, rv, rd, rt)
+    scale = np.r_[np.full(2 * k, 1e-6), np.ones(k), 1e-3]
+    unknown_scale = scale[k:]
+    h = step.start((rng.normal(size=(3 * k + 1, nm)) * scale[:, None]).ravel())
+    verify_history(h)
+    worst_scaled_error = 0.
+    for dt in (300, 600, 1200, 1200):
+        total = rng.normal(size=(3*k+1, nm)) * scale[:, None] * 1e-5
+        old = h.previous_spec.reshape(total.shape)
+        now = h.current_spec.reshape(total.shape)
+        got = step.advance(h, total.ravel())
+        verify_history(got)
+        expected = np.empty_like(old)
+        for i, n in enumerate(degree):
+            z, D, T, pressure = old[:k, i], old[k:2*k, i], old[2*k:3*k, i], old[-1, i]
+            az, ad, at, ap = now[:k, i], now[k:2*k, i], now[2*k:3*k, i], now[-1, i]
+            lap = -float(n) * (n + 1) / 6371000.**2
+            v, d, r = rv[:, n], rd[:, n], rt[:, n]
+            C = 1 + 2*dt*r
+            Fz = total[:k, i] + v*az
+            Fd = total[k:2*k, i] + d*ad + lap*(H @ at + g*ap)
+            Ft = total[2*k:3*k, i] + r*at + M @ ad
+            Fp = total[-1, i] + s @ ad
+            A = np.zeros((2*k+1, 2*k+1))
+            A[:k, :k] = np.diag(1+2*dt*d)
+            A[:k, k:2*k] = dt*lap*(H*C[None, :]/C[:, None])
+            A[:k, -1] = dt*lap*g
+            A[k:2*k, :k] = dt*M
+            A[k:2*k, k:2*k] = np.diag(C)
+            A[-1, :k] = dt*s
+            A[-1, -1] = 1.
+            rhs = np.r_[(1+dt*d)*D + dt*Fd, (1+dt*r)*T + dt*Ft, pressure + dt*Fp]
+            c = np.linalg.solve(A*unknown_scale[None, :]/unknown_scale[:, None],
+                                rhs/unknown_scale)*unknown_scale
+            expected[:, i] = np.r_[(z + 2*dt*Fz)/(1+2*dt*v),
+                                  2*c[:k]-D, 2*c[k:2*k]-T, 2*c[-1]-pressure]
+        actual = got.current_spec.reshape(expected.shape)
+        np.testing.assert_allclose(actual / scale[:, None], expected / scale[:, None],
+                                   rtol=1e-12, atol=1e-13)
+        worst_scaled_error = max(worst_scaled_error,
+                                 float(np.max(np.abs(actual-expected)/scale[:, None])))
+        h = got
+    assert (h.bootstrap_stages, h.nominal_step) == (2, 2)
+    print("Installed historical K4 T23 full coupled stages: 4 x 576; max scaled error:",
+          worst_scaled_error)
+
+    # Actual installed native Gaussian transforms and historical wrapper.
+    # Restoring into an independent handle must preserve every history and
+    # the default continuous operator must not change after historical runs.
+    kwargs = dict(truncation=t, nlev=k, vertical_scheme="arakawa_suarez",
+                  hdiff_momentum_mode="historical_shifted", hdiff_order=2,
+                  hdiff_efold_sec=43200., pi_damping=0., transient_only=True, num_threads=1)
+    with openlbm.DryLBM(**kwargs) as m, openlbm.DryLBM(**kwargs) as n:
+        verify_native(m._core.path)
+        verify_native(n._core.path)
+        for model in (m, n):
+            model.set_basic_state_rest(T0_profile=220+70*model.sigma, ps0=100000.)
+        forcing = np.zeros(m.state_size)
+        force_T = forcing.reshape(3*k+1, nm)[2*k:3*k]
+        force_T[:, 1:] = rng.normal(size=(k, nm-1))*1e-8
+        assert force_T[:, 512:].any()
+        before = m.apply_operator(forcing)
+        opts = dict(delta=1200, f_spec=forcing, historic_ke=True, vor_tau_days=1000.,
+                    div_tau_days=1000., temperature_tau_days=1000.)
+        left = LegacyTintgrDry(m, **opts)
+        right = LegacyTintgrDry(n, **opts)
+        a = left.start()
+        for _ in range(4):
+            a = left.advance(a)
+            verify_history(a)
+        restored = right.restore(left.checkpoint(a))
+        for _ in range(2):
+            a = left.advance(a)
+            restored = right.advance(restored)
+            verify_history(a)
+            verify_history(restored)
+            for name in ("current_spec", "previous_spec",
+                         "current_pressure_anomaly_pa", "previous_pressure_anomaly_pa"):
+                assert np.array_equal(getattr(a, name), getattr(restored, name)), name
+        assert (a.bootstrap_stages, a.nominal_step) == (2, 4)
+        assert np.array_equal(m.apply_operator(forcing), before)
+    print("Installed historical T23 native checkpoint: finite, bitwise cross-handle, operator unchanged")
+finally:
+    np.einsum = original_einsum
+"""
+
+
 def expected_shared_library(platform: str | None = None) -> str:
     """Return the expected bundled shared library path inside the wheel."""
     target_platform = sys.platform if platform is None else platform
@@ -260,7 +407,7 @@ def verify_wheel(
         if expected_openmp_dll:
             smoke_env["OPENLBM_SMOKE_EXPECTED_OPENMP_DLL"] = expected_openmp_dll
         subprocess.run(
-            [str(venv_python), "-c", SMOKE_CODE, label],
+            [str(venv_python), "-c", SMOKE_CODE + HISTORY_SMOKE_CODE, label],
             cwd=tmp_dir,
             check=True,
             env=smoke_env,
