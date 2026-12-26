@@ -230,12 +230,12 @@ def test_readme_python_and_cli_snippets_run() -> None:
     cli = resolve_openlbm_cli()
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     with tempfile.TemporaryDirectory() as tmpdir:
-        tmpdir_posix = Path(tmpdir).as_posix()
         for idx, code in enumerate(py_blocks):
-            # Redirect /tmp output paths inside the snippet into tmpdir for cleanliness
-            patched = _strip_grib_blocks(code).replace("/tmp/", f"{tmpdir_posix}/")
+            assert "/tmp/" not in code, (
+                f"README Python snippet #{idx + 1} must not hardcode POSIX-only '/tmp/' paths"
+            )
             proc = subprocess.run(
-                [sys.executable, "-c", patched],
+                [sys.executable, "-c", _strip_grib_blocks(code)],
                 check=False,
                 cwd=tmpdir,
                 env=env,
@@ -828,11 +828,12 @@ def test_readme_grib2_snippets_and_cli_convert_run() -> None:
     cli = resolve_openlbm_cli()
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     with tempfile.TemporaryDirectory() as tmpdir:
-        tmpdir_posix = Path(tmpdir).as_posix()
         for idx, code in enumerate(py_blocks):
-            patched = code.replace("/tmp/", f"{tmpdir_posix}/")
+            assert "/tmp/" not in code, (
+                f"README Python snippet #{idx + 1} must not hardcode POSIX-only '/tmp/' paths"
+            )
             proc = subprocess.run(
-                [sys.executable, "-c", patched],
+                [sys.executable, "-c", code],
                 check=False,
                 cwd=tmpdir,
                 env=env,
