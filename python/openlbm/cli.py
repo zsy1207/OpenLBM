@@ -311,12 +311,57 @@ def _prepare_conversion(data: Mapping[str, Any], to_grib: bool) -> dict[str, Any
     return {**data, **output, "var_attrs": var_attrs}
 
 
+def _validate_grib_netcdf_compression_flags(
+    *,
+    zlib: bool,
+    complevel: int,
+    shuffle: bool,
+) -> None:
+    non_default: list[str] = []
+    if zlib is not True:
+        non_default.append("--no-zlib")
+    if complevel != 4:
+        non_default.append(f"--complevel={complevel}")
+    if shuffle is not True:
+        non_default.append("--no-shuffle")
+    if non_default:
+        flags_str = ", ".join(non_default)
+        raise ValueError(
+            f"NetCDF4 compression option(s) ({flags_str}) are only supported for "
+            "NetCDF4 output; GRIB2 output does not support NetCDF4 compression options"
+        )
+
+
+def _add_netcdf_compression_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--zlib",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable zlib compression for NetCDF4 output (default: True)",
+    )
+    subparser.add_argument(
+        "--complevel",
+        type=_c_int_range(0, 9),
+        default=4,
+        help="NetCDF4 zlib compression level 0-9 (default: 4)",
+    )
+    subparser.add_argument(
+        "--shuffle",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable HDF5 byte-shuffle filter for compressed NetCDF4 output (default: True)",
+    )
+
+
 def _write_any(
     path: Path,
     data,
     *,
     time_index: int | None = None,
     dropped_attrs: list[str] | None = None,
+    zlib: bool = True,
+    complevel: int = 4,
+    shuffle: bool = True,
 ) -> bool:
     _validate_io_field_axes(data, tuple(data["fields"]), allow_time_axis=True)
     damping_profiles = data.get("damping_profiles") or {}
@@ -347,6 +392,11 @@ def _write_any(
             )
 
     if is_grib_path(path):
+        _validate_grib_netcdf_compression_flags(
+            zlib=zlib,
+            complevel=complevel,
+            shuffle=shuffle,
+        )
         attrs = data.get("attrs") or {}
         flags = _check_grib_nonroundtrippable_config(
             vertical_scheme=attrs.get("vertical_scheme"),
@@ -449,6 +499,9 @@ def _write_any(
         var_attrs=data.get("var_attrs"),
         var_dims=nc_var_dims,
         damping_profiles=data.get("damping_profiles"),
+        zlib=zlib,
+        complevel=complevel,
+        shuffle=shuffle,
     )
     return False
 
@@ -459,6 +512,9 @@ def _write_model_output(
     result: Mapping[str, Any],
     *,
     time_origin: str | None = None,
+    zlib: bool = True,
+    complevel: int = 4,
+    shuffle: bool = True,
 ) -> None:
     if is_grib_path(path):
         if time_origin is not None:
@@ -466,9 +522,21 @@ def _write_model_output(
                 "--time-origin is only supported for NetCDF4 output; "
                 "GRIB2 output does not support time_origin"
             )
+        _validate_grib_netcdf_compression_flags(
+            zlib=zlib,
+            complevel=complevel,
+            shuffle=shuffle,
+        )
         model.to_grib(path, result)
     else:
-        model.to_netcdf(path, result, time_origin=time_origin)
+        model.to_netcdf(
+            path,
+            result,
+            time_origin=time_origin,
+            zlib=zlib,
+            complevel=complevel,
+            shuffle=shuffle,
+        )
 
 
 def _add_model_run_args(
@@ -587,6 +655,7 @@ def _add_model_run_args(
         default="auto",
         help="Progress output on stderr: 'auto' (TTY only), 'on', or 'off' (default: auto)",
     )
+    _add_netcdf_compression_args(subparser)
 
 
 def _open_model(
@@ -667,6 +736,12 @@ def _run_command(args: argparse.Namespace) -> int:
 
     if args.cmd == "convert":
         to_grib = is_grib_path(args.output)
+        if to_grib:
+            _validate_grib_netcdf_compression_flags(
+                zlib=args.zlib,
+                complevel=args.complevel,
+                shuffle=args.shuffle,
+            )
         data = _prepare_conversion(_read_any(args.input), to_grib)
         dropped_attrs = (
             sorted(k for k in (data.get("attrs") or {}) if k not in {"Conventions", "source"})
@@ -678,6 +753,9 @@ def _run_command(args: argparse.Namespace) -> int:
             data,
             time_index=args.time_index,
             dropped_attrs=dropped_attrs,
+            zlib=args.zlib,
+            complevel=args.complevel,
+            shuffle=args.shuffle,
         )
         if not warned and dropped_attrs:
             print(
@@ -697,6 +775,12 @@ def _run_command(args: argparse.Namespace) -> int:
             raise ValueError(
                 "--time-origin is only supported for NetCDF4 output; "
                 "GRIB2 output does not support time_origin"
+            )
+        if is_grib_path(args.output):
+            _validate_grib_netcdf_compression_flags(
+                zlib=args.zlib,
+                complevel=args.complevel,
+                shuffle=args.shuffle,
             )
         with _open_model(
             args.basic_state,
@@ -839,6 +923,9 @@ def _run_command(args: argparse.Namespace) -> int:
                 args.output,
                 res,
                 time_origin=args.time_origin if args.cmd == "integrate" else None,
+                zlib=args.zlib,
+                complevel=args.complevel,
+                shuffle=args.shuffle,
             )
             print(summary)
             if args.cmd == "solve" and not info.converged:
@@ -958,6 +1045,7 @@ def main(argv: list[str] | None = None) -> int:
             "(default: preserve all steps for NetCDF4, final snapshot for GRIB2)"
         ),
     )
+    _add_netcdf_compression_args(p_conv)
 
     args = parser.parse_args(argv)
 
