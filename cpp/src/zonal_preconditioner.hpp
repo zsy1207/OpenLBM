@@ -37,12 +37,12 @@ public:
         const std::vector<double>& cor_beta;       // [ncomplex]
     };
 
-    /** Strided 3D basic-state fields read during preconditioner construction. */
+    /** Tile-major packed 3D basic-state fields read during preconditioner construction. */
     struct BasicStateView {
-        const double* u = nullptr;       // [K * level_stride]
-        const double* abs_vor = nullptr; // [K * level_stride]
-        const double* T = nullptr;       // [K * level_stride]
-        std::size_t level_stride = 0;
+        const double* packed = nullptr; // [ntiles][K][7][tile_size], ordered by grid.top_to_bot
+        std::size_t ntiles = 0;
+        std::size_t n2d = 0;
+        std::size_t tile_size = 0;
         const std::vector<double>& T0; // [K]
     };
 

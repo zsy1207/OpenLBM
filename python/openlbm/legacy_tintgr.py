@@ -40,6 +40,7 @@ from .model import MAX_TRUNCATION
 _DAY = 86400
 _VERSION = "experimental-dry-tintgr-1"
 _AVX2_ANALYSIS_PANELS_TAG = "numerical_path:avx2-fma-analysis-panels-1"
+_AVX2_ANALYSIS_PACKED_TAG = "numerical_path:avx2-fma-analysis-packed-1"
 
 
 def _avx2_analysis_panels_enabled(model):
@@ -55,6 +56,22 @@ def _avx2_analysis_panels_enabled(model):
         and getattr(core_lib, "has_avx2_analysis_panels_enabled", False)
     ):
         return bool(lib.openlbm_avx2_analysis_panels_enabled())
+    return False
+
+
+def _avx2_analysis_packed_enabled(model):
+    core_lib = getattr(model, "_core", None)
+    if core_lib is not None:
+        query = getattr(core_lib, "avx2_analysis_packed_enabled", None)
+        if callable(query):
+            return bool(query())
+    lib = getattr(model, "_lib", None)
+    if (
+        core_lib is not None
+        and lib is not None
+        and getattr(core_lib, "has_avx2_analysis_packed_enabled", False)
+    ):
+        return bool(lib.openlbm_avx2_analysis_packed_enabled())
     return False
 
 
@@ -283,6 +300,7 @@ class LegacyTintgrDry:
         self._projection = pinned.projection
         self._version = pinned.version
         self._avx2_analysis_panels = _avx2_analysis_panels_enabled(model)
+        self._avx2_analysis_packed = _avx2_analysis_packed_enabled(model)
         self._geometry = pinned.geometry
         self._dimensions = pinned.dimensions
         self._KE = historic_ke
@@ -396,6 +414,8 @@ class LegacyTintgrDry:
                 _hash_array(digest, key, np.broadcast_to(val, (self._nlev,)))
         if self._avx2_analysis_panels:
             digest.update(_AVX2_ANALYSIS_PANELS_TAG.encode())
+        if self._avx2_analysis_packed:
+            digest.update(_AVX2_ANALYSIS_PACKED_TAG.encode())
         self._fingerprint = digest.hexdigest()
         self._require_fixed()
 
@@ -421,6 +441,7 @@ class LegacyTintgrDry:
             message="model configuration or basic state changed during historical integration",
             extra_checks=(
                 lambda model: _avx2_analysis_panels_enabled(model) is self._avx2_analysis_panels,
+                lambda model: _avx2_analysis_packed_enabled(model) is self._avx2_analysis_packed,
             ),
         )
 
