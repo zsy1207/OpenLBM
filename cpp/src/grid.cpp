@@ -4,7 +4,6 @@
 #include "openlbm/state.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -31,6 +30,10 @@ double exner_interval(double kappa, double x) noexcept {
     return std::expm1(y) / kappa;
 }
 
+bool is_power_of_two(unsigned int x) noexcept {
+    return x != 0U && (x & (x - 1U)) == 0U;
+}
+
 int next_power_of_two(std::uint64_t x) {
     constexpr std::uint64_t kMaxNlonU64 = static_cast<std::uint64_t>(kMaxNlon);
     if (x == 0) {
@@ -39,7 +42,12 @@ int next_power_of_two(std::uint64_t x) {
     if (x > kMaxNlonU64) {
         throw std::invalid_argument("computed nlon exceeds maximum allowed nlon");
     }
-    const std::uint64_t p = std::bit_ceil(x);
+    // Use a simple shift loop rather than std::bit_ceil so portable baseline
+    // builds never inline MSVC's runtime-dispatched __lzcnt64 into .lbmbase.
+    std::uint64_t p = 1;
+    while (p < x) {
+        p <<= 1;
+    }
     if (p > kMaxNlonU64) {
         throw std::invalid_argument("computed nlon exceeds maximum allowed nlon");
     }
@@ -139,7 +147,7 @@ ValidatedGridDimensions validate_grid_dimensions(int truncation, int nlat_in, in
         if (nlon_in > kMaxNlon) {
             throw std::invalid_argument("nlon must be <= " + std::to_string(kMaxNlon));
         }
-        if (!std::has_single_bit(static_cast<unsigned int>(nlon_in)) ||
+        if (!is_power_of_two(static_cast<unsigned int>(nlon_in)) ||
             static_cast<std::uint64_t>(nlon_in) < 2ULL * T64 + 2ULL) {
             throw std::invalid_argument("nlon must be a power of 2 and >= 2*T + 2");
         }

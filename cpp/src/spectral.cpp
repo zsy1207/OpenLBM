@@ -6,7 +6,6 @@
 #include "spectral_kernels.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -294,7 +293,8 @@ SpectralTransform::ScopedWorkerScratch::~ScopedWorkerScratch() noexcept {
 SpectralTransform::SpectralTransform(const Grid& grid, int num_threads)
     : grid_(grid), T_(grid.T), nlat_(grid.nlat), nh_(grid.nlat / 2), nlon_(grid.nlon),
       num_threads_(num_threads > 0 ? detail::omp_capped_team_size(num_threads) : 0) {
-    if (nlon_ < 4 || !std::has_single_bit(static_cast<unsigned int>(nlon_))) {
+    const auto nlon_u = static_cast<unsigned int>(nlon_);
+    if (nlon_ < 4 || nlon_u == 0U || (nlon_u & (nlon_u - 1U)) != 0U) {
         throw std::invalid_argument("nlon must be a power of 2 >= 4");
     }
 
