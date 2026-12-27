@@ -21,6 +21,11 @@ import numpy as np
 from ._legacy_pressure import pressure_log_from_physical, pressure_physical_from_log
 from .model import MAX_NLEV, MAX_TRUNCATION
 
+try:
+    from scipy.linalg.lapack import dgetrs as _scipy_dgetrs
+except ImportError:
+    _scipy_dgetrs = None
+
 if TYPE_CHECKING:
     from .model import DryLBM
 
@@ -60,11 +65,13 @@ class _ModeLU:
             raise ValueError("historical midpoint matrix must be finite and square")
         lu = a.copy(order="C")
         p = np.arange(len(lu), dtype=np.int64)
+        piv = np.empty(len(lu), dtype=np.int32)
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             for col in range(len(lu)):
                 row = col + int(np.argmax(np.abs(lu[col:, col])))
                 if lu[row, col] == 0.0:
                     raise ValueError("historical midpoint block is singular")
+                piv[col] = row
                 if row != col:
                     lu[[col, row]] = lu[[row, col]]
                     p[[col, row]] = p[[row, col]]
@@ -73,17 +80,29 @@ class _ModeLU:
                     lu[col + 1 :, col + 1 :] -= np.outer(lu[col + 1 :, col], lu[col, col + 1 :])
         if not np.isfinite(lu).all():
             raise ValueError("historical midpoint factor is not finite")
-        self._lu = _readonly(lu)
+        # Fortran order avoids per-call transposition copies in LAPACK dgetrs.
+        self._lu = _readonly(np.asfortranarray(lu))
         self._permutation = _readonly(p)
+        self._piv = _readonly(piv)
+        self._a = None if _scipy_dgetrs is not None else _readonly(a.copy(order="C"))
 
-    def solve(self, rhs):
-        x = rhs[self._permutation].copy(order="C")
-        with np.errstate(over="raise", invalid="raise", divide="raise"):
-            for row in range(1, len(x)):
-                x[row] -= self._lu[row, :row] @ x[:row]
-            for row in range(len(x) - 1, -1, -1):
-                x[row] = (x[row] - self._lu[row, row + 1 :] @ x[row + 1 :]) / self._lu[row, row]
-        if not np.isfinite(x).all():
+    def solve(self, rhs, *, check_finite: bool = True):
+        if _scipy_dgetrs is not None:
+            x, info = _scipy_dgetrs(self._lu, self._piv, rhs, overwrite_b=0)
+            if info != 0:
+                raise FloatingPointError(f"historical midpoint solve failed (info={info})")
+        else:
+            if self._a is None:
+                # Reconstruct A = P^T L U if SciPy was disabled after __init__.
+                n = len(self._lu)
+                lower = np.tril(self._lu, k=-1) + np.eye(n, dtype=np.float64)
+                upper = np.triu(self._lu)
+                mat = np.empty((n, n), dtype=np.float64)
+                mat[self._permutation] = lower @ upper
+                self._a = _readonly(mat)
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                x = np.linalg.solve(self._a, rhs)
+        if check_finite and not np.isfinite(x).all():
             raise FloatingPointError("nonfinite historical midpoint solution")
         return x
 

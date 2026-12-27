@@ -575,3 +575,64 @@ def test_project_preserves_nonzero_representable_coefficients_and_rejects_cast_t
             expected = np.zeros_like(values)
             expected[1] = 1.0
             np.testing.assert_array_equal(aim.project(raw), expected)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_continuous_same_order_mean_weights_and_zero_wind_ke_skip(monkeypatch, reverse):
+    with _model(zonal=True, zonal_ps=True, reverse=reverse) as model:
+        aim = _aim(model)
+        K, nm = model.nlev, model.nmodes
+        shape = (3 * K + 1, nm)
+        sample, scale = _state(model, np.random.default_rng(2026))
+        x_mixed = sample.reshape(shape).copy()
+
+        # Reference using explicit spec_to_grid_3d seam-inclusive mean on m=0 T.
+        def explicit_continuous_same_order(x_in):
+            y_ref = model.apply_operator(x_in.ravel()).reshape(shape)
+            u, v = model.vordiv_to_uv(x_in[:K], x_in[K : 2 * K])
+            y_ref[K : 2 * K] += aim._spectral_lap * model.grid_to_spec_3d(aim._u * u + aim._v * v)
+            temp_m0 = x_in[2 * K : 3 * K].copy()
+            temp_m0[:, aim._order != 0] = 0.0
+            grid_t = model.spec_to_grid_3d(temp_m0)
+            mean = (grid_t.sum(axis=(1, 2)) + grid_t[..., 0].sum(axis=1)) / (
+                model.nlat * (model.nlon + 1)
+            )
+            m0 = model.truncation + 1
+            y_ref[K : 2 * K, :m0] += (aim._pressure_r * mean)[:, None] * aim._lap_logps[:m0]
+            return y_ref
+
+        ref_mixed = explicit_continuous_same_order(x_mixed)
+
+        # Zero-wind state (temperature + log-pressure only).
+        x_nowind = x_mixed.copy()
+        x_nowind[: 2 * K] = 0.0
+        ref_nowind = explicit_continuous_same_order(x_nowind)
+
+        def forbid_spec_to_grid_3d(*args, **kwargs):
+            raise AssertionError("same_order_only=True should not call spec_to_grid_3d")
+
+        def forbid_vordiv_to_uv(*args, **kwargs):
+            raise AssertionError("zero-wind input should skip vordiv_to_uv")
+
+        def forbid_grid_to_spec_3d(*args, **kwargs):
+            raise AssertionError("zero-wind input should skip grid_to_spec_3d")
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(model, "spec_to_grid_3d", forbid_spec_to_grid_3d)
+            got_mixed = aim._continuous(x_mixed, same_order_only=True)
+            np.testing.assert_allclose(
+                got_mixed.ravel() / scale,
+                ref_mixed.ravel() / scale,
+                rtol=1e-13,
+                atol=1e-15,
+            )
+
+            ctx.setattr(model, "vordiv_to_uv", forbid_vordiv_to_uv)
+            ctx.setattr(model, "grid_to_spec_3d", forbid_grid_to_spec_3d)
+            got_nowind = aim._continuous(x_nowind, same_order_only=True)
+            np.testing.assert_allclose(
+                got_nowind.ravel() / scale,
+                ref_nowind.ravel() / scale,
+                rtol=1e-13,
+                atol=1e-15,
+            )
