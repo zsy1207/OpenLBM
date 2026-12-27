@@ -4,19 +4,17 @@ from __future__ import annotations
 
 import concurrent.futures
 import ctypes
-import os
 import pathlib
-import shutil
-import subprocess
 import sys
 import threading
 from collections.abc import Callable
 
 import numpy as np
 import pytest
+from _native_helpers import run_inline_cpp_harness
 from conftest import run_rlimit_as_subprocess
 from openlbm import DryLBM, SolverType, TimeScheme
-from openlbm.core import OpenLBMSolveInfo, find_library, get_lib
+from openlbm.core import OpenLBMSolveInfo, get_lib
 
 
 def _call_c_integrate_spec_invalid_dt(m: DryLBM, dt: float) -> str:
@@ -228,18 +226,7 @@ def test_two_handle_error_isolation_under_bookkeeping_alloc_failure(
     tmp_path: pathlib.Path,
 ) -> None:
     """Two tiny handles keep independent last_error when error bookkeeping cannot allocate."""
-    cxx = shutil.which("g++") or shutil.which("c++")
-    if cxx is None:
-        pytest.skip("C++ compiler required for operator-new fault injection test")
-
-    repo_root = pathlib.Path(__file__).resolve().parents[1]
-    include_dir = repo_root / "cpp" / "include"
-    lib_path = find_library().resolve()
-
-    cpp_src = tmp_path / "test_err_oom.cpp"
-    exe_path = tmp_path / "test_err_oom"
-    cpp_src.write_text(
-        r"""
+    cpp_code = r"""
 #include "openlbm/c_api.hpp"
 
 #include <atomic>
@@ -371,31 +358,19 @@ int main() {
     openlbm_destroy(b);
     return ok ? 0 : 1;
 }
-""",
-        encoding="utf-8",
-    )
+"""
 
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        f"-I{include_dir}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-pthread",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
-    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
-
-    env = os.environ.copy()
-    run = subprocess.run([str(exe_path)], capture_output=True, text=True, env=env, check=False)
-    assert run.returncode == 0, (
-        f"Two-handle OOM fallback regression failed (rc={run.returncode})\n"
-        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    run_inline_cpp_harness(
+        "test_err_oom",
+        cpp_code,
+        tmp_path,
+        platform="linux",
+        platform_skip_reason="C++ operator new interposition test requires Linux",
+        extra_compile_flags=("-O2",),
+        extra_link_flags=("-pthread",),
+        warnings_as_errors=False,
+        timeout=30,
+        failure_context="Two-handle OOM fallback regression failed",
     )
 
 
@@ -404,18 +379,7 @@ int main() {
 )
 def test_fallback_error_snapshot_lifetime_under_slot_pressure(tmp_path: pathlib.Path) -> None:
     """Returned openlbm_last_error() pointer stays stable under >16-thread fallback slot eviction."""
-    cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
-    if cxx is None:
-        pytest.skip("No C++ compiler found on PATH")
-
-    repo_root = pathlib.Path(__file__).resolve().parents[1]
-    include_dir = repo_root / "cpp" / "include"
-    lib_path = find_library().resolve()
-
-    cpp_src = tmp_path / "fallback_snapshot_pressure_test.cpp"
-    exe_path = tmp_path / "fallback_snapshot_pressure_test"
-    cpp_src.write_text(
-        r"""
+    cpp_code = r"""
 #include "openlbm/c_api.hpp"
 
 #include <atomic>
@@ -570,31 +534,19 @@ int main() {
     openlbm_destroy(h);
     return ok ? 0 : 1;
 }
-""",
-        encoding="utf-8",
-    )
+"""
 
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        f"-I{include_dir}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-pthread",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
-    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
-
-    env = os.environ.copy()
-    run = subprocess.run([str(exe_path)], capture_output=True, text=True, env=env, check=False)
-    assert run.returncode == 0, (
-        f"Fallback snapshot slot-pressure test failed (rc={run.returncode})\n"
-        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    run_inline_cpp_harness(
+        "fallback_snapshot_pressure_test",
+        cpp_code,
+        tmp_path,
+        platform="linux",
+        platform_skip_reason="C++ operator new interposition test requires Linux",
+        extra_compile_flags=("-O2",),
+        extra_link_flags=("-pthread",),
+        warnings_as_errors=False,
+        timeout=30,
+        failure_context="Fallback snapshot slot-pressure test failed",
     )
 
 
@@ -1247,18 +1199,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
 )
 def test_warmed_3d_apply_zero_alloc_and_tile_scratch_oom_retry(tmp_path: pathlib.Path) -> None:
     """Warmed 3D apply() performs zero heap allocations and grows tile scratch transactionally on OOM."""
-    cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
-    if cxx is None:
-        pytest.skip("No C++ compiler found on PATH")
-
-    repo_root = pathlib.Path(__file__).resolve().parents[1]
-    include_dir = repo_root / "cpp" / "include"
-    lib_path = find_library().resolve()
-
-    cpp_src = tmp_path / "tile_scratch_zero_alloc_oom_test.cpp"
-    exe_path = tmp_path / "tile_scratch_zero_alloc_oom_test"
-    cpp_src.write_text(
-        r"""
+    cpp_code = r"""
 #include "openlbm/grid.hpp"
 #include "openlbm/operator.hpp"
 #include "openlbm/spectral.hpp"
@@ -1482,30 +1423,18 @@ int main() {
 
     return ok ? 0 : 1;
 }
-""",
-        encoding="utf-8",
-    )
+"""
 
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-fopenmp",
-        f"-I{include_dir}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
-    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
-
-    run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=60)
-    assert run.returncode == 0, (
-        f"Tile-scratch zero-alloc/OOM test failed (rc={run.returncode})\n"
-        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    run_inline_cpp_harness(
+        "tile_scratch_zero_alloc_oom_test",
+        cpp_code,
+        tmp_path,
+        platform="linux",
+        platform_skip_reason="C++ operator new interposition test requires Linux",
+        extra_compile_flags=("-O2", "-fopenmp"),
+        warnings_as_errors=False,
+        timeout=60,
+        failure_context="Tile-scratch zero-alloc/OOM test failed",
     )
 
 
@@ -1515,18 +1444,7 @@ int main() {
 )
 def test_swap_state_lock_failure_rolls_back_without_partial_commit(tmp_path: pathlib.Path) -> None:
     """LinearOperator::swap_state propagates lock std::system_error and OOM with original state intact."""
-    cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
-    if cxx is None:
-        pytest.skip("No C++ compiler found on PATH")
-
-    repo_root = pathlib.Path(__file__).resolve().parents[1]
-    include_dir = repo_root / "cpp" / "include"
-    lib_path = find_library().resolve()
-
-    cpp_src = tmp_path / "swap_state_rollback_test.cpp"
-    exe_path = tmp_path / "swap_state_rollback_test"
-    cpp_src.write_text(
-        r"""
+    cpp_code = r"""
 #include "openlbm/grid.hpp"
 #include "openlbm/operator.hpp"
 #include "openlbm/spectral.hpp"
@@ -1772,32 +1690,19 @@ int main() {
 
     return ok ? 0 : 1;
 }
-""",
-        encoding="utf-8",
-    )
+"""
 
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-rdynamic",
-        f"-I{include_dir}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        "-ldl",
-        "-pthread",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
-    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
-
-    run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=60)
-    assert run.returncode == 0, (
-        f"swap_state rollback test failed (rc={run.returncode})\n"
-        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    run_inline_cpp_harness(
+        "swap_state_rollback_test",
+        cpp_code,
+        tmp_path,
+        platform="linux",
+        platform_skip_reason="C++ pthread_mutex_lock / operator new interposition test requires Linux",
+        extra_compile_flags=("-O2", "-rdynamic"),
+        extra_link_flags=("-ldl", "-pthread"),
+        warnings_as_errors=False,
+        timeout=60,
+        failure_context="swap_state rollback test failed",
     )
 
 
@@ -2134,20 +2039,7 @@ def test_openmp_auto_budget_num_threads_reflects_calling_thread_dynamically() ->
 
 def test_openmp_create_does_not_mutate_global_omp_max_threads(tmp_path: pathlib.Path) -> None:
     """C++ harness: openlbm_create(_v2) with num_threads=1 (success & failure) leaves omp_get_max_threads() untouched."""
-    if sys.platform == "win32":
-        pytest.skip("POSIX C++ OpenMP harness")
-
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = get_lib().path
-    include_dir = pathlib.Path(__file__).resolve().parent.parent / "cpp" / "include"
-    cpp_src = tmp_path / "omp_isolation_test.cpp"
-    exe_path = tmp_path / "omp_isolation_test"
-
-    cpp_src.write_text(
-        r"""
+    cpp_code = r"""
 #include <cstdio>
 #include <cstdlib>
 #ifdef _OPENMP
@@ -2247,30 +2139,18 @@ int main() {
 #endif
     return ok ? 0 : 1;
 }
-""",
-        encoding="utf-8",
-    )
+"""
 
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-fopenmp",
-        f"-I{include_dir}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
-    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
-
-    run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=30)
-    assert run.returncode == 0, (
-        f"OpenMP isolation C++ harness failed (rc={run.returncode})\n"
-        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    run_inline_cpp_harness(
+        "omp_isolation_test",
+        cpp_code,
+        tmp_path,
+        platform="posix",
+        platform_skip_reason="POSIX C++ OpenMP harness",
+        extra_compile_flags=("-O2", "-fopenmp"),
+        warnings_as_errors=False,
+        timeout=30,
+        failure_context="OpenMP isolation C++ harness failed",
     )
 
 
@@ -2279,17 +2159,7 @@ int main() {
 )
 def test_openmp_actual_worker_team_sizes_respect_handle_budget(tmp_path: pathlib.Path) -> None:
     """Verify actual OpenMP worker-team sizes across apply, preconditioner, GMRES, and IMEX (N>=4096)."""
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = get_lib().path
-    include_dir = pathlib.Path(__file__).resolve().parent.parent / "cpp" / "include"
-    cpp_src = tmp_path / "omp_team_size_test.cpp"
-    exe_path = tmp_path / "omp_team_size_test"
-
-    cpp_src.write_text(
-        r"""
+    cpp_code = r"""
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -2521,32 +2391,18 @@ int main() {
     return ok ? 0 : 1;
 #endif
 }
-""",
-        encoding="utf-8",
-    )
+"""
 
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-fopenmp",
-        "-rdynamic",
-        f"-I{include_dir}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        "-ldl",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
-    assert comp.returncode == 0, f"Compile failed:\n{comp.stdout}\n{comp.stderr}"
-
-    run = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False, timeout=60)
-    if run.returncode == 77:
-        pytest.skip("GOMP_parallel interposition or >=2 OpenMP threads unavailable")
-    assert run.returncode == 0, (
-        f"OpenMP worker-team size harness failed (rc={run.returncode})\n"
-        f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+    run_inline_cpp_harness(
+        "omp_team_size_test",
+        cpp_code,
+        tmp_path,
+        platform="linux",
+        platform_skip_reason="ELF GOMP_parallel interposition harness requires Linux",
+        extra_compile_flags=("-O2", "-fopenmp", "-rdynamic"),
+        extra_link_flags=("-ldl",),
+        warnings_as_errors=False,
+        timeout=60,
+        skip_returncodes={77: "GOMP_parallel interposition or >=2 OpenMP threads unavailable"},
+        failure_context="OpenMP worker-team size harness failed",
     )

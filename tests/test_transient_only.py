@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import os
-import shutil
-import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -13,8 +10,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from _native_helpers import run_inline_cpp_harness
 from conftest import make_3d_basic_state, make_gill_heating, make_zonal_basic_state
-from openlbm import DryLBM, ResidualNorm, SolverType, TimeScheme, VerticalScheme, find_library
+from openlbm import DryLBM, ResidualNorm, SolverType, TimeScheme, VerticalScheme
 from openlbm.core import OpenLBMResidualDiagnostics, OpenLBMSolveInfo, OpenLBMSolveInfoEx, get_lib
 
 
@@ -302,15 +300,7 @@ def test_transient_only_flag_is_strict_and_io_preflights_native(
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="ELF C++ allocation interposition")
 def test_transient_only_native_allocation_failure_rolls_back(tmp_path: Path) -> None:
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler {cxx} unavailable")
-    repo = Path(__file__).resolve().parent.parent
-    lib_path = find_library().resolve()
-    source = tmp_path / "transient_oom.cpp"
-    binary = tmp_path / "transient_oom"
-    source.write_text(
-        r"""
+    cpp_code = r"""
 #include "openlbm/c_api.hpp"
 #include <atomic>
 #include <cassert>
@@ -417,29 +407,14 @@ int main() {
     openlbm_destroy(h);
     return 0;
 }
-""",
-        encoding="utf-8",
+"""
+    run_inline_cpp_harness(
+        "transient_oom",
+        cpp_code,
+        tmp_path,
+        platform="linux",
+        platform_skip_reason="ELF C++ allocation interposition",
+        extra_compile_flags=("-fopenmp",),
+        env_overrides={"OMP_NUM_THREADS": "1"},
+        timeout=30,
     )
-    cmd = [
-        cxx,
-        "-std=c++20",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-fopenmp",
-        f"-I{repo / 'cpp' / 'include'}",
-        str(source),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(binary),
-    ]
-    build = subprocess.run(cmd, check=False, text=True, capture_output=True)
-    assert build.returncode == 0, build.stdout + build.stderr
-    env = os.environ.copy()
-    env["OMP_NUM_THREADS"] = "1"
-    run = subprocess.run(
-        [str(binary)], check=False, text=True, capture_output=True, env=env, timeout=30
-    )
-    assert run.returncode == 0, run.stdout + run.stderr

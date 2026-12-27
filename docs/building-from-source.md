@@ -1,6 +1,6 @@
 # Building from source
 
-OpenLBM builds on **Linux** (GCC or Clang with C++20 and OpenMP) and **Windows** (MSVC with C++20 and OpenMP) using **CMake** and `scikit-build-core` with Python 3.10+. Running `pip install` automatically compiles the C++20 shared library (`libopenlbm.so` on Linux, `openlbm.dll` on Windows) and bundles it inside the `openlbm` package. The source release contains no precompiled library. Runtime Python dependencies (`numpy`, `netCDF4`, `xarray`, and `eccodes`, where `eccodes>=2.43.0` supplies a native binary on supported pip platforms) install by default; the full test suite and linters require the `dev` extra.
+OpenLBM builds on **Linux** (GCC or Clang with C++20 and OpenMP), **Windows** (MSVC with C++20 and OpenMP), and **macOS** (C++20 compiler with OpenMP—Apple Clang does not ship OpenMP by default, so install an OpenMP runtime such as Homebrew `libomp`, or use Homebrew GCC) using **CMake** and `scikit-build-core` with Python 3.10+. Running `pip install` automatically compiles the C++20 shared library (`libopenlbm.so` on Linux, `openlbm.dll` on Windows, `libopenlbm.dylib` on macOS) and bundles it inside the `openlbm` package. The source release contains no precompiled library. Runtime Python dependencies (`numpy`, `netCDF4`, `xarray`, and `eccodes`, where `eccodes>=2.43.0` supplies a native binary on supported pip platforms) install by default; the full test suite and linters require the `dev` extra.
 
 ## Linux (GCC or Clang)
 
@@ -44,6 +44,10 @@ For editable development on Windows (`numpy`, `netCDF4`, `xarray`, and `eccodes`
 ```powershell
 python -m pip install -e ".[dev]"
 ```
+
+## macOS (Clang + OpenMP or GCC)
+
+CMake requires OpenMP (`find_package(OpenMP REQUIRED)`). Because Apple Clang does not bundle OpenMP by default, install an OpenMP runtime (for example, `brew install libomp cmake` with Homebrew LLVM/Clang, or build with Homebrew GCC) and Python 3.10+ before running `python3 -m pip install .` (or `python3 -m pip install openlbm` when building from the PyPI source distribution).
 
 ## C++ library & CMake integration
 
@@ -104,6 +108,11 @@ Here `transient_only=True` explicitly prohibits all steady solves (GMRES, BiCGST
 ## C ABI, C++ API & Versioning Policy
 
 - **Supported binary-compatible interfaces**: The Python `openlbm` API, the `openlbm` CLI, and the C ABI in [`cpp/include/openlbm/c_api.hpp`](../cpp/include/openlbm/c_api.hpp) (which exposes only opaque `OpenLBMHandle*` pointers and plain C structs) are the supported binary-compatible interfaces.
+- **C ABI v0.1 vs. v2 configuration layout**:
+  - **v0.1 (`OpenLBMConfig`, `openlbm_default_config`, `openlbm_create`)** is frozen at its 128-byte LP64 layout and v0.1 semantics (legacy midpoint vertical discretization, linear grids allowed) so existing C/C++ consumers compiled against v0.1 headers continue to work without recompilation or silent physics changes.
+  - **v2 (`OpenLBMConfigV2`, `openlbm_default_config_v2`, `openlbm_create_v2`, `OPENLBM_CONFIG_V2_ABI_VERSION == 2`)** uses a single unified, prefix-sized, append-only layout coordinated across vertical discretization (`sigma_half`, `vertical_scheme`), the reserved deprecated no-op slot `allow_aliased_grid` (accepts `0` or `1` with no runtime effect; linear grid bounds remain active and callers can check quadratic dealiasing via `openlbm_is_grid_quadratic()`), and momentum hyper-diffusion (`hdiff_momentum_mode`). Callers pass `sizeof(*cfg)` to `openlbm_default_config_v2`; omitted trailing fields take their V2 defaults, and future fields may only be appended at the end with `0` as default (unknown non-zero trailing bytes are rejected). New C/C++ callers should migrate to `openlbm_default_config_v2` / `openlbm_create_v2`.
+- **Residual-norm C ABI & older native-library compatibility**: The legacy v0.1 C entry points (`openlbm_solve_steady_{spec,grid}`) and PR #33 extended entry points (`openlbm_solve_steady_{spec,grid}_ex`) preserve the unscaled Euclidean 2-norm `tol` contract (`OPENLBM_NORM_UNSCALED`). C callers select the physically balanced norm via `openlbm_solve_steady_spec_with_norm` and `openlbm_solve_steady_grid_with_norm` with `OPENLBM_NORM_ENERGY_SCALED` (or `OPENLBM_NORM_UNSCALED`). In Python, `OpenLBMLib` feature-detects these symbols: against an older native library lacking `*_with_norm`, `residual_norm="unscaled"` continues to work (with `None` for unavailable diagnostics), whereas `residual_norm="energy_scaled"` (including the default) raises `NotImplementedError` rather than silently misreporting a norm.
+- **Python loader feature detection**: `OpenLBMLib` feature-detects `openlbm_default_config_v2`, `openlbm_create_v2`, and `openlbm_get_vertical_grid` at load time (`has_config_v2`, `has_vertical_grid`). Against an older v0.1 shared library, `DryLBM(..., vertical_scheme=VerticalScheme.LEGACY_MIDPOINT)` falls back cleanly to `openlbm_create`, while V2-only requests (SB, AS, or custom `sigma_half`) raise an explicit `RuntimeError`.
 - **Direct C++ headers (`cpp/include/openlbm/*.hpp` other than `c_api.hpp`)**: Public C++ struct layouts (such as `openlbm::Grid`, `openlbm::BasicState`, `openlbm::Config`, `openlbm::State`, and `openlbm::LinearOperator`) do **not** guarantee cross-release C++ ABI stability during `0.x` development, and `libopenlbm` is not SONAME/SOVERSION-versioned for C++ struct layouts.
 - **Consumer rebuild & versioning policy**:
   - Downstream C++ consumers that include `openlbm/*.hpp` headers directly **must recompile** against the matching release's headers whenever upgrading `libopenlbm` (do not drop-in replace `libopenlbm.so` or `openlbm.dll` beneath a binary compiled against earlier headers).
