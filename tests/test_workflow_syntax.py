@@ -161,14 +161,19 @@ def test_all_workflows_yaml_and_release_gate():
             assert job.get("permissions", {}).get("contents") != "write"
 
 
-def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
+def _assert_workflow_upload_artifacts(
+    workflow_name: str,
+    expected_upload_steps: int,
+    *,
+    max_retention_days: int = 7,
+) -> list[str]:
     yaml = pytest.importorskip("yaml")
-    release_path = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
-    release = yaml.safe_load(release_path.read_text(encoding="utf-8"))
+    workflow_path = Path(__file__).resolve().parents[1] / ".github/workflows" / workflow_name
+    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
 
     upload_steps = []
     expanded_names = []
-    for job_name, job in release["jobs"].items():
+    for job_name, job in workflow["jobs"].items():
         matrix = job.get("strategy", {}).get("matrix", {})
         matrix_os_values = matrix.get("os")
         legs = (
@@ -183,10 +188,20 @@ def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
             upload_steps.append((job_name, step))
             step_with = step.get("with", {})
             assert step_with.get("overwrite") is True, (
-                f"{job_name} / {step.get('name')} must set overwrite: true"
+                f"{workflow_name}: {job_name} / {step.get('name')} must set overwrite: true"
             )
             assert step_with.get("if-no-files-found") == "error", (
-                f"{job_name} / {step.get('name')} must set if-no-files-found: error"
+                f"{workflow_name}: {job_name} / {step.get('name')} must set "
+                "if-no-files-found: error"
+            )
+            retention_days = step_with.get("retention-days")
+            assert (
+                isinstance(retention_days, int)
+                and not isinstance(retention_days, bool)
+                and 1 <= retention_days <= max_retention_days
+            ), (
+                f"{workflow_name}: {job_name} / {step.get('name')} must set integer "
+                f"retention-days in 1..{max_retention_days}, got {retention_days!r}"
             )
             artifact_name = step_with.get("name")
             assert isinstance(artifact_name, str) and artifact_name.strip()
@@ -201,10 +216,20 @@ def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
                 resolved_name = artifact_name.replace("${{ matrix.os }}", os_name)
                 expanded_names.append(resolved_name)
 
-    assert len(upload_steps) == 6
+    assert len(upload_steps) == expected_upload_steps
     assert len(expanded_names) == len(set(expanded_names)), (
-        f"Duplicate release artifact names across jobs/matrix legs: {expanded_names}"
+        f"Duplicate artifact names in {workflow_name} across jobs/matrix legs: {expanded_names}"
     )
+    return expanded_names
+
+
+def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
+    _assert_workflow_upload_artifacts("release.yml", expected_upload_steps=6)
+
+
+def test_ci_upload_artifacts_enable_overwrite_and_distinct_names():
+    expanded_names = _assert_workflow_upload_artifacts("ci.yml", expected_upload_steps=1)
+    assert expanded_names == ["wheels-ubuntu-latest", "wheels-windows-latest"]
 
 
 def _makefile_recipe(makefile: str, target: str) -> str:
@@ -226,16 +251,30 @@ def test_agents_and_makefile_ci_parity():
     pytest_step = next(
         s for s in ci_doc["jobs"]["build-and-test"]["steps"] if s.get("name") == "Run test suite"
     )
-    ctest_step = next(
+    cpp_steps = ci_doc["jobs"]["cpp-tests"]["steps"]
+    cpp_linux_build_step = next(
         s
-        for s in ci_doc["jobs"]["cpp-tests"]["steps"]
-        if s.get("name") == "Run C++ unit and API tests with CTest"
+        for s in cpp_steps
+        if s.get("name") == "Configure and build C++ libraries and tests with CMake (Linux)"
+    )
+    cpp_windows_build_step = next(
+        s
+        for s in cpp_steps
+        if s.get("name") == "Configure and build C++ libraries and tests with CMake (Windows)"
+    )
+    ctest_step = next(
+        s for s in cpp_steps if s.get("name") == "Run C++ unit and API tests with CTest"
     )
 
     pytest_warning_flag = "-W error::pytest.PytestUnknownMarkWarning"
     assert pytest_step["env"]["OPENLBM_REQUIRE_ECCODES"] == "1"
     assert pytest_warning_flag in pytest_step["run"]
-    assert "ctest --test-dir build -C Release --output-on-failure" in ctest_step["run"]
+    assert "-DBUILD_TESTING=ON" in cpp_linux_build_step["run"]
+    assert "-DBUILD_TESTING=ON" in cpp_windows_build_step["run"]
+    assert (
+        "ctest --test-dir build -C Release --output-on-failure --no-tests=error"
+        in ctest_step["run"]
+    )
 
     assert "cpp-tests" in agents_md
     assert "verify-wheel-runtimes" in agents_md
