@@ -7863,6 +7863,101 @@ def test_write_netcdf_compression_and_chunking_validation_errors(tmp_io_dir: Pat
     )
 
 
+def test_write_netcdf_float32_multi_field_peak_memory_does_not_retain_all_conversions(
+    tmp_io_dir: Path,
+) -> None:
+    """Writing multiple float32 fields converts and writes each field without retaining all copies."""
+    import gc
+    import tracemalloc
+
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    # 5 float32 fields, each 4.0 MiB when promoted to float64 (20.0 MiB if all 5 retained at once).
+    shape = (8, 16, 64, 64)
+    single_f64_bytes = int(np.prod(shape)) * np.dtype(np.float64).itemsize
+    fields = {f"field_{idx}": np.full(shape, float(idx + 1), dtype=np.float32) for idx in range(5)}
+    sigma = np.linspace(0.95, 0.05, shape[1], dtype=np.float64)
+    time_coord = np.arange(shape[0], dtype=np.float64) * 3600.0
+    out_nc = tmp_io_dir / "multi_f32_peak_mem.nc"
+
+    gc.collect()
+    tracemalloc.start()
+    try:
+        write_netcdf(out_nc, fields, sigma=sigma, time=time_coord)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 3 * single_f64_bytes, (
+        f"write_netcdf peak traced memory {peak_bytes / (1024**2):.2f} MiB exceeded "
+        f"3x single float64 field size ({3 * single_f64_bytes / (1024**2):.2f} MiB)"
+    )
+
+    with netCDF4.Dataset(str(out_nc), "r") as ds:
+        for idx in range(5):
+            var = ds.variables[f"field_{idx}"]
+            assert var.shape == shape
+            assert var.dtype == np.float64
+            assert float(var[0, 0, 0, 0]) == float(idx + 1)
+
+
+def test_write_netcdf_large_spatial_shape_bounds_default_chunks_for_netcdf4(
+    tmp_io_dir: Path,
+) -> None:
+    """Large spatial shapes keep time=1 chunking while staying within NetCDF4's 4 GiB chunk cap."""
+    import math
+
+    netCDF4 = pytest.importorskip("netCDF4")
+    from openlbm.io import (
+        _NETCDF4_MAX_CHUNK_BYTES,
+        _default_field_chunksizes,
+        _resolve_netcdf_chunksizes,
+    )
+
+    cases = [
+        ("T", ("time", "sigma", "lat", "lon"), (2, 100, 2048, 4096)),
+        ("U", ("time", "sigma", "lat", "lon"), (2, 1, 16384, 32768)),
+        ("ps", ("time", "lat", "lon"), (5, 32768, 32768)),
+    ]
+
+    for idx, (var_name, dims, shape) in enumerate(cases):
+        default_chunks = _default_field_chunksizes(dims, shape, zlib=True)
+        assert default_chunks is not None
+        assert len(default_chunks) == len(shape)
+        assert default_chunks[0] == 1
+        assert all(1 <= c <= s for c, s in zip(default_chunks, shape, strict=True))
+        assert math.prod(default_chunks) * 8 <= _NETCDF4_MAX_CHUNK_BYTES
+
+        field_chunks, _ = _resolve_netcdf_chunksizes(None, [(var_name, dims, shape)], {}, zlib=True)
+        assert field_chunks[var_name] == default_chunks
+
+        # Verify NetCDF4/HDF5 accepts the synthesized chunks when creating variable metadata.
+        meta_nc = tmp_io_dir / f"large_meta_{idx}.nc"
+        with netCDF4.Dataset(str(meta_nc), "w", format="NETCDF4") as ds:
+            for dname, dlen in zip(dims, shape, strict=True):
+                ds.createDimension(dname, dlen)
+            var = ds.createVariable(
+                var_name,
+                "f8",
+                dims,
+                zlib=True,
+                complevel=4,
+                shuffle=True,
+                chunksizes=default_chunks,
+            )
+            assert var.chunking() == list(default_chunks)
+            assert var.chunking()[0] == 1
+
+    # Explicit chunksizes exceeding NetCDF4's 4 GiB chunk byte limit fail fast with ValueError.
+    with pytest.raises(ValueError, match="maximum chunk size"):
+        _resolve_netcdf_chunksizes(
+            {"T": (1, 100, 2048, 4096)},
+            [("T", ("time", "sigma", "lat", "lon"), (2, 100, 2048, 4096))],
+            {},
+            zlib=True,
+        )
+
+
 def test_drylbm_to_netcdf_forwards_compression_and_chunking(tmp_io_dir: Path) -> None:
     """DryLBM.to_netcdf forwards zlib, complevel, shuffle, and chunksizes while keeping metadata."""
     netCDF4 = pytest.importorskip("netCDF4")

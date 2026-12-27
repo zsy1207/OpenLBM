@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import math
 import operator
 import os
 import re
@@ -2176,6 +2177,7 @@ def _validate_and_infer_dims(
             nlon = i
         elif i != nlon:
             raise ValueError(f"Field '{name}' has nlon={i}, expected {nlon}")
+        del a
 
     if nlat is None or nlon is None:
         raise ValueError("Cannot infer horizontal grid dimensions (lat, lon)")
@@ -3154,6 +3156,11 @@ def _validate_netcdf_compression_options(
     return zlib, complevel_int, shuffle
 
 
+# NetCDF4/HDF5 enforces a hard < 4 GiB (2**32 - 1 bytes) limit per chunk.
+_NETCDF4_MAX_CHUNK_BYTES = (1 << 32) - 1
+_NETCDF4_FLOAT64_ITEMSIZE = np.dtype(np.float64).itemsize
+
+
 def _validate_var_chunksizes(
     name: str,
     raw_chunks: Sequence[int],
@@ -3188,7 +3195,14 @@ def _validate_var_chunksizes(
                 f"dimension length ({dim_len}) for shape {shape}"
             )
         validated.append(chunk_int)
-    return tuple(validated)
+    chunk_tuple = tuple(validated)
+    chunk_bytes = math.prod(chunk_tuple) * _NETCDF4_FLOAT64_ITEMSIZE
+    if chunk_bytes > _NETCDF4_MAX_CHUNK_BYTES:
+        raise ValueError(
+            f"chunksizes for '{name}' ({chunk_tuple}) requires {chunk_bytes} bytes per chunk, "
+            f"exceeding NetCDF4's maximum chunk size of {_NETCDF4_MAX_CHUNK_BYTES} bytes"
+        )
+    return chunk_tuple
 
 
 def _default_field_chunksizes(
@@ -3196,8 +3210,14 @@ def _default_field_chunksizes(
     shape: tuple[int, ...],
     *,
     zlib: bool,
+    itemsize: int = _NETCDF4_FLOAT64_ITEMSIZE,
 ) -> tuple[int, ...] | None:
-    """Return time-1 default chunks for compressed 3D/4D trajectories, else None."""
+    """Return time-1 default chunks for compressed 3D/4D trajectories, else None.
+
+    When a full single-timestep spatial slice would exceed NetCDF4's 4 GiB chunk
+    size limit, the largest spatial chunk dimension is repeatedly halved while
+    preserving ``time=1`` chunking.
+    """
     if (
         zlib
         and len(shape) in (3, 4)
@@ -3205,7 +3225,12 @@ def _default_field_chunksizes(
         and dims[0] == "time"
         and all(dim_len > 0 for dim_len in shape)
     ):
-        return (1, *shape[1:])
+        max_elements = _NETCDF4_MAX_CHUNK_BYTES // itemsize
+        chunks = [1, *shape[1:]]
+        while math.prod(chunks) > max_elements:
+            largest_axis = max(range(1, len(chunks)), key=lambda i: chunks[i])
+            chunks[largest_axis] = max(1, chunks[largest_axis] // 2)
+        return tuple(chunks)
     return None
 
 
@@ -3360,18 +3385,22 @@ def write_netcdf(
         var_dims=var_dims,
     )
 
-    prepared_fields: list[tuple[str, np.ndarray, tuple[str, ...], dict[str, Any]]] = []
+    field_meta: list[tuple[str, tuple[str, ...], tuple[int, ...], dict[str, Any]]] = []
     for name, arr in fields.items():
-        a = _unmask_float64(arr)
-        field_dims = _resolve_output_field_dims(name, a.ndim, has_time=has_time, var_dims=var_dims)
-        dims, vattrs = _resolve_field_var_attrs(
-            name, a.ndim, var_attrs, has_time=has_time, dims=field_dims, sanitize_nc=True
+        shape = tuple(
+            int(dim_len)
+            for dim_len in (arr.shape if isinstance(arr, np.ndarray) else np.shape(arr))
         )
-        prepared_fields.append((name, a, dims, vattrs))
+        ndim = len(shape)
+        field_dims = _resolve_output_field_dims(name, ndim, has_time=has_time, var_dims=var_dims)
+        dims, vattrs = _resolve_field_var_attrs(
+            name, ndim, var_attrs, has_time=has_time, dims=field_dims, sanitize_nc=True
+        )
+        field_meta.append((name, dims, shape, vattrs))
 
     field_chunks, dp_chunks = _resolve_netcdf_chunksizes(
         chunksizes,
-        [(name, dims, a.shape) for name, a, dims, _ in prepared_fields],
+        [(name, dims, shape) for name, dims, shape, _ in field_meta],
         {pname: parr.shape for pname, parr in dp_arrays.items()},
         zlib=zlib_flag,
     )
@@ -3399,7 +3428,7 @@ def write_netcdf(
                     setattr(cvar, attr_k, attr_v)
                 cvar[:] = cvals
 
-            for name, a, dims, vattrs in prepared_fields:
+            for name, dims, _shape, vattrs in field_meta:
                 var_kwargs = dict(compression_kwargs)
                 var_chunk = field_chunks[name]
                 if var_chunk is not None:
@@ -3407,7 +3436,7 @@ def write_netcdf(
                 var = ds.createVariable(name, "f8", dims, **var_kwargs)
                 for attr_k, attr_v in vattrs.items():
                     setattr(var, attr_k, attr_v)
-                var[:] = a
+                var[:] = _unmask_float64(fields[name])
 
             for pname, parr in dp_arrays.items():
                 dp_kwargs = dict(compression_kwargs)
