@@ -6599,3 +6599,905 @@ def test_check_grib_nonroundtrippable_config_edge_cases() -> None:
     assert flags_malformed["is_non_default_hdiff_order"]
     assert flags_malformed["is_non_default_hdiff_efold"]
     assert flags_malformed["is_non_default_pi_damping"]
+
+
+def test_cli_convert_trajectory_netcdf_to_netcdf(tmp_io_dir: Path) -> None:
+    """CLI convert preserves full trajectory, 3D ps, and time coordinate for NetCDF4 output."""
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+    from openlbm.cli import main as cli_main
+    from openlbm.io import read_netcdf
+
+    with DryLBM(
+        truncation=3,
+        nlev=2,
+        sigma=np.array([0.8, 0.2], dtype=np.float64),
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+    ) as model:
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T[0] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+        res = model.integrate(forcing_T=forcing_T, dt=1800.0, nsteps=4, output_interval=2)
+        traj_nc = tmp_io_dir / "traj_in.nc"
+        model.to_netcdf(traj_nc, res)
+
+    out_nc = tmp_io_dir / "traj_out.nc"
+    assert cli_main(["convert", str(traj_nc), str(out_nc)]) == 0
+
+    loaded = read_netcdf(out_nc)
+    assert loaded["time"] is not None
+    np.testing.assert_allclose(loaded["time"], res["time"])
+    assert loaded["fields"]["ps"].shape == res["ps"].shape
+    np.testing.assert_allclose(loaded["fields"]["ps"], res["ps"])
+    for key in ("vor", "div", "T", "u", "v"):
+        assert loaded["fields"][key].shape == res[key].shape
+        np.testing.assert_allclose(loaded["fields"][key], res[key])
+
+    # Explicit --time-index extracts a single snapshot to NetCDF4 without a time coordinate
+    snap_nc = tmp_io_dir / "traj_snap1.nc"
+    assert cli_main(["convert", str(traj_nc), str(snap_nc), "--time-index", "1"]) == 0
+    snap = read_netcdf(snap_nc)
+    assert snap["time"] is None
+    assert snap["fields"]["ps"].shape == res["ps"][1].shape
+    np.testing.assert_allclose(snap["fields"]["ps"], res["ps"][1])
+    for key in ("vor", "div", "T", "u", "v"):
+        assert snap["fields"][key].shape == res[key][1].shape
+        np.testing.assert_allclose(snap["fields"][key], res[key][1])
+
+
+@pytest.mark.grib
+def test_cli_convert_trajectory_netcdf_to_grib2_and_time_index(tmp_io_dir: Path) -> None:
+    """CLI convert warns and exports final or selected snapshot for GRIB2 while keeping static fields."""
+    import netCDF4
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+    from openlbm.cli import main as cli_main
+    from openlbm.io import read_grib
+
+    with DryLBM(
+        truncation=3,
+        nlev=2,
+        sigma=np.array([0.8, 0.2], dtype=np.float64),
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+    ) as model:
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T[0] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+        res = model.integrate(forcing_T=forcing_T, dt=1800.0, nsteps=4, output_interval=2)
+        traj_nc = tmp_io_dir / "traj_grib_in.nc"
+        model.to_netcdf(traj_nc, res)
+        lat = model.lat.copy()
+        lon = model.lon.copy()
+        sigma = model.sigma.copy()
+
+    # Default GRIB2 export warns and writes the final snapshot
+    grib_final = tmp_io_dir / "traj_final.grib2"
+    with pytest.warns(UserWarning, match="GRIB2 output does not support multi-step trajectories"):
+        assert cli_main(["convert", str(traj_nc), str(grib_final)]) == 0
+    loaded_final = read_grib(grib_final)
+    np.testing.assert_allclose(loaded_final["fields"]["ps"], res["ps"][-1], rtol=1e-4, atol=1e-5)
+    for key in ("vor", "div", "T", "u", "v"):
+        np.testing.assert_allclose(loaded_final["fields"][key], res[key][-1], rtol=1e-4, atol=1e-5)
+
+    # Explicit --time-index (positive and negative) exports the requested snapshot
+    for idx_arg, expected_idx in (("1", 1), ("-2", 1), ("0", 0)):
+        grib_idx = tmp_io_dir / f"traj_idx_{idx_arg}.grib2"
+        with pytest.warns(
+            UserWarning, match="GRIB2 output does not support multi-step trajectories"
+        ):
+            assert cli_main(["convert", str(traj_nc), str(grib_idx), "--time-index", idx_arg]) == 0
+        loaded_idx = read_grib(grib_idx)
+        np.testing.assert_allclose(
+            loaded_idx["fields"]["ps"], res["ps"][expected_idx], rtol=1e-4, atol=1e-5
+        )
+        np.testing.assert_allclose(
+            loaded_idx["fields"]["T"], res["T"][expected_idx], rtol=1e-4, atol=1e-5
+        )
+
+    # Static 2D and 3D fields remain intact when slicing time-bearing fields for GRIB2
+    mixed_nc = tmp_io_dir / "traj_mixed_static.nc"
+    t_4d = np.stack(
+        [
+            np.full((len(sigma), len(lat), len(lon)), 250.0 + 5.0 * step, dtype=np.float64)
+            for step in range(3)
+        ],
+        axis=0,
+    )
+    u_static_3d = np.full((len(sigma), len(lat), len(lon)), 12.5, dtype=np.float64)
+    ps_static_2d = np.full((len(lat), len(lon)), 101325.0, dtype=np.float64)
+    with netCDF4.Dataset(str(mixed_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 3)
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        v_time = ds.createVariable("time", "f8", ("time",))
+        v_time.units = "seconds"
+        v_time[:] = [0.0, 1800.0, 3600.0]
+        v_sig = ds.createVariable("sigma", "f8", ("sigma",))
+        v_sig[:] = sigma
+        v_lat = ds.createVariable("lat", "f8", ("lat",))
+        v_lat[:] = lat
+        v_lon = ds.createVariable("lon", "f8", ("lon",))
+        v_lon[:] = lon
+        v_t = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+        v_t.units = "K"
+        v_t[:] = t_4d
+        v_u = ds.createVariable("u", "f8", ("sigma", "lat", "lon"))
+        v_u.units = "m s-1"
+        v_u[:] = u_static_3d
+        v_ps = ds.createVariable("ps", "f8", ("lat", "lon"))
+        v_ps.units = "Pa"
+        v_ps[:] = ps_static_2d
+
+    mixed_grib = tmp_io_dir / "traj_mixed_static.grib2"
+    with pytest.warns(UserWarning, match="GRIB2 output does not support multi-step trajectories"):
+        assert cli_main(["convert", str(mixed_nc), str(mixed_grib), "--time-index", "1"]) == 0
+    loaded_mixed = read_grib(mixed_grib)
+    np.testing.assert_allclose(loaded_mixed["fields"]["T"], t_4d[1], rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(loaded_mixed["fields"]["u"], u_static_3d, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(loaded_mixed["fields"]["ps"], ps_static_2d, rtol=1e-4, atol=1e-5)
+
+
+def test_cli_convert_trajectory_time_index_errors_and_singleton_time(tmp_io_dir: Path) -> None:
+    """CLI convert rejects invalid --time-index values and omits time when no kept field has time."""
+    import netCDF4
+    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+    from openlbm.cli import main as cli_main
+    from openlbm.io import read_netcdf
+
+    with DryLBM(
+        truncation=3,
+        nlev=2,
+        sigma=np.array([0.8, 0.2], dtype=np.float64),
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+    ) as model:
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T[0] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
+        res = model.integrate(forcing_T=forcing_T, dt=1800.0, nsteps=4, output_interval=2)
+        traj_nc = tmp_io_dir / "traj_err.nc"
+        model.to_netcdf(traj_nc, res)
+        single_nc = tmp_io_dir / "single_err.nc"
+        model.to_netcdf(single_nc)
+        lat = model.lat.copy()
+        lon = model.lon.copy()
+        sigma = model.sigma.copy()
+
+    # Out-of-range --time-index on trajectory file
+    for bad_idx in ("3", "-4"):
+        assert (
+            cli_main(["convert", str(traj_nc), str(tmp_io_dir / "bad.nc"), "--time-index", bad_idx])
+            == 1
+        )
+        with pytest.raises(ValueError, match="out of bounds"):
+            cli_main(
+                [
+                    "--debug",
+                    "convert",
+                    str(traj_nc),
+                    str(tmp_io_dir / "bad.nc"),
+                    "--time-index",
+                    bad_idx,
+                ]
+            )
+
+    # --time-index on non-trajectory file (even 0 or -1) is rejected
+    for idx_arg in ("0", "-1"):
+        assert (
+            cli_main(
+                [
+                    "convert",
+                    str(single_nc),
+                    str(tmp_io_dir / "bad_single.nc"),
+                    "--time-index",
+                    idx_arg,
+                ]
+            )
+            == 1
+        )
+        with pytest.raises(ValueError, match="non-trajectory"):
+            cli_main(
+                [
+                    "--debug",
+                    "convert",
+                    str(single_nc),
+                    str(tmp_io_dir / "bad_single.nc"),
+                    "--time-index",
+                    idx_arg,
+                ]
+            )
+
+    # Singleton-time NetCDF (squeezed on read) omits time on NetCDF output
+    singleton_nc = tmp_io_dir / "singleton_time.nc"
+    with netCDF4.Dataset(str(singleton_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 1)
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        v_time = ds.createVariable("time", "f8", ("time",))
+        v_time.units = "seconds"
+        v_time[:] = [0.0]
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        v_t = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+        v_t.units = "K"
+        v_t[:] = np.full((1, len(sigma), len(lat), len(lon)), 260.0, dtype=np.float64)
+        v_ps = ds.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.units = "Pa"
+        v_ps[:] = np.full((1, len(lat), len(lon)), 101325.0, dtype=np.float64)
+
+    singleton_out = tmp_io_dir / "singleton_out.nc"
+    assert cli_main(["convert", str(singleton_nc), str(singleton_out)]) == 0
+    loaded_singleton = read_netcdf(singleton_out)
+    assert loaded_singleton["time"] is None
+    assert loaded_singleton["fields"]["T"].shape == (len(sigma), len(lat), len(lon))
+    assert loaded_singleton["fields"]["ps"].shape == (len(lat), len(lon))
+
+
+def test_cli_convert_trajectory_rejects_4d_non_sigma_and_bad_spatial_axes(tmp_io_dir: Path) -> None:
+    """CLI convert rejects 4D non-sigma fields and swapped spatial axes on trajectory fields."""
+    import netCDF4
+    from openlbm.cli import main as cli_main
+
+    lat = np.linspace(-60.0, 60.0, 4, dtype=np.float64)
+    lon = np.linspace(0.0, 270.0, 4, dtype=np.float64)
+    plev = np.array([850.0, 500.0], dtype=np.float64)
+    sigma = np.array([0.8, 0.2], dtype=np.float64)
+
+    # 1. 4D pressure-level model field T(time, plev, lat, lon) must be rejected
+    plev_nc = tmp_io_dir / "traj_plev.nc"
+    with netCDF4.Dataset(str(plev_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 3)
+        ds.createDimension("plev", len(plev))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        v_time = ds.createVariable("time", "f8", ("time",))
+        v_time.units = "seconds"
+        v_time[:] = [0.0, 1800.0, 3600.0]
+        v_plev = ds.createVariable("plev", "f8", ("plev",))
+        v_plev.units = "hPa"
+        v_plev.standard_name = "air_pressure"
+        v_plev[:] = plev
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        v_t = ds.createVariable("T", "f8", ("time", "plev", "lat", "lon"))
+        v_t.units = "K"
+        v_t[:] = np.full((3, len(plev), len(lat), len(lon)), 250.0, dtype=np.float64)
+        v_ps = ds.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.units = "Pa"
+        v_ps[:] = np.full((3, len(lat), len(lon)), 101325.0, dtype=np.float64)
+
+    assert cli_main(["convert", str(plev_nc), str(tmp_io_dir / "traj_plev_out.nc")]) == 1
+    with pytest.raises(ValueError, match="pressure|sigma"):
+        cli_main(["--debug", "convert", str(plev_nc), str(tmp_io_dir / "traj_plev_out.nc")])
+
+    # 2. 4D trajectory field with swapped spatial axes (time, sigma, lon, lat) must be rejected
+    swapped_4d_nc = tmp_io_dir / "traj_swapped_4d.nc"
+    with netCDF4.Dataset(str(swapped_4d_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 2)
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        v_time = ds.createVariable("time", "f8", ("time",))
+        v_time.units = "seconds"
+        v_time[:] = [0.0, 1800.0]
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        v_t = ds.createVariable("T", "f8", ("time", "sigma", "lon", "lat"))
+        v_t.units = "K"
+        v_t[:] = np.full((2, len(sigma), len(lon), len(lat)), 250.0, dtype=np.float64)
+
+    with pytest.raises(ValueError, match="dimension order|coordinate axis mismatch"):
+        cli_main(["--debug", "convert", str(swapped_4d_nc), str(tmp_io_dir / "swapped_4d_out.nc")])
+
+    # 3. 3D trajectory surface field with swapped spatial axes (time, lon, lat) must be rejected
+    swapped_3d_nc = tmp_io_dir / "traj_swapped_3d.nc"
+    with netCDF4.Dataset(str(swapped_3d_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 2)
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        v_time = ds.createVariable("time", "f8", ("time",))
+        v_time.units = "seconds"
+        v_time[:] = [0.0, 1800.0]
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        v_ps = ds.createVariable("ps", "f8", ("time", "lon", "lat"))
+        v_ps.units = "Pa"
+        v_ps[:] = np.full((2, len(lon), len(lat)), 101325.0, dtype=np.float64)
+
+    with pytest.raises(ValueError, match="dimension order|coordinate axis mismatch"):
+        cli_main(["--debug", "convert", str(swapped_3d_nc), str(tmp_io_dir / "swapped_3d_out.nc")])
+
+
+def test_cli_convert_preserves_cf_time_origin_and_calendar(tmp_io_dir: Path) -> None:
+    """CLI convert normalizes CF time units to seconds while preserving epoch and calendar."""
+    import netCDF4
+    from openlbm.cli import main as cli_main
+
+    sigma = np.array([0.8, 0.2], dtype=np.float64)
+    lat = np.linspace(-60.0, 60.0, 4, dtype=np.float64)
+    lon = np.linspace(0.0, 270.0, 4, dtype=np.float64)
+    hours = np.array([0.0, 6.0, 59.0 * 24.0], dtype=np.float64)
+    t_vals = np.stack(
+        [np.full((len(sigma), len(lat), len(lon)), 250.0 + 2.0 * i) for i in range(len(hours))],
+        axis=0,
+    )
+
+    # 1. CF reference epoch with hours + 360_day calendar
+    in_nc = tmp_io_dir / "cf_360day_in.nc"
+    with netCDF4.Dataset(str(in_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", len(hours))
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        vt = ds.createVariable("time", "f8", ("time",))
+        vt.units = "hours since 2000-01-01 00:00:00"
+        vt.calendar = "360_day"
+        vt[:] = hours
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        v_t = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+        v_t.units = "K"
+        v_t[:] = t_vals
+
+    out_nc = tmp_io_dir / "cf_360day_out.nc"
+    assert cli_main(["convert", str(in_nc), str(out_nc)]) == 0
+
+    with netCDF4.Dataset(str(in_nc), "r") as ds_in, netCDF4.Dataset(str(out_nc), "r") as ds_out:
+        out_t = ds_out.variables["time"]
+        assert out_t.getncattr("units") == "seconds since 2000-01-01 00:00:00"
+        assert out_t.getncattr("calendar") == "360_day"
+        assert out_t.getncattr("standard_name") == "time"
+        assert out_t.getncattr("axis") == "T"
+        np.testing.assert_allclose(out_t[:], hours * 3600.0)
+        dates_in = netCDF4.num2date(
+            ds_in.variables["time"][:],
+            ds_in.variables["time"].units,
+            calendar=ds_in.variables["time"].calendar,
+        )
+        dates_out = netCDF4.num2date(out_t[:], out_t.units, calendar=out_t.calendar)
+        assert list(dates_out) == list(dates_in)
+        assert ds_out.variables["T"].dimensions == ("time", "sigma", "lat", "lon")
+        np.testing.assert_allclose(ds_out.variables["T"][:], t_vals)
+
+    # 2. Omitted CF calendar defaults to "standard" per CF-1.8 §4.4.1, negative offsets allowed
+    neg_hours = np.array([-6.0, 0.0, 6.0], dtype=np.float64)
+    in_std = tmp_io_dir / "cf_default_cal_in.nc"
+    with netCDF4.Dataset(str(in_std), "w", format="NETCDF4") as ds:
+        ds.createDimension("valid_time", len(neg_hours))
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        vt = ds.createVariable("valid_time", "f8", ("valid_time",))
+        vt.units = "hours since 2000-01-01 00:00:00"
+        vt[:] = neg_hours
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        v_t = ds.createVariable("T", "f8", ("valid_time", "sigma", "lat", "lon"))
+        v_t.units = "K"
+        v_t[:] = t_vals
+
+    out_std = tmp_io_dir / "cf_default_cal_out.nc"
+    assert cli_main(["convert", str(in_std), str(out_std)]) == 0
+    with netCDF4.Dataset(str(out_std), "r") as ds_out:
+        out_t = ds_out.variables["time"]
+        assert out_t.getncattr("units") == "seconds since 2000-01-01 00:00:00"
+        assert out_t.getncattr("calendar") == "standard"
+        np.testing.assert_allclose(out_t[:], neg_hours * 3600.0)
+
+    # 3. Duration units without epoch (hours) normalize to seconds without calendar/epoch
+    in_dur = tmp_io_dir / "cf_dur_hours_in.nc"
+    with netCDF4.Dataset(str(in_dur), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", len(hours))
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        vt = ds.createVariable("time", "f8", ("time",))
+        vt.units = "hours"
+        vt[:] = hours
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        v_t = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+        v_t.units = "K"
+        v_t[:] = t_vals
+
+    out_dur = tmp_io_dir / "cf_dur_hours_out.nc"
+    assert cli_main(["convert", str(in_dur), str(out_dur)]) == 0
+    with netCDF4.Dataset(str(out_dur), "r") as ds_out:
+        out_t = ds_out.variables["time"]
+        assert out_t.getncattr("units") == "seconds"
+        assert "calendar" not in out_t.ncattrs()
+        assert "standard_name" not in out_t.ncattrs()
+        np.testing.assert_allclose(out_t[:], hours * 3600.0)
+
+    # 4. Unsupported CF time units fail closed instead of silently rewriting as seconds
+    in_bad = tmp_io_dir / "cf_months_in.nc"
+    with netCDF4.Dataset(str(in_bad), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", len(hours))
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        vt = ds.createVariable("time", "f8", ("time",))
+        vt.units = "months since 2000-01-01 00:00:00"
+        vt[:] = [0.0, 1.0, 2.0]
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        v_t = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+        v_t.units = "K"
+        v_t[:] = t_vals
+
+    with pytest.raises(ValueError, match="Unsupported CF time units"):
+        cli_main(["--debug", "convert", str(in_bad), str(tmp_io_dir / "cf_months_out.nc")])
+
+
+@pytest.mark.parametrize(("ntime", "nlev"), [(2, 2), (3, 2), (2, 3)])
+def test_cli_convert_mixed_static_3d_and_trajectory_netcdf(
+    tmp_io_dir: Path, ntime: int, nlev: int
+) -> None:
+    """CLI convert distinguishes static u(sigma,lat,lon) from time-varying fields regardless of lengths."""
+    import netCDF4
+    from openlbm.cli import main as cli_main
+
+    sigma = np.linspace(0.9, 0.2, nlev, dtype=np.float64)
+    lat = np.linspace(-60.0, 60.0, 4, dtype=np.float64)
+    lon = np.linspace(0.0, 270.0, 4, dtype=np.float64)
+    hours = np.arange(ntime, dtype=np.float64) * 6.0
+
+    t_4d = np.stack(
+        [
+            np.full((nlev, len(lat), len(lon)), 250.0 + 3.0 * step, dtype=np.float64)
+            for step in range(ntime)
+        ],
+        axis=0,
+    )
+    u_static_3d = np.stack(
+        [np.full((len(lat), len(lon)), 10.0 + lev, dtype=np.float64) for lev in range(nlev)],
+        axis=0,
+    )
+    ps_time_3d = np.stack(
+        [
+            np.full((len(lat), len(lon)), 101000.0 + 50.0 * step, dtype=np.float64)
+            for step in range(ntime)
+        ],
+        axis=0,
+    )
+    orog_static_2d = np.full((len(lat), len(lon)), 500.0, dtype=np.float64)
+
+    in_nc = tmp_io_dir / f"mixed_t{ntime}_k{nlev}_in.nc"
+    with netCDF4.Dataset(str(in_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", ntime)
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        vt = ds.createVariable("time", "f8", ("time",))
+        vt.units = "hours since 2000-01-01 00:00:00"
+        vt.calendar = "360_day"
+        vt[:] = hours
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        v_t = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+        v_t.units = "K"
+        v_t[:] = t_4d
+        v_u = ds.createVariable("u", "f8", ("sigma", "lat", "lon"))
+        v_u.units = "m s-1"
+        v_u[:] = u_static_3d
+        v_ps = ds.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.units = "Pa"
+        v_ps[:] = ps_time_3d
+        v_z = ds.createVariable("orog", "f8", ("lat", "lon"))
+        v_z.units = "m"
+        v_z[:] = orog_static_2d
+
+    out_nc = tmp_io_dir / f"mixed_t{ntime}_k{nlev}_out.nc"
+    assert cli_main(["convert", str(in_nc), str(out_nc)]) == 0
+
+    with netCDF4.Dataset(str(out_nc), "r") as ds_out:
+        assert ds_out.variables["time"].getncattr("units") == "seconds since 2000-01-01 00:00:00"
+        assert ds_out.variables["time"].getncattr("calendar") == "360_day"
+        np.testing.assert_allclose(ds_out.variables["time"][:], hours * 3600.0)
+        assert ds_out.variables["T"].dimensions == ("time", "sigma", "lat", "lon")
+        assert ds_out.variables["u"].dimensions == ("sigma", "lat", "lon")
+        assert ds_out.variables["ps"].dimensions == ("time", "lat", "lon")
+        assert ds_out.variables["orog"].dimensions == ("lat", "lon")
+        np.testing.assert_allclose(ds_out.variables["T"][:], t_4d)
+        np.testing.assert_allclose(ds_out.variables["u"][:], u_static_3d)
+        np.testing.assert_allclose(ds_out.variables["ps"][:], ps_time_3d)
+        np.testing.assert_allclose(ds_out.variables["orog"][:], orog_static_2d)
+
+    # Extracting a single snapshot slices only time-bearing fields and keeps static 3D/2D intact
+    snap_nc = tmp_io_dir / f"mixed_t{ntime}_k{nlev}_snap.nc"
+    assert cli_main(["convert", str(in_nc), str(snap_nc), "--time-index", "1"]) == 0
+    with netCDF4.Dataset(str(snap_nc), "r") as ds_snap:
+        assert "time" not in ds_snap.variables
+        assert ds_snap.variables["T"].dimensions == ("sigma", "lat", "lon")
+        assert ds_snap.variables["u"].dimensions == ("sigma", "lat", "lon")
+        assert ds_snap.variables["ps"].dimensions == ("lat", "lon")
+        assert ds_snap.variables["orog"].dimensions == ("lat", "lon")
+        np.testing.assert_allclose(ds_snap.variables["T"][:], t_4d[1])
+        np.testing.assert_allclose(ds_snap.variables["u"][:], u_static_3d)
+        np.testing.assert_allclose(ds_snap.variables["ps"][:], ps_time_3d[1])
+        np.testing.assert_allclose(ds_snap.variables["orog"][:], orog_static_2d)
+
+
+def test_normalize_cf_time_for_write_integrates_cf_origin_and_calendar_helpers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_normalize_cf_time_for_write shares _CF_SINCE_RE, _cf_num2date, and calendar helpers."""
+    import openlbm.io as io_mod
+
+    # Arbitrary whitespace around 'since' and gregorian -> standard calendar normalization
+    t_sec, origin, cal = io_mod._normalize_cf_time_for_write(
+        np.array([0.0, 6.0], dtype=np.float64),
+        {"units": "hours\tsince  2000-01-01 00:00:00", "calendar": "gregorian"},
+    )
+    assert t_sec is not None
+    np.testing.assert_allclose(t_sec, [0.0, 21600.0])
+    assert origin == "2000-01-01 00:00:00"
+    assert cal == "standard"
+
+    # Missing origin after 'since' fails closed
+    with pytest.raises(ValueError, match="Invalid CF time units"):
+        io_mod._normalize_cf_time_for_write(
+            np.array([0.0], dtype=np.float64),
+            {"units": "hours since   "},
+        )
+
+    # Stdlib fallback (no cftime, no netCDF4) still validates origins and fails closed on non-Gregorian calendars
+    monkeypatch.setattr(io_mod, "cftime", None)
+    monkeypatch.setattr(io_mod, "netCDF4", None)
+
+    t_std, origin_std, cal_std = io_mod._normalize_cf_time_for_write(
+        np.array([-1.0, 1.0], dtype=np.float64),
+        {"units": "days since 2000-01-01T00:00:00Z", "calendar": "proleptic_gregorian"},
+    )
+    assert t_std is not None
+    np.testing.assert_allclose(t_std, [-86400.0, 86400.0])
+    assert origin_std == "2000-01-01T00:00:00Z"
+    assert cal_std == "proleptic_gregorian"
+
+    for bad_origin in ("not-a-date", "2000-02-30 00:00:00"):
+        with pytest.raises(ValueError, match=r"Invalid CF-1\.8 time_origin/calendar"):
+            io_mod._normalize_cf_time_for_write(
+                np.array([0.0], dtype=np.float64),
+                {"units": f"hours since {bad_origin}", "calendar": "proleptic_gregorian"},
+            )
+
+    with pytest.raises(ValueError, match=r"Invalid CF-1\.8 time_origin/calendar"):
+        io_mod._normalize_cf_time_for_write(
+            np.array([0.0], dtype=np.float64),
+            {"units": "hours since 2000-01-01 00:00:00", "calendar": "360_day"},
+        )
+
+
+@pytest.mark.parametrize("explicit_coordinates_attr", [True, False])
+def test_cli_convert_selects_field_referenced_valid_time_over_unrelated_time(
+    tmp_io_dir: Path,
+    explicit_coordinates_attr: bool,
+) -> None:
+    """CLI convert uses the field's valid_time coordinate, never an unrelated same-length time coord."""
+    import warnings
+
+    import netCDF4
+    from openlbm.cli import main as cli_main
+
+    lat = np.array([-30.0, 30.0], dtype=np.float64)
+    lon = np.array([0.0, 90.0, 180.0, 270.0], dtype=np.float64)
+    valid_hours = np.array([0.0, 24.0, 48.0], dtype=np.float64)
+    unrelated_hours = np.array([0.0, 12.0, 24.0], dtype=np.float64)
+    ps_data = 101325.0 + np.arange(3 * len(lat) * len(lon), dtype=np.float64).reshape(
+        3, len(lat), len(lon)
+    )
+
+    tag = "with_coords" if explicit_coordinates_attr else "dim_only"
+    in_nc = tmp_io_dir / f"unrelated_time_{tag}.nc"
+    with netCDF4.Dataset(str(in_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", len(unrelated_hours))
+        ds.createDimension("valid_time", len(valid_hours))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+
+        v_t = ds.createVariable("time", "f8", ("time",))
+        v_t.units = "hours since 1900-01-01 00:00:00"
+        v_t.standard_name = "time"
+        v_t.axis = "T"
+        v_t[:] = unrelated_hours
+
+        v_vt = ds.createVariable("valid_time", "f8", ("valid_time",))
+        v_vt.units = "hours since 2000-01-01 00:00:00"
+        v_vt.standard_name = "time"
+        v_vt.axis = "T"
+        v_vt[:] = valid_hours
+
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+
+        v_ps = ds.createVariable("ps", "f8", ("valid_time", "lat", "lon"))
+        v_ps.units = "Pa"
+        if explicit_coordinates_attr:
+            v_ps.coordinates = "valid_time"
+        v_ps[:] = ps_data
+
+    # NetCDF4 conversion must use valid_time (2000 epoch, 24h spacing), not unrelated time
+    out_nc = tmp_io_dir / f"unrelated_time_{tag}_out.nc"
+    assert cli_main(["convert", str(in_nc), str(out_nc)]) == 0
+    with netCDF4.Dataset(str(in_nc), "r") as ds_in, netCDF4.Dataset(str(out_nc), "r") as ds_out:
+        out_t = ds_out.variables["time"]
+        assert out_t.getncattr("units") == "seconds since 2000-01-01 00:00:00"
+        assert out_t.getncattr("calendar") == "standard"
+        np.testing.assert_allclose(out_t[:], valid_hours * 3600.0)
+        in_dates = netCDF4.num2date(
+            ds_in.variables["valid_time"][:],
+            ds_in.variables["valid_time"].getncattr("units"),
+            calendar="standard",
+        )
+        out_dates = netCDF4.num2date(
+            out_t[:], out_t.getncattr("units"), calendar=out_t.getncattr("calendar")
+        )
+        assert list(out_dates) == list(in_dates)
+        assert ds_out.variables["ps"].dimensions == ("time", "lat", "lon")
+        np.testing.assert_allclose(ds_out.variables["ps"][:], ps_data)
+
+    # GRIB2 warning must also reflect valid_time (48h = 172800s), not unrelated time (24h = 86400s)
+    out_grib = tmp_io_dir / f"unrelated_time_{tag}_out.grib2"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert cli_main(["convert", str(in_nc), str(out_grib)]) == 0
+    traj_warnings = [str(w.message) for w in caught if "multi-step trajectories" in str(w.message)]
+    assert len(traj_warnings) == 1
+    assert "t=172800s" in traj_warnings[0]
+
+    # Missing valid_time variable alongside unrelated time must fail closed, never fall back to time
+    missing_vt_nc = tmp_io_dir / f"missing_vt_{tag}.nc"
+    with netCDF4.Dataset(str(missing_vt_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", len(unrelated_hours))
+        ds.createDimension("valid_time", len(valid_hours))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+        v_t = ds.createVariable("time", "f8", ("time",))
+        v_t.units = "hours since 1900-01-01 00:00:00"
+        v_t[:] = unrelated_hours
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        v_ps = ds.createVariable("ps", "f8", ("valid_time", "lat", "lon"))
+        v_ps.units = "Pa"
+        v_ps[:] = ps_data
+
+    assert (
+        cli_main(["convert", str(missing_vt_nc), str(tmp_io_dir / f"missing_vt_{tag}_out.nc")]) != 0
+    )
+
+
+def test_cli_convert_supports_auxiliary_valid_time_on_step_index(tmp_io_dir: Path) -> None:
+    """CLI convert accepts valid CF auxiliary valid_time(step_index) coordinates."""
+    import netCDF4
+    from openlbm.cli import main as cli_main
+
+    sigma = np.array([0.75, 0.25], dtype=np.float64)
+    lat = np.array([-30.0, 30.0], dtype=np.float64)
+    lon = np.array([0.0, 90.0, 180.0, 270.0], dtype=np.float64)
+    valid_hours = np.array([0.0, 24.0, 48.0], dtype=np.float64)
+    unrelated_hours = np.array([0.0, 12.0, 24.0], dtype=np.float64)
+    ps_data = 101325.0 + np.arange(3 * len(lat) * len(lon), dtype=np.float64).reshape(
+        3, len(lat), len(lon)
+    )
+    t_4d = 250.0 + np.arange(3 * len(sigma) * len(lat) * len(lon), dtype=np.float64).reshape(
+        3, len(sigma), len(lat), len(lon)
+    )
+    u_static_3d = 10.0 + np.arange(len(sigma) * len(lat) * len(lon), dtype=np.float64).reshape(
+        len(sigma), len(lat), len(lon)
+    )
+
+    # 1. Auxiliary valid_time(step_index) without step_index variable, plus unrelated time(time)
+    in_aux = tmp_io_dir / "aux_valid_time_step_index.nc"
+    with netCDF4.Dataset(str(in_aux), "w", format="NETCDF4") as ds:
+        ds.createDimension("step_index", len(valid_hours))
+        ds.createDimension("time", len(unrelated_hours))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+
+        v_t = ds.createVariable("time", "f8", ("time",))
+        v_t.units = "hours since 1900-01-01 00:00:00"
+        v_t[:] = unrelated_hours
+
+        v_vt = ds.createVariable("valid_time", "f8", ("step_index",))
+        v_vt.units = "hours since 2000-01-01 00:00:00"
+        v_vt.standard_name = "time"
+        v_vt[:] = valid_hours
+
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+
+        v_ps = ds.createVariable("ps", "f8", ("step_index", "lat", "lon"))
+        v_ps.units = "Pa"
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = ps_data
+
+    out_aux = tmp_io_dir / "aux_valid_time_step_index_out.nc"
+    assert cli_main(["convert", str(in_aux), str(out_aux)]) == 0
+    with netCDF4.Dataset(str(out_aux), "r") as ds_out:
+        out_t = ds_out.variables["time"]
+        assert out_t.getncattr("units") == "seconds since 2000-01-01 00:00:00"
+        assert out_t.getncattr("calendar") == "standard"
+        np.testing.assert_allclose(out_t[:], valid_hours * 3600.0)
+        assert ds_out.variables["ps"].dimensions == ("time", "lat", "lon")
+        np.testing.assert_allclose(ds_out.variables["ps"][:], ps_data)
+
+    # 2. Auxiliary valid_time(step_index) with integer step_index(step_index) + mixed static 3D u
+    in_mixed_aux = tmp_io_dir / "aux_valid_time_mixed_static.nc"
+    with netCDF4.Dataset(str(in_mixed_aux), "w", format="NETCDF4") as ds:
+        ds.createDimension("step_index", len(valid_hours))
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+
+        ds.createVariable("step_index", "i4", ("step_index",))[:] = [0, 1, 2]
+        v_vt = ds.createVariable("valid_time", "f8", ("step_index",))
+        v_vt.units = "hours since 2000-01-01 00:00:00"
+        v_vt.calendar = "360_day"
+        v_vt[:] = valid_hours
+
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+
+        v_T = ds.createVariable("T", "f8", ("step_index", "sigma", "lat", "lon"))
+        v_T.units = "K"
+        v_T.coordinates = "valid_time"
+        v_T[:] = t_4d
+
+        v_u = ds.createVariable("u", "f8", ("sigma", "lat", "lon"))
+        v_u.units = "m s-1"
+        v_u[:] = u_static_3d
+
+        v_ps = ds.createVariable("ps", "f8", ("step_index", "lat", "lon"))
+        v_ps.units = "Pa"
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = ps_data
+
+    out_mixed_aux = tmp_io_dir / "aux_valid_time_mixed_static_out.nc"
+    assert cli_main(["convert", str(in_mixed_aux), str(out_mixed_aux)]) == 0
+    with netCDF4.Dataset(str(out_mixed_aux), "r") as ds_out:
+        out_t = ds_out.variables["time"]
+        assert out_t.getncattr("units") == "seconds since 2000-01-01 00:00:00"
+        assert out_t.getncattr("calendar") == "360_day"
+        np.testing.assert_allclose(out_t[:], valid_hours * 3600.0)
+        assert ds_out.variables["T"].dimensions == ("time", "sigma", "lat", "lon")
+        assert ds_out.variables["u"].dimensions == ("sigma", "lat", "lon")
+        assert ds_out.variables["ps"].dimensions == ("time", "lat", "lon")
+        np.testing.assert_allclose(ds_out.variables["T"][:], t_4d)
+        np.testing.assert_allclose(ds_out.variables["u"][:], u_static_3d)
+        np.testing.assert_allclose(ds_out.variables["ps"][:], ps_data)
+
+    # 3. Custom-named auxiliary time coordinate identified solely by CF reference-time units
+    in_custom_aux = tmp_io_dir / "aux_custom_time_step_index.nc"
+    with netCDF4.Dataset(str(in_custom_aux), "w", format="NETCDF4") as ds:
+        ds.createDimension("step_index", len(valid_hours))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+
+        v_ft = ds.createVariable("forecast_valid_time", "f8", ("step_index",))
+        v_ft.units = "hours since 2000-01-01 00:00:00"
+        v_ft[:] = valid_hours
+
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+
+        v_ps = ds.createVariable("ps", "f8", ("step_index", "lat", "lon"))
+        v_ps.units = "Pa"
+        v_ps.coordinates = "forecast_valid_time"
+        v_ps[:] = ps_data
+
+    out_custom_aux = tmp_io_dir / "aux_custom_time_step_index_out.nc"
+    assert cli_main(["convert", str(in_custom_aux), str(out_custom_aux)]) == 0
+    with netCDF4.Dataset(str(out_custom_aux), "r") as ds_out:
+        assert ds_out.variables["time"].getncattr("units") == "seconds since 2000-01-01 00:00:00"
+        np.testing.assert_allclose(ds_out.variables["time"][:], valid_hours * 3600.0)
+        assert ds_out.variables["ps"].dimensions == ("time", "lat", "lon")
+        np.testing.assert_allclose(ds_out.variables["ps"][:], ps_data)
+
+
+def test_cli_convert_time_coord_consistency_and_ambiguity_rejection(tmp_io_dir: Path) -> None:
+    """CLI convert accepts provably equivalent multi-field time coords and rejects inconsistency/ambiguity."""
+    import netCDF4
+    from openlbm.cli import main as cli_main
+
+    sigma = np.array([0.75, 0.25], dtype=np.float64)
+    lat = np.array([-30.0, 30.0], dtype=np.float64)
+    lon = np.array([0.0, 90.0, 180.0, 270.0], dtype=np.float64)
+    valid_hours = np.array([0.0, 24.0, 48.0], dtype=np.float64)
+    ps_data = np.full((3, len(lat), len(lon)), 101325.0, dtype=np.float64)
+    t_4d = np.full((3, len(sigma), len(lat), len(lon)), 250.0, dtype=np.float64)
+
+    # 1. Two fields on differently named but provably equivalent time coordinates -> accepted
+    in_equiv = tmp_io_dir / "equiv_multi_field_time.nc"
+    with netCDF4.Dataset(str(in_equiv), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 3)
+        ds.createDimension("valid_time", 3)
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+
+        v_t = ds.createVariable("time", "f8", ("time",))
+        v_t.units = "seconds since 2000-01-01 00:00:00"
+        v_t[:] = valid_hours * 3600.0
+
+        v_vt = ds.createVariable("valid_time", "f8", ("valid_time",))
+        v_vt.units = "hours since 2000-01-01 00:00:00"
+        v_vt[:] = valid_hours
+
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+
+        v_T = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+        v_T.units = "K"
+        v_T[:] = t_4d
+        v_ps = ds.createVariable("ps", "f8", ("valid_time", "lat", "lon"))
+        v_ps.units = "Pa"
+        v_ps[:] = ps_data
+
+    out_equiv = tmp_io_dir / "equiv_multi_field_time_out.nc"
+    assert cli_main(["convert", str(in_equiv), str(out_equiv)]) == 0
+    with netCDF4.Dataset(str(out_equiv), "r") as ds_out:
+        assert ds_out.variables["time"].getncattr("units") == "seconds since 2000-01-01 00:00:00"
+        np.testing.assert_allclose(ds_out.variables["time"][:], valid_hours * 3600.0)
+
+    # 2. Two fields on incompatible time coordinates -> rejected explicitly
+    in_incompat = tmp_io_dir / "incompat_multi_field_time.nc"
+    with netCDF4.Dataset(str(in_incompat), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 3)
+        ds.createDimension("valid_time", 3)
+        ds.createDimension("sigma", len(sigma))
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+
+        v_t = ds.createVariable("time", "f8", ("time",))
+        v_t.units = "hours since 1900-01-01 00:00:00"
+        v_t[:] = [0.0, 12.0, 24.0]
+
+        v_vt = ds.createVariable("valid_time", "f8", ("valid_time",))
+        v_vt.units = "hours since 2000-01-01 00:00:00"
+        v_vt[:] = valid_hours
+
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+
+        v_T = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+        v_T.units = "K"
+        v_T[:] = t_4d
+        v_ps = ds.createVariable("ps", "f8", ("valid_time", "lat", "lon"))
+        v_ps.units = "Pa"
+        v_ps[:] = ps_data
+
+    assert cli_main(["convert", str(in_incompat), str(tmp_io_dir / "incompat_out.nc")]) != 0
+
+    # 3. Single field referencing two incompatible 1D auxiliary time coordinates -> rejected explicitly
+    in_ambig = tmp_io_dir / "ambig_single_field_time.nc"
+    with netCDF4.Dataset(str(in_ambig), "w", format="NETCDF4") as ds:
+        ds.createDimension("step_index", 3)
+        ds.createDimension("lat", len(lat))
+        ds.createDimension("lon", len(lon))
+
+        v_vt = ds.createVariable("valid_time", "f8", ("step_index",))
+        v_vt.units = "hours since 2000-01-01 00:00:00"
+        v_vt[:] = valid_hours
+
+        v_alt = ds.createVariable("alt_time", "f8", ("step_index",))
+        v_alt.units = "hours since 1900-01-01 00:00:00"
+        v_alt[:] = [0.0, 12.0, 24.0]
+
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+
+        v_ps = ds.createVariable("ps", "f8", ("step_index", "lat", "lon"))
+        v_ps.units = "Pa"
+        v_ps.coordinates = "valid_time alt_time"
+        v_ps[:] = ps_data
+
+    assert cli_main(["convert", str(in_ambig), str(tmp_io_dir / "ambig_out.nc")]) != 0

@@ -587,3 +587,139 @@ def test_cli_solve_and_integrate_convert_units(tmp_path: Path) -> None:
     int_conv = read_netcdf(out_int_conv)["fields"]
     for key in ("u", "v", "T", "ps"):
         np.testing.assert_allclose(int_conv[key], int_si[key], rtol=1e-10, atol=1e-12)
+
+
+def test_cli_info_surface_only_float32_trajectory(tmp_path: Path) -> None:
+    """Surface-only float32 NetCDF trajectory reports nlev=None, actual dims, and float32 dtype."""
+    netCDF4 = pytest.importorskip("netCDF4")
+    cli = resolve_openlbm_cli()
+    env = _clean_env()
+
+    nc_path = tmp_path / "surface_traj_f32.nc"
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 3)
+        ds.createDimension("lat", 16)
+        ds.createDimension("lon", 32)
+        t_var = ds.createVariable("time", "f8", ("time",))
+        t_var.units = "seconds since 2000-01-01 00:00:00"
+        t_var[:] = [0.0, 3600.0, 7200.0]
+        lat_var = ds.createVariable("lat", "f8", ("lat",))
+        lat_var[:] = np.linspace(-80.0, 80.0, 16)
+        lon_var = ds.createVariable("lon", "f8", ("lon",))
+        lon_var[:] = np.linspace(0.0, 348.75, 32)
+        ps_var = ds.createVariable("ps", "f4", ("time", "lat", "lon"))
+        ps_var.units = "hPa"
+        ps_var.standard_name = "surface_air_pressure"
+        ps_var[:] = np.full((3, 16, 32), 1013.25, dtype=np.float32)
+
+    proc_json = subprocess.run(
+        [*cli, "info", str(nc_path), "--json"],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_json.returncode == 0, f"STDOUT:\n{proc_json.stdout}\nSTDERR:\n{proc_json.stderr}"
+    payload = json.loads(proc_json.stdout)
+    assert payload["format"] == "NetCDF4"
+    assert payload["grid"] == {"nlat": 16, "nlon": 32, "nlev": None, "ntime": 3}
+    assert payload["vertical_coord_type"] is None
+    assert payload["sigma_range"] is None
+    assert payload["has_sigma_half"] is False
+    ps_info = payload["variables"]["ps"]
+    assert ps_info["dims"] == ["time", "lat", "lon"]
+    assert ps_info["shape"] == [3, 16, 32]
+    assert ps_info["dtype"] == "float32"
+    assert ps_info["units"] == "hPa"
+    assert ps_info["requires_convert_units"] is True
+
+    proc_txt = subprocess.run(
+        [*cli, "info", str(nc_path)],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_txt.returncode == 0, f"STDOUT:\n{proc_txt.stdout}\nSTDERR:\n{proc_txt.stderr}"
+    assert "3 time steps" in proc_txt.stdout
+    assert "3 levels" not in proc_txt.stdout
+    assert "dims=(time, lat, lon)" in proc_txt.stdout
+    assert "dtype=float32" in proc_txt.stdout
+    assert "--convert-units" in proc_txt.stdout
+
+
+def test_cli_info_large_sparse_trajectory_without_materializing(tmp_path: Path) -> None:
+    """openlbm info inspects a sparse >622 MB trajectory from metadata without reading full data."""
+    netCDF4 = pytest.importorskip("netCDF4")
+    cli = resolve_openlbm_cli()
+    env = _clean_env()
+
+    # 500 x 20 x 64 x 128 x 8 bytes = 655,360,000 bytes (~625 MiB > 512 MiB default read cap),
+    # while leaving chunks unallocated keeps the NetCDF4 file on disk around ~20 KB.
+    ntime, nlev, nlat, nlon = 500, 20, 64, 128
+    nc_path = tmp_path / "sparse_long_traj.nc"
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.vertical_coord_type = "sigma"
+        ds.vertical_scheme = "simmons_burridge"
+        ds.createDimension("time", ntime)
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("lat", nlat)
+        ds.createDimension("lon", nlon)
+
+        t_var = ds.createVariable("time", "f8", ("time",))
+        t_var.units = "seconds since 2000-01-01 00:00:00"
+        t_var[:] = np.arange(ntime, dtype=np.float64) * 3600.0
+
+        sig_var = ds.createVariable("sigma", "f8", ("sigma",))
+        sig_var[:] = np.linspace(0.05, 0.995, nlev)
+
+        lat_var = ds.createVariable("lat", "f8", ("lat",))
+        lat_var[:] = np.linspace(-87.86, 87.86, nlat)
+
+        lon_var = ds.createVariable("lon", "f8", ("lon",))
+        lon_var[:] = np.linspace(0.0, 360.0 - 360.0 / nlon, nlon)
+
+        u_var = ds.createVariable(
+            "u",
+            "f4",
+            ("time", "sigma", "lat", "lon"),
+            chunksizes=(1, nlev, nlat, nlon),
+            zlib=True,
+        )
+        u_var.units = "m s-1"
+        ps_var = ds.createVariable(
+            "ps",
+            "f8",
+            ("time", "lat", "lon"),
+            chunksizes=(1, nlat, nlon),
+            zlib=True,
+        )
+        ps_var.units = "Pa"
+
+    # Confirm the file is tiny on disk while full read_netcdf rejects its >622 MB float64 footprint.
+    assert nc_path.stat().st_size < 100_000
+    with pytest.raises(ValueError, match="max_bytes"):
+        read_netcdf(nc_path)
+
+    proc_json = subprocess.run(
+        [*cli, "info", str(nc_path), "--json"],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_json.returncode == 0, f"STDOUT:\n{proc_json.stdout}\nSTDERR:\n{proc_json.stderr}"
+    payload = json.loads(proc_json.stdout)
+    assert payload["format"] == "NetCDF4"
+    assert payload["grid"] == {"nlat": nlat, "nlon": nlon, "nlev": nlev, "ntime": ntime}
+    assert payload["vertical_coord_type"] == "sigma"
+    assert payload["sigma_range"] == pytest.approx([0.05, 0.995])
+    assert payload["variables"]["u"]["dims"] == ["time", "sigma", "lat", "lon"]
+    assert payload["variables"]["u"]["shape"] == [ntime, nlev, nlat, nlon]
+    assert payload["variables"]["u"]["dtype"] == "float32"
+    assert payload["variables"]["ps"]["dims"] == ["time", "lat", "lon"]
+    assert payload["variables"]["ps"]["shape"] == [ntime, nlat, nlon]
+    assert payload["variables"]["ps"]["dtype"] == "float64"
