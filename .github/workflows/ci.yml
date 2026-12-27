@@ -185,7 +185,7 @@ jobs:
             compiler_args=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
           fi
           ccache -z
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENLBM_WERROR=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache "${compiler_args[@]}"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DOPENLBM_WERROR=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache "${compiler_args[@]}"
           cmake --build build --config Release --parallel
           ccache -s -v
 
@@ -215,14 +215,14 @@ jobs:
             compiler_args=(-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl)
           fi
           bash .github/scripts/run_with_sccache.sh bash -euo pipefail -c '
-            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENLBM_WERROR=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded "$@"
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DOPENLBM_WERROR=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded "$@"
             cmake --build build --config Release --parallel
           ' _ "${compiler_args[@]}"
           sccache --stop-server || true
 
       - name: Run C++ unit and API tests with CTest
         shell: bash
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
   build-wheels:
     name: Build and smoke-test wheels and sdist (${{ matrix.os }})
@@ -459,6 +459,8 @@ jobs:
           name: wheels-${{ matrix.os }}
           path: wheelhouse/*.whl
           if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
       - name: Report and stop sccache server (Windows)
         if: runner.os == 'Windows' && always()
