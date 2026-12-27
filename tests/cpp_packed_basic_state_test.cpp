@@ -332,7 +332,12 @@ void verify_sigma_order_invariance(int T, int nlat, int nlon, int nlev,
     }
     std::memcpy(z_rev_unflipped.pi(), z_rev.pi(), nm * sizeof(double));
     const double rel_z = max_rel_diff(z_std.data, z_rev_unflipped.data);
-    CHECK(rel_z < 1e-5); // single-precision zonal preconditioner tables
+    // Compact FP16 off-diagonal Schur tables have ~1e-3 quantization noise across permuted sigma
+    // orderings; legacy FP32 Schur tables agree within 1e-5.
+    const char* schur_prec = std::getenv("OPENLBM_SCHUR_PRECISION");
+    const bool fp32_schur = schur_prec != nullptr && (std::strcmp(schur_prec, "fp32") == 0 ||
+                                                      std::strcmp(schur_prec, "FP32") == 0);
+    CHECK(rel_z < (fp32_schur ? 1e-5 : 1e-2));
 }
 
 void verify_reverse_sigma_tail_bitwise(openlbm::VerticalScheme scheme) {

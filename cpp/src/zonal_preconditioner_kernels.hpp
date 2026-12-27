@@ -42,11 +42,12 @@ struct ZonalBuildKernelContext {
     float* vor_inv;
     float* temp_inv;
     float* vor_to_temp;
-    float* schur_lu;
+    unsigned char* schur_lu;
     float* schur_row;
     float* schur_col;
     int* schur_perm;
     float* tail_mat;
+    bool use_fp16_schur;
 };
 
 struct ZonalBuildScratchView {
@@ -70,6 +71,7 @@ struct ZonalBuildScratchView {
     double* blk_prev_lower;
     double* blk_seam;
     double* blk_tmp;
+    float* schur_fp32;
     int* perm;
 };
 
@@ -93,26 +95,66 @@ struct ZonalApplyKernelContext {
     const float* vor_to_temp;
     const std::size_t* schur_offset;
     const std::size_t* scale_offset;
-    const float* schur_lu;
+    const unsigned char* schur_lu;
     const float* schur_row;
     const float* schur_col;
     const int* schur_perm;
     const int* tail_offset;
     const ZonalPreconditioner::TailBlock* tail;
     const float* tail_mat;
+    bool use_fp16_schur;
 };
 
 } // namespace openlbm::detail
 
-OPENLBM_DUAL_ISA_KERNEL(void, dispatch_zonal_build_wavenumber,
-                        zonal_preconditioner_build_wavenumber,
-                        (int m, const detail::ZonalBuildKernelContext& ctx,
-                         const detail::ZonalBuildScratchView& sc),
-                        (m, ctx, sc));
+OPENLBM_DETAIL_DECLARE_DUAL_ISA_KERNEL(void, zonal_preconditioner_build_wavenumber,
+                                       (int m, const detail::ZonalBuildKernelContext& ctx,
+                                        const detail::ZonalBuildScratchView& sc), );
+OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(void, zonal_preconditioner_build_wavenumber_f16c,
+                                   (int m, const detail::ZonalBuildKernelContext& ctx,
+                                    const detail::ZonalBuildScratchView& sc), );
 
-OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_zonal_apply, zonal_preconditioner_apply,
-                                 (int m, const detail::ZonalApplyKernelContext& ctx,
-                                  const double* r, double* z, float* scratch),
-                                 (m, ctx, r, z, scratch));
+OPENLBM_DETAIL_DECLARE_DUAL_ISA_KERNEL(void, zonal_preconditioner_apply,
+                                       (int m, const detail::ZonalApplyKernelContext& ctx,
+                                        const double* r, double* z, float* scratch),
+                                       noexcept);
+OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(void, zonal_preconditioner_apply_f16c,
+                                   (int m, const detail::ZonalApplyKernelContext& ctx,
+                                    const double* r, double* z, float* scratch),
+                                   noexcept);
+
+namespace openlbm::detail {
+
+inline void dispatch_zonal_build_wavenumber(int m, const ZonalBuildKernelContext& ctx,
+                                            const ZonalBuildScratchView& sc) {
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+    if (use_avx2_fma_f16c()) {
+        ::openlbm::kernels::avx2::zonal_preconditioner_build_wavenumber_f16c(m, ctx, sc);
+        return;
+    }
+    if (use_avx2_fma()) {
+        ::openlbm::kernels::avx2::zonal_preconditioner_build_wavenumber(m, ctx, sc);
+        return;
+    }
+#endif
+    ::openlbm::kernels::baseline::zonal_preconditioner_build_wavenumber(m, ctx, sc);
+}
+
+inline void dispatch_zonal_apply(int m, const ZonalApplyKernelContext& ctx, const double* r,
+                                 double* z, float* scratch) noexcept {
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+    if (use_avx2_fma_f16c()) {
+        ::openlbm::kernels::avx2::zonal_preconditioner_apply_f16c(m, ctx, r, z, scratch);
+        return;
+    }
+    if (use_avx2_fma()) {
+        ::openlbm::kernels::avx2::zonal_preconditioner_apply(m, ctx, r, z, scratch);
+        return;
+    }
+#endif
+    ::openlbm::kernels::baseline::zonal_preconditioner_apply(m, ctx, r, z, scratch);
+}
+
+} // namespace openlbm::detail
 
 #endif // OPENLBM_ZONAL_PRECONDITIONER_KERNELS_HPP

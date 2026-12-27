@@ -129,6 +129,7 @@ if(_openlbm_enable_avx2_dispatch)
         cpp/src/spectral_panels_avx2.cpp
         cpp/src/spectral_packed_avx2.cpp
         cpp/src/zonal_preconditioner_kernels_avx2.cpp
+        cpp/src/zonal_preconditioner_f16c_avx2.cpp
         cpp/src/operator_kernels_avx2.cpp
         cpp/src/solver_kernels_avx2.cpp
     )
@@ -164,7 +165,7 @@ if(_openlbm_enable_avx2_dispatch)
     endif()
     if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         set_source_files_properties(${_openlbm_baseline_sources} PROPERTIES
-            COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma"
+            COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma;/clang:-mno-f16c"
         )
         set_property(SOURCE ${_openlbm_baseline_sources} APPEND PROPERTY
             COMPILE_OPTIONS "/clang:-fno-lto"
@@ -184,10 +185,13 @@ if(_openlbm_enable_avx2_dispatch)
         # (e.g., via environment CXXFLAGS) while restricting AVX2+FMA strictly
         # to the runtime-dispatched *_avx2.cpp translation units.
         set_source_files_properties(${_openlbm_baseline_sources} PROPERTIES
-            COMPILE_OPTIONS "-mno-sse3;-mno-avx;-mno-avx2;-mno-fma"
+            COMPILE_OPTIONS "-mno-sse3;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c"
         )
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
             COMPILE_OPTIONS "-mavx2;-mfma;-fno-lto"
+        )
+        set_property(SOURCE cpp/src/zonal_preconditioner_f16c_avx2.cpp APPEND PROPERTY
+            COMPILE_OPTIONS "-mf16c"
         )
         set_property(SOURCE cpp/src/solver_kernels_avx2.cpp APPEND PROPERTY
             COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-fno-loop-unroll-and-jam>"

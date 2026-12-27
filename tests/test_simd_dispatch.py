@@ -104,23 +104,26 @@ def _run_worker(simd_env: str | None) -> dict:
 
 
 def test_simd_dispatch_auto_vs_sse2_parity():
-    """Default AVX2+FMA path, opt-in panels/packed, and forced sse2 must agree tightly."""
+    """Default AVX2+FMA+F16C path, opt-in panels/packed, and forced sse2/baseline must agree tightly."""
     res_default = _run_worker(None)
     res_auto = _run_worker("auto")
     res_sse2 = _run_worker("sse2")
+    res_baseline = _run_worker("baseline")
     res_panels = _run_worker("avx2-fma-panels")
     res_packed = _run_worker("avx2-fma-packed")
 
     assert not res_default["avx2_analysis_panels_enabled"]
     assert not res_auto["avx2_analysis_panels_enabled"]
     assert not res_sse2["avx2_analysis_panels_enabled"]
+    assert not res_baseline["avx2_analysis_panels_enabled"]
     assert not res_packed["avx2_analysis_panels_enabled"]
     assert not res_default["avx2_analysis_packed_enabled"]
     assert not res_auto["avx2_analysis_packed_enabled"]
     assert not res_sse2["avx2_analysis_packed_enabled"]
+    assert not res_baseline["avx2_analysis_packed_enabled"]
     assert not res_panels["avx2_analysis_packed_enabled"]
 
-    for res in (res_default, res_auto, res_sse2, res_panels, res_packed):
+    for res in (res_default, res_auto, res_sse2, res_baseline, res_panels, res_packed):
         assert res["gmres_converged"]
         assert res["gmres_rel_residual"] <= 1e-10
         assert res["bicg_converged"]
@@ -131,6 +134,10 @@ def test_simd_dispatch_auto_vs_sse2_parity():
             np.asarray(res_default[key], dtype=np.float64),
             np.asarray(res_auto[key], dtype=np.float64),
         ), f"unset default differed from OPENLBM_SIMD=auto on {key}"
+        assert np.array_equal(
+            np.asarray(res_sse2[key], dtype=np.float64),
+            np.asarray(res_baseline[key], dtype=np.float64),
+        ), f"OPENLBM_SIMD=sse2 differed from OPENLBM_SIMD=baseline on {key}"
 
     for label, candidate in (
         ("auto", res_auto),
@@ -533,18 +540,22 @@ def test_cmake_portable_x86_64_compile_commands_and_elevated_cxxflags(tmp_path: 
                 assert flag in tokens[march_idx + 1 :], (
                     f"Expected {flag} after -march=x86-64 for {src_name}: {tokens}"
                 )
+            if src_name == "zonal_preconditioner_f16c_avx2.cpp":
+                assert "-mf16c" in tokens[march_idx + 1 :], (
+                    f"Expected -mf16c for {src_name}: {tokens}"
+                )
         else:
             baseline_checked += 1
             tail = tokens[march_idx + 1 :]
-            for flag in ("-mno-sse3", "-mno-avx", "-mno-avx2", "-mno-fma"):
+            for flag in ("-mno-sse3", "-mno-avx", "-mno-avx2", "-mno-fma", "-mno-f16c"):
                 assert flag in tail, f"Expected {flag} after -march=x86-64 for {src_name}: {tokens}"
-            for forbidden in ("-mavx", "-mavx2", "-mfma", "-march=native"):
+            for forbidden in ("-mavx", "-mavx2", "-mfma", "-mf16c", "-march=native"):
                 assert forbidden not in tail, (
                     f"Unexpected {forbidden} in baseline TU {src_name}: {tokens}"
                 )
 
     assert baseline_checked == 11, f"Expected 11 baseline TUs, checked {baseline_checked}"
-    assert avx2_checked == 6, f"Expected 6 AVX2 TUs, checked {avx2_checked}"
+    assert avx2_checked == 7, f"Expected 7 AVX2 TUs, checked {avx2_checked}"
 
     # Build libopenlbm.so under elevated CXXFLAGS and verify full-section ELF ISA isolation.
     subprocess.run(
@@ -1113,12 +1124,12 @@ def test_windows_cmake_portable_x86_64_elevated_cxxflags(tmp_path: Path):
     built_dll = next((p for p in candidates if p.is_file()), None)
     assert built_dll is not None, f"Missing built openlbm.dll in {candidates}"
 
-    # Verify all 6 AVX2 COFF object files emit executable bytes strictly in .lbmavx2
+    # Verify all 7 AVX2 COFF object files emit executable bytes strictly in .lbmavx2
     # (zero executable bytes leaked into .text/.text$*).
     avx2_objs = sorted(build_dir.rglob("*_avx2.cpp.obj"))
     if not avx2_objs:
         avx2_objs = sorted(build_dir.rglob("*_avx2.obj"))
-    assert len(avx2_objs) == 6, f"Expected 6 AVX2 COFF objects, found {avx2_objs}"
+    assert len(avx2_objs) == 7, f"Expected 7 AVX2 COFF objects, found {avx2_objs}"
     for obj_path in avx2_objs:
         sec_sizes = _coff_exec_section_sizes(obj_path)
         avx2_bytes = sum(

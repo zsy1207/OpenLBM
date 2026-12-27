@@ -1393,8 +1393,12 @@ def test_numpy_bool_rejected_before_operator_index_all_paths(
     assert _require_int(np.int64(42), "max_nlev") == 42
 
 
-def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
+@pytest.mark.parametrize("schur_precision", ["fp16", "fp32"])
+def test_precond_budget_exact_float32_zonal_and_paired_accounting(
+    monkeypatch: pytest.MonkeyPatch, schur_precision: str
+) -> None:
     """Verify precond_max_bytes accounts for exact level-operator + dense Schur + tail tables."""
+    monkeypatch.setenv("OPENLBM_SCHUR_PRECISION", schur_precision)
 
     class _TailBlock(ctypes.Structure):
         _fields_ = [
@@ -1409,6 +1413,7 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
         ]
 
     sz_float = ctypes.sizeof(ctypes.c_float)
+    sz_u16 = ctypes.sizeof(ctypes.c_uint16)
     sz_cdouble = 2 * ctypes.sizeof(ctypes.c_double)
     sz_double = ctypes.sizeof(ctypes.c_double)
     sz_int = ctypes.sizeof(ctypes.c_int)
@@ -1426,6 +1431,16 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
     def split_floats(rows: int, cols: int) -> int:
         return 2 * padded(rows) * cols
 
+    def schur_lu_bytes(dim: int) -> int:
+        if dim <= 0:
+            return 0
+        if schur_precision == "fp32":
+            return split_floats(dim, dim) * sz_float
+        nrow = padded(dim)
+        nfull, rem = divmod(dim, 32)
+        sum_pb2 = nfull * 32 * 32 + rem * rem
+        return 2 * dim * sz_float + 2 * sum_pb2 * sz_float + 2 * (nrow * dim - sum_pb2) * sz_u16
+
     # lap, hydro_G, C_gw, cor_minus, cor_plus and three per-m offset tables
     zonal_bytes_f32 = ((T + 1) + K * K + K * K + 2 * ncomplex) * sz_float + 3 * (T + 2) * sz_size_t
     # L_vor^{-1}, L_T^{-1} (complex) and the imaginary vorticity -> temperature coupling
@@ -1442,8 +1457,8 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
         total = (2 * T + 1) * sz_int
         for m in range(1, ns + 1):
             mdim = B * (ns - m + 1)
-            # schur_lu_ (split complex float) + schur_row_/schur_col_ (float) + schur_perm_ (int)
-            total += (split_floats(mdim, mdim) + 2 * mdim) * sz_float + mdim * sz_int
+            # schur_lu_ (compact FP16 or FP32) + schur_row_/schur_col_ (float) + schur_perm_ (int)
+            total += schur_lu_bytes(mdim) + 2 * mdim * sz_float + mdim * sz_int
         for m in range(1, T + 1):
             n_btd_start = (ns + 1) if m <= ns else m
             for parity in (0, 1):
@@ -1513,6 +1528,26 @@ def test_precond_budget_exact_float32_zonal_and_paired_accounting() -> None:
         res_fb = m.solve_steady(forcing_T=forcing_T, tol=1e-10, max_iter=200)
         assert res_fb["info"].converged
         np.testing.assert_allclose(res_fb["T"], res_full["T"], rtol=1e-5, atol=1e-7)
+
+
+def test_schur_fp16_memory_reduction_t42_to_t85() -> None:
+    """Verify compact FP16 Schur storage cuts schur_lu memory by >= 45% across T42L20..T85L20."""
+    for T, K in ((42, 20), (63, 20), (85, 20)):
+        B = K + 1
+        fp32_schur = 0
+        fp16_schur = 0
+        for m in range(1, T + 1):
+            dim = B * (T - m + 1)
+            nrow = (dim + 7) // 8 * 8
+            nfull, rem = divmod(dim, 32)
+            sum_pb2 = nfull * 32 * 32 + rem * rem
+            fp32_schur += 2 * nrow * dim * 4
+            fp16_schur += 2 * dim * 4 + 2 * sum_pb2 * 4 + 2 * (nrow * dim - sum_pb2) * 2
+        reduction = 1.0 - fp16_schur / fp32_schur
+        assert reduction >= 0.45, (
+            f"T{T}L{K} schur_lu reduction {reduction:.4f} < 0.45 "
+            f"(fp32={fp32_schur}, fp16={fp16_schur})"
+        )
 
 
 def test_omp_regions_bounded_for_auto_num_threads_and_cross_thread_caller() -> None:

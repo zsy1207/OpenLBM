@@ -123,6 +123,111 @@ template <typename R> void test_size(int n) {
     }
     check(worst < tol, "inverse", n, worst);
     check(padding == 0.0, "padding", n, padding);
+
+    if constexpr (std::is_same_v<R, float>) {
+        // Compact mixed-precision FP16 Schur LU pack and solve
+        const std::size_t packed_bytes = split_lu_fp16_bytes(n);
+        std::vector<unsigned char> packed(packed_bytes, 0u);
+        split_lu_pack_fp16(n, lu.data(), ld, packed.data());
+
+        // Check memory savings for larger matrices (n >= 150)
+        if (n >= 150) {
+            const std::size_t fp32_bytes = split_size(n, n) * sizeof(float);
+            const double reduction =
+                1.0 - static_cast<double>(packed_bytes) / static_cast<double>(fp32_bytes);
+            check(reduction > 0.35, "fp16 storage reduction", n, reduction);
+        }
+
+        std::vector<float> x16 = b;
+        std::vector<float> work16(2 * ld, 0.0f);
+        split_lu_solve_fp16(n, packed.data(), perm.data(), x16.data(), x16.data() + ld,
+                            work16.data(), work16.data() + ld);
+        double err16 = 0.0;
+        for (std::size_t i = 0; i < N; ++i) {
+            check(std::isfinite(x16[i]) && std::isfinite(x16[ld + i]), "fp16 solve finite", n,
+                  static_cast<double>(x16[i]));
+            C s(-static_cast<double>(b[i]), -static_cast<double>(b[ld + i]));
+            for (std::size_t j = 0; j < N; ++j)
+                s += dense[j * N + i] * C(x16[j], x16[ld + j]);
+            err16 += std::norm(s);
+        }
+        const double rel16 = std::sqrt(err16 / ref);
+        // For n <= kSplitBlock, all factors reside in the FP32 diagonal block.
+        const double tol16 = (n <= kSplitBlock) ? tol : 5e-2;
+        check(rel16 < tol16, "fp16 solve residual", n, rel16);
+    }
+}
+
+void test_fp16_roundtrip_and_scaling() {
+    // 1. Direct IEEE-754 binary16 round-trip across zeros, subnormals, normals, and max finite
+    const float exact_vals[] = {
+        0.0f,           -0.0f,        1.0f,      -1.0f,
+        0.5f,           65504.0f,     -65504.0f, 6.1035156e-5f, // smallest FP16 normal (2^-14)
+        5.9604645e-8f,                                          // smallest FP16 subnormal (2^-24)
+        -5.9604645e-8f, 3.0517578e-5f};                         // half of min normal (subnormal)
+    for (float v : exact_vals) {
+        const std::uint16_t h = float_to_fp16(v);
+        const float back = fp16_to_float(h);
+        check(std::isfinite(back), "fp16 exact finite", 0, back);
+        check(back == v, "fp16 exact roundtrip", 0, std::abs(back - v));
+        check(std::signbit(back) == std::signbit(v), "fp16 signbit", 0, back);
+    }
+
+    // 2. Per-column scaled FP16 pack/unpack handling zero, subnormal, and huge U entries (> 65504)
+    constexpr int len = 40;
+    std::vector<float> re(len, 0.0f), im(len, 0.0f);
+    std::vector<std::uint16_t> qre(len, 0u), qim(len, 0u);
+
+    // All-zero column
+    const float zero_scale =
+        split_pack_fp16_column(len, re.data(), im.data(), qre.data(), qim.data());
+    check(zero_scale == 0.0f, "zero column scale", len, zero_scale);
+    for (int i = 0; i < len; ++i) {
+        check(qre[i] == 0u && qim[i] == 0u, "zero column bits", i, qre[i]);
+    }
+
+    // Subnormal FP32 entries (e.g. 1e-40f)
+    for (int i = 0; i < len; ++i) {
+        re[i] = (i % 2 == 0 ? 1.0f : -1.0f) * 1e-40f * static_cast<float>(i + 1);
+        im[i] = 5e-41f * static_cast<float>(i);
+    }
+    const float sub_scale =
+        split_pack_fp16_column(len, re.data(), im.data(), qre.data(), qim.data());
+    check(std::isfinite(sub_scale) && sub_scale > 0.0f, "subnormal scale finite", len, sub_scale);
+    for (int i = 0; i < len; ++i) {
+        const float r_back = sub_scale * fp16_to_float(qre[i]);
+        const float i_back = sub_scale * fp16_to_float(qim[i]);
+        check(std::isfinite(r_back) && std::isfinite(i_back), "subnormal unpack finite", i, r_back);
+        if (re[i] != 0.0f) {
+            check(std::abs(r_back - re[i]) / std::abs(re[i]) < 2e-3, "subnormal re rel err", i,
+                  std::abs(r_back - re[i]) / std::abs(re[i]));
+        }
+    }
+
+    // Huge U entries well above FP16 max (65504) up to ~1e38f
+    for (const float mag : {1e5f, 1e12f, 1e25f, 1e38f}) {
+        for (int i = 0; i < len; ++i) {
+            re[i] = mag * (0.25f + 0.01f * static_cast<float>(i)) * (i % 2 == 0 ? 1.0f : -1.0f);
+            im[i] = mag * (0.1f + 0.005f * static_cast<float>(i));
+        }
+        const float scale =
+            split_pack_fp16_column(len, re.data(), im.data(), qre.data(), qim.data());
+        check(std::isfinite(scale) && scale > 0.0f, "large U scale finite", len, scale);
+        for (int i = 0; i < len; ++i) {
+            const float r_back = scale * fp16_to_float(qre[i]);
+            const float i_back = scale * fp16_to_float(qim[i]);
+            check(std::isfinite(r_back) && std::isfinite(i_back), "large U unpack finite", i,
+                  r_back);
+            const double rel_r =
+                std::abs(static_cast<double>(r_back) - static_cast<double>(re[i])) /
+                std::abs(static_cast<double>(re[i]));
+            const double rel_i =
+                std::abs(static_cast<double>(i_back) - static_cast<double>(im[i])) /
+                std::abs(static_cast<double>(im[i]));
+            check(rel_r < 2e-3, "large U re rel err", i, rel_r);
+            check(rel_i < 2e-3, "large U im rel err", i, rel_i);
+        }
+    }
 }
 
 void test_singular() {
@@ -136,6 +241,14 @@ void test_singular() {
     check(!split_lu_factor(n, a.data(), ld, perm.data()), "singular matrix is reported", n, 0.0);
     for (float v : a)
         check(std::isfinite(v), "finite factors", n, v);
+    std::vector<unsigned char> packed(split_lu_fp16_bytes(n), 0u);
+    split_lu_pack_fp16(n, a.data(), ld, packed.data());
+    std::vector<float> b(2 * ld, 1.0f), work(2 * ld, 0.0f);
+    split_lu_solve_fp16(n, packed.data(), perm.data(), b.data(), b.data() + ld, work.data(),
+                        work.data() + ld);
+    for (int i = 0; i < n; ++i)
+        check(std::isfinite(b[i]) && std::isfinite(b[ld + i]), "singular fp16 solve finite", i,
+              b[i]);
 }
 
 } // namespace
@@ -145,6 +258,7 @@ int main() {
         test_size<float>(n);
         test_size<double>(n);
     }
+    test_fp16_roundtrip_and_scaling();
     test_singular();
     if (g_failures != 0) return 1;
     std::cout << "All split-complex dense tests passed.\n";

@@ -914,6 +914,8 @@ int main() {
         };
         CHECK(cpuid_features_support_avx2_dispatch(full_msvc, false));
         CHECK(cpuid_features_support_avx2_dispatch(full_msvc, true));
+        CHECK(openlbm::detail::cpuid_features_support_avx2_f16c_dispatch(full_msvc, false));
+        CHECK(openlbm::detail::cpuid_features_support_avx2_f16c_dispatch(full_msvc, true));
 
         // Missing any core AVX2+FMA / OSXSAVE / XCR0 bit must fail in both modes.
         {
@@ -921,6 +923,8 @@ int main() {
             f.max_basic_leaf = 6u;
             CHECK(!cpuid_features_support_avx2_dispatch(f, false));
             CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+            CHECK(!openlbm::detail::cpuid_features_support_avx2_f16c_dispatch(f, false));
+            CHECK(!openlbm::detail::cpuid_features_support_avx2_f16c_dispatch(f, true));
         }
         for (const std::uint32_t bit :
              {kSse3, kSsse3, kFma, kSse41, kSse42, kPopcnt, kOsxsave, kAvx}) {
@@ -928,18 +932,32 @@ int main() {
             f.leaf1_ecx &= ~bit;
             CHECK(!cpuid_features_support_avx2_dispatch(f, false));
             CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+            CHECK(!openlbm::detail::cpuid_features_support_avx2_f16c_dispatch(f, false));
+            CHECK(!openlbm::detail::cpuid_features_support_avx2_f16c_dispatch(f, true));
         }
         for (const std::uint64_t bad_xcr0 : {0x0ULL, 0x2ULL, 0x4ULL}) {
             auto f = full_msvc;
             f.xcr0 = bad_xcr0;
             CHECK(!cpuid_features_support_avx2_dispatch(f, false));
             CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+            CHECK(!openlbm::detail::cpuid_features_support_avx2_f16c_dispatch(f, false));
+            CHECK(!openlbm::detail::cpuid_features_support_avx2_f16c_dispatch(f, true));
         }
         {
             auto f = full_msvc;
             f.leaf7_ebx &= ~kAvx2;
             CHECK(!cpuid_features_support_avx2_dispatch(f, false));
             CHECK(!cpuid_features_support_avx2_dispatch(f, true));
+            CHECK(!openlbm::detail::cpuid_features_support_avx2_f16c_dispatch(f, false));
+            CHECK(!openlbm::detail::cpuid_features_support_avx2_f16c_dispatch(f, true));
+        }
+
+        // Missing F16C must always fail F16C dispatch in both GCC/Clang and MSVC modes.
+        {
+            auto f = full_msvc;
+            f.leaf1_ecx &= ~kF16c;
+            CHECK(!openlbm::detail::cpuid_features_support_avx2_f16c_dispatch(f, false));
+            CHECK(!openlbm::detail::cpuid_features_support_avx2_f16c_dispatch(f, true));
         }
 
         // Missing any MSVC /arch:AVX2 extra extension must fail when MSVC mode is required,
@@ -981,6 +999,7 @@ int main() {
     CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_initial_packed ? 1 : 0));
     openlbm::detail::set_force_baseline_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma());
+    CHECK(!openlbm::detail::use_avx2_fma_f16c());
     CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
     CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
     CHECK(!openlbm::detail::use_avx2_fma_analysis_packed());

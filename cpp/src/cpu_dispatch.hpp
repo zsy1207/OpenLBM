@@ -21,15 +21,30 @@ struct CpuIdFeatures {
 bool cpuid_features_support_avx2_dispatch(const CpuIdFeatures& features,
                                           bool require_msvc_arch_avx2_extensions) noexcept;
 
+// Evaluates whether a CPUID/XCR0 snapshot supports AVX2+FMA plus F16C (CPUID
+// leaf 1 ECX bit 29) required by F16C-enabled AVX2 kernels.
+bool cpuid_features_support_avx2_f16c_dispatch(const CpuIdFeatures& features,
+                                               bool require_msvc_arch_avx2_extensions) noexcept;
+
 // Returns true when the current x86-64 CPU and OS support the full instruction
 // set required by the AVX2+FMA translation units (cached once on first call).
 // Always false on non-x86-64 targets or when dual-ISA dispatch is not compiled in.
 bool cpu_supports_avx2_fma() noexcept;
 
+// Returns true when the current x86-64 CPU and OS support AVX2+FMA plus F16C
+// (cached once on first call). Always false on non-x86-64 targets or when
+// dual-ISA dispatch is not compiled in.
+bool cpu_supports_avx2_fma_f16c() noexcept;
+
 // Returns true when runtime dispatch should route hot kernels to the AVX2+FMA
 // translation units. Respects OPENLBM_SIMD ("sse2", "baseline", "off", "0")
 // and the internal testing override hook.
 bool use_avx2_fma() noexcept;
+
+// Returns true when runtime dispatch should route F16C-accelerated kernels to
+// the AVX2+FMA+F16C translation unit. Respects OPENLBM_SIMD ("sse2",
+// "baseline", "off", "0") and the internal testing override hook.
+bool use_avx2_fma_f16c() noexcept;
 
 // Returns true when the opted-in AVX2+FMA horizontal-reduction forward Legendre
 // analysis panels should be used. Requires use_avx2_fma() == true AND either

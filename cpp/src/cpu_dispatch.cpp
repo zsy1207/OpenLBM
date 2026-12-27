@@ -37,9 +37,10 @@ std::atomic<bool> g_enable_avx2_analysis_packed_for_testing{false};
 
 #if OPENLBM_X86_64_AVX2_DISPATCH
 
-bool detect_avx2_fma_hardware() noexcept {
-    CpuIdFeatures features{};
+bool detect_cpuid_features(CpuIdFeatures& features, bool& require_msvc_extensions) noexcept {
+    features = CpuIdFeatures{};
 #if defined(_MSC_VER)
+    require_msvc_extensions = true;
     int regs[4] = {0, 0, 0, 0};
     __cpuid(regs, 0);
     features.max_basic_leaf = static_cast<std::uint32_t>(regs[0]);
@@ -65,8 +66,9 @@ bool detect_avx2_fma_hardware() noexcept {
         __cpuid(regs, static_cast<int>(0x80000001u));
         features.ext1_ecx = static_cast<std::uint32_t>(regs[2]);
     }
-    return cpuid_features_support_avx2_dispatch(features, true);
+    return true;
 #elif defined(__GNUC__) || defined(__clang__)
+    require_msvc_extensions = false;
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx)) {
         return false;
@@ -94,10 +96,29 @@ bool detect_avx2_fma_hardware() noexcept {
         return false;
     }
     features.leaf7_ebx = ebx;
-    return cpuid_features_support_avx2_dispatch(features, false);
+    return true;
 #else
+    require_msvc_extensions = false;
     return false;
 #endif
+}
+
+bool detect_avx2_fma_hardware() noexcept {
+    CpuIdFeatures features{};
+    bool require_msvc_extensions = false;
+    if (!detect_cpuid_features(features, require_msvc_extensions)) {
+        return false;
+    }
+    return cpuid_features_support_avx2_dispatch(features, require_msvc_extensions);
+}
+
+bool detect_avx2_fma_f16c_hardware() noexcept {
+    CpuIdFeatures features{};
+    bool require_msvc_extensions = false;
+    if (!detect_cpuid_features(features, require_msvc_extensions)) {
+        return false;
+    }
+    return cpuid_features_support_avx2_f16c_dispatch(features, require_msvc_extensions);
 }
 
 bool equals_ignore_case(const char* a, const char* b) noexcept {
@@ -226,6 +247,13 @@ bool cpuid_features_support_avx2_dispatch(const CpuIdFeatures& features,
     return true;
 }
 
+bool cpuid_features_support_avx2_f16c_dispatch(const CpuIdFeatures& features,
+                                               bool require_msvc_arch_avx2_extensions) noexcept {
+    constexpr std::uint32_t kBitF16c = 1u << 29;
+    return cpuid_features_support_avx2_dispatch(features, require_msvc_arch_avx2_extensions) &&
+           ((features.leaf1_ecx & kBitF16c) != 0u);
+}
+
 bool cpu_supports_avx2_fma() noexcept {
 #if OPENLBM_X86_64_AVX2_DISPATCH
     static const bool supported = detect_avx2_fma_hardware();
@@ -235,9 +263,32 @@ bool cpu_supports_avx2_fma() noexcept {
 #endif
 }
 
+bool cpu_supports_avx2_fma_f16c() noexcept {
+#if OPENLBM_X86_64_AVX2_DISPATCH
+    static const bool supported = detect_avx2_fma_f16c_hardware();
+    return supported;
+#else
+    return false;
+#endif
+}
+
 bool use_avx2_fma() noexcept {
 #if OPENLBM_X86_64_AVX2_DISPATCH
     if (!cpu_supports_avx2_fma()) {
+        return false;
+    }
+    if (cached_env_simd_config().force_baseline) {
+        return false;
+    }
+    return !g_force_baseline_for_testing.load(std::memory_order_relaxed);
+#else
+    return false;
+#endif
+}
+
+bool use_avx2_fma_f16c() noexcept {
+#if OPENLBM_X86_64_AVX2_DISPATCH
+    if (!cpu_supports_avx2_fma_f16c()) {
         return false;
     }
     if (cached_env_simd_config().force_baseline) {
