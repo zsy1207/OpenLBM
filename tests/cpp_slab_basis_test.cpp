@@ -622,24 +622,35 @@ int main() {
         CHECK(openlbm::detail::gcrodr_use_packed_recycle_panels(40, k40_max));
         const std::size_t pack40_elems = openlbm::detail::checked_align_up(
             openlbm::detail::kRecycleSubTileSize * 41, openlbm::detail::kAlignDoubles);
-        CHECK(bytes_8t - bytes_1t ==
-              7 * (3 * openlbm::detail::kRecycleSubTileSize * k40_max + pack40_elems) *
-                  sizeof(double));
+        const std::size_t cross40_elems =
+            openlbm::detail::checked_align_up(41 * k40_max, openlbm::detail::kAlignDoubles);
+        CHECK(bytes_8t - bytes_1t == 7 *
+                                         (3 * openlbm::detail::kRecycleSubTileSize * k40_max +
+                                          pack40_elems + cross40_elems) *
+                                         sizeof(double));
 
         // When m + 1 > 21 * k_max, worker scratch falls back to compact unpacked 64-row panels.
         CHECK(!openlbm::detail::gcrodr_use_packed_recycle_panels(1000, 37));
         const std::size_t fb_1t = gcrodr_krylov_bytes(kSmallN, 1000, true, 37, 1);
         const std::size_t fb_8t = gcrodr_krylov_bytes(kSmallN, 1000, true, 37, 8);
-        CHECK(fb_8t - fb_1t == 7 * 3 * openlbm::detail::kRecycleSubTileSize * 37 * sizeof(double));
+        const std::size_t cross_fb_elems =
+            openlbm::detail::checked_align_up(1001 * 37, openlbm::detail::kAlignDoubles);
+        CHECK(fb_8t - fb_1t ==
+              7 * (3 * openlbm::detail::kRecycleSubTileSize * 37 + cross_fb_elems) *
+                  sizeof(double));
         CHECK(fb_8t <= openlbm::detail::gcrodr_restart_plan_bytes(kSmallN, 1000, true, 37, 8));
 
         // A tight limit must not silently spend the saved worker memory on a different
         // numerical restart. Freeze the previous planning boundary using its old 512-wide slots.
         constexpr std::size_t kBoundaryN = 8192, kBoundaryThreads = 4, kBoundaryM = 40;
+        const std::size_t boundary_nblk = (kBoundaryN + kBasisTileSize - 1) / kBasisTileSize;
         const std::size_t compact =
             gcrodr_krylov_bytes(kBoundaryN, kBoundaryM, true, k40_max, kBoundaryThreads);
         const std::size_t old_plan =
-            compact + kBoundaryThreads * (3 * (512 - 64) * k40_max - pack40_elems) * sizeof(double);
+            compact +
+            (k40_max * boundary_nblk +
+             kBoundaryThreads * (3 * (512 - 64) * k40_max - pack40_elems - cross40_elems)) *
+                sizeof(double);
         CHECK(old_plan == openlbm::detail::gcrodr_restart_plan_bytes(kBoundaryN, kBoundaryM, true,
                                                                      k40_max, kBoundaryThreads));
         const auto exact = compute_gcrodr_budget(kBoundaryN, 30, true, old_plan, kBoundaryThreads);
@@ -1076,6 +1087,9 @@ int main() {
         const std::size_t k_max = static_cast<std::size_t>(b_rec.k_max_allowed);
         const std::size_t nblk = (kRecN + kBasisTileSize - 1) / kBasisTileSize;
         const std::size_t expected_proj_elems = k_max * nblk;
+        const std::size_t expected_cross_slice =
+            openlbm::detail::checked_align_up((m_max + 1) * k_max, openlbm::detail::kAlignDoubles);
+        const std::size_t expected_cross_elems = kRecThreads * expected_cross_slice;
         const std::size_t expected_worker_elems =
             3 * kRecThreads * openlbm::detail::kRecycleSubTileSize * k_max;
         const std::size_t expected_pack_slice = openlbm::detail::checked_align_up(
@@ -1088,8 +1102,8 @@ int main() {
         CHECK(scratch.proj_partial.capacity() == expected_proj_elems);
         CHECK(scratch.proj_tile_sq.size() == nblk);
         CHECK(scratch.proj_tile_sq.capacity() == nblk);
-        CHECK(scratch.cross_partial.size() == expected_proj_elems);
-        CHECK(scratch.cross_partial.capacity() == expected_proj_elems);
+        CHECK(scratch.cross_partial.size() == expected_cross_elems);
+        CHECK(scratch.cross_partial.capacity() == expected_cross_elems);
         CHECK(scratch.recycle_scratch.size() == expected_worker_elems);
         CHECK(scratch.recycle_scratch.capacity() == expected_worker_elems);
         CHECK(scratch.pack_scratch != nullptr);
@@ -1102,7 +1116,8 @@ int main() {
         // Exact byte total matches budgeted rec_partial_doubles (excluding D_k) +
         // worker_scratch_doubles (output tiles + pack_scratch) in gcrodr_krylov_bytes.
         const std::size_t expected_scratch_bytes =
-            (2 * k_max * nblk + nblk + 2 * k_max + expected_worker_elems + expected_pack_elems) *
+            (expected_proj_elems + expected_cross_elems + nblk + 2 * k_max + expected_worker_elems +
+             expected_pack_elems) *
             sizeof(double);
         CHECK(scratch.memory_bytes() == expected_scratch_bytes);
 
@@ -1117,7 +1132,7 @@ int main() {
             scratch.c_proj.assign(k_max, 3.0);
             scratch.c_step.assign(k_max, 4.0);
             scratch.proj_partial[expected_proj_elems - 1] = 5.0;
-            scratch.cross_partial[expected_proj_elems - 1] = 6.0;
+            scratch.cross_partial[expected_cross_elems - 1] = 6.0;
             scratch.proj_tile_sq[nblk - 1] = 7.0;
             scratch.recycle_scratch[expected_worker_elems - 1] = 8.0;
             scratch.pack_scratch[expected_pack_elems - 1] = 9.0;
@@ -1127,11 +1142,14 @@ int main() {
         }
         CHECK(scratch.c_proj.capacity() == k_max);
         CHECK(scratch.c_step.capacity() == k_max);
+        CHECK(scratch.cross_partial.capacity() == expected_cross_elems);
         CHECK(scratch.recycle_scratch.capacity() == expected_worker_elems);
         CHECK(scratch.pack_scratch_bytes == expected_pack_bytes);
 
         // 12c. Small-N (n < 4096) caps worker scratch to 1 thread (strictly <= budgeted nthreads).
         GcroDrRecycleScratch small_scratch(512, m_max, k_max, kRecThreads);
+        CHECK(small_scratch.cross_partial.size() == expected_cross_slice);
+        CHECK(small_scratch.cross_partial.capacity() == expected_cross_slice);
         CHECK(small_scratch.recycle_scratch.size() ==
               3 * openlbm::detail::kRecycleSubTileSize * k_max);
         CHECK(small_scratch.recycle_scratch.capacity() ==

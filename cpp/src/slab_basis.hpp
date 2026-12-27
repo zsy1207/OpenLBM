@@ -272,8 +272,9 @@ inline bool gcrodr_use_packed_recycle_panels(std::size_t m, std::size_t k_max) n
 // - BasisOrthogonalizer: gram_ ((m + 1) * m / 2 doubles + row headers),
 //   partial_ (2 * max(64, 2 * (m + 1)) * nblk doubles), tile_sq0_/tile_sq_ (2 * nblk), coef_ (m+1)
 // - Recycling projection & cross-product scratch (when k_max > 0):
-//   proj_partial (k_max * nblk) + cross_partial (k_max * nblk) + proj_tile_sq (nblk) +
-//   c_proj/c_step/D_k (3 * k_max)
+//   proj_partial (k_max * nblk) +
+//   cross_partial (max(1, nthreads) * align_up((m + 1) * k_max, kAlignDoubles)) +
+//   proj_tile_sq (nblk) + c_proj/c_step/D_k (3 * k_max)
 // - Simultaneous cycle Hessenberg storage: H_raw + H_rot (m * (m + 3)) + B_cols (m * k_max) +
 //   small cycle vectors (h_work, cs, sn, g, y2, y_full: 8 * (m + 1)) + vector headers
 // - Simultaneous harmonic Ritz dense matrices (when flexible and k_max > 0):
@@ -314,10 +315,15 @@ inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexib
     const std::size_t ortho_partial_doubles =
         saturating_add(saturating_mul(saturating_mul(2, partial_cols), nblk),
                        saturating_add(saturating_mul(2, nblk), mp1));
+    const std::size_t nt = std::max<std::size_t>(1, nthreads);
+    const std::size_t cross_slice_doubles =
+        (k_eff > 0) ? saturating_align_up(saturating_mul(mp1, k_eff), kAlignDoubles) : 0;
+    const std::size_t cross_partial_doubles = saturating_mul(nt, cross_slice_doubles);
     const std::size_t rec_partial_doubles =
-        (k_eff > 0) ? saturating_add(saturating_mul(saturating_mul(2, k_eff), nblk),
-                                     saturating_add(nblk, saturating_mul(3, k_eff)))
-                    : 0;
+        (k_eff > 0)
+            ? saturating_add(saturating_add(saturating_mul(k_eff, nblk), cross_partial_doubles),
+                             saturating_add(nblk, saturating_mul(3, k_eff)))
+            : 0;
     const std::size_t partial_bytes =
         saturating_mul(saturating_add(ortho_partial_doubles, rec_partial_doubles), sizeof(double));
 
@@ -339,7 +345,6 @@ inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexib
         ritz_doubles =
             saturating_add(saturating_add(ritz_rect, ritz_sq), saturating_add(ritz_rec, ritz_aux));
 
-        const std::size_t nt = std::max<std::size_t>(1, nthreads);
         const std::size_t out_tile_doubles =
             saturating_mul(3, saturating_mul(kRecycleSubTileSize, k_eff));
         const std::size_t pack_doubles =
@@ -367,22 +372,26 @@ inline std::size_t gcrodr_restart_plan_bytes(std::size_t n, std::size_t m, bool 
     const std::size_t peak = gcrodr_krylov_bytes(n, m, flexible, k_max, nthreads);
     if (!flexible || m == 0 || k_max == 0) return peak;
     const std::size_t nt = std::max<std::size_t>(1, nthreads);
-    const std::size_t plan_worker_doubles =
-        saturating_mul(nt, saturating_mul(3, saturating_mul(kBasisTileSize, k_max)));
+    const std::size_t nblk = (n == 0) ? 0 : (1 + (n - 1) / kBasisTileSize);
+    const std::size_t mp1 = saturating_add(m, 1);
+    const std::size_t plan_scratch_doubles = saturating_add(
+        saturating_mul(k_max, nblk),
+        saturating_mul(nt, saturating_mul(3, saturating_mul(kBasisTileSize, k_max))));
+    const std::size_t cross_slice_doubles =
+        saturating_align_up(saturating_mul(mp1, k_max), kAlignDoubles);
     const std::size_t out_tile_doubles =
         saturating_mul(3, saturating_mul(kRecycleSubTileSize, k_max));
     const std::size_t pack_doubles =
         gcrodr_use_packed_recycle_panels(m, k_max)
-            ? saturating_align_up(saturating_mul(kRecycleSubTileSize, saturating_add(m, 1)),
-                                  kAlignDoubles)
+            ? saturating_align_up(saturating_mul(kRecycleSubTileSize, mp1), kAlignDoubles)
             : 0;
-    const std::size_t actual_worker_doubles =
-        saturating_mul(nt, saturating_add(out_tile_doubles, pack_doubles));
-    if (plan_worker_doubles <= actual_worker_doubles) {
+    const std::size_t actual_scratch_doubles = saturating_mul(
+        nt, saturating_add(cross_slice_doubles, saturating_add(out_tile_doubles, pack_doubles)));
+    if (plan_scratch_doubles <= actual_scratch_doubles) {
         return peak;
     }
     const std::size_t delta_bytes =
-        saturating_mul(plan_worker_doubles - actual_worker_doubles, sizeof(double));
+        saturating_mul(plan_scratch_doubles - actual_scratch_doubles, sizeof(double));
     return saturating_add(peak, delta_bytes);
 }
 
