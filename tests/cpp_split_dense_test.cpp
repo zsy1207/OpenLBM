@@ -251,6 +251,126 @@ void test_singular() {
               b[i]);
 }
 
+template <typename R> void test_gemm_case(int rows, int cols, int inner, R sign, int row_off) {
+    using C = std::complex<double>;
+    const int total_rows = rows + row_off;
+    const std::size_t lda = static_cast<std::size_t>(split_ld(std::max(1, total_rows)) + kSplitPad);
+    const std::size_t ldb = static_cast<std::size_t>(split_ld(std::max(1, inner)) + kSplitPad);
+    const std::size_t ldc = static_cast<std::size_t>(split_ld(std::max(1, total_rows)) + kSplitPad);
+    const std::size_t c_cols = static_cast<std::size_t>(std::max(1, cols));
+    const std::size_t a_cols = static_cast<std::size_t>(std::max(1, inner));
+
+    std::mt19937 gen(static_cast<unsigned>(rows * 1009 + cols * 97 + inner * 13 +
+                                           (sign < R(0) ? 7 : 3) + row_off * 31));
+    std::normal_distribution<double> normal;
+
+    std::vector<R> a(2 * lda * a_cols, R(0));
+    std::vector<R> b(2 * ldb * c_cols, R(0));
+    std::vector<R> c(2 * ldc * c_cols, R(0));
+    std::vector<C> ref(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols),
+                       C(0.0, 0.0));
+
+    for (int k = 0; k < inner; ++k) {
+        for (int i = 0; i < rows; ++i) {
+            const std::size_t ri = static_cast<std::size_t>(row_off + i);
+            a[2 * static_cast<std::size_t>(k) * lda + ri] = static_cast<R>(normal(gen));
+            a[(2 * static_cast<std::size_t>(k) + 1) * lda + ri] = static_cast<R>(normal(gen));
+        }
+    }
+    for (int j = 0; j < cols; ++j) {
+        for (int k = 0; k < inner; ++k) {
+            b[2 * static_cast<std::size_t>(j) * ldb + static_cast<std::size_t>(k)] =
+                static_cast<R>(normal(gen));
+            b[(2 * static_cast<std::size_t>(j) + 1) * ldb + static_cast<std::size_t>(k)] =
+                static_cast<R>(normal(gen));
+        }
+    }
+    // Seed active rows of C with non-zero initial values and guard rows outside [row_off,
+    // row_off + rows) with a sentinel (and zero padding rows) to prove no out-of-bounds writes.
+    const R sentinel = R(37.25);
+    for (int j = 0; j < cols; ++j) {
+        for (std::size_t i = 0; i < ldc; ++i) {
+            const int ii = static_cast<int>(i);
+            if (ii >= row_off && ii < row_off + rows) {
+                const R re = static_cast<R>(normal(gen));
+                const R im = static_cast<R>(normal(gen));
+                c[2 * static_cast<std::size_t>(j) * ldc + i] = re;
+                c[(2 * static_cast<std::size_t>(j) + 1) * ldc + i] = im;
+                ref[static_cast<std::size_t>(j) * static_cast<std::size_t>(rows) +
+                    static_cast<std::size_t>(ii - row_off)] = C(re, im);
+            } else if (ii >= row_off + rows && ii < split_ld(std::max(1, total_rows))) {
+                c[2 * static_cast<std::size_t>(j) * ldc + i] = R(0);
+                c[(2 * static_cast<std::size_t>(j) + 1) * ldc + i] = R(0);
+            } else {
+                c[2 * static_cast<std::size_t>(j) * ldc + i] = sentinel;
+                c[(2 * static_cast<std::size_t>(j) + 1) * ldc + i] = -sentinel;
+            }
+        }
+    }
+
+    split_gemm(rows, cols, inner, a.data() + row_off, lda, b.data(), ldb, c.data() + row_off, ldc,
+               sign);
+
+    double err2 = 0.0;
+    double ref2 = 0.0;
+    double pad_max = 0.0;
+    double sentinel_err = 0.0;
+    for (int j = 0; j < cols; ++j) {
+        for (int i = 0; i < rows; ++i) {
+            C expected = ref[static_cast<std::size_t>(j) * static_cast<std::size_t>(rows) +
+                             static_cast<std::size_t>(i)];
+            const std::size_t ri = static_cast<std::size_t>(row_off + i);
+            for (int k = 0; k < inner; ++k) {
+                const C av(a[2 * static_cast<std::size_t>(k) * lda + ri],
+                           a[(2 * static_cast<std::size_t>(k) + 1) * lda + ri]);
+                const C bv(
+                    b[2 * static_cast<std::size_t>(j) * ldb + static_cast<std::size_t>(k)],
+                    b[(2 * static_cast<std::size_t>(j) + 1) * ldb + static_cast<std::size_t>(k)]);
+                expected += static_cast<double>(sign) * av * bv;
+            }
+            const C got(c[2 * static_cast<std::size_t>(j) * ldc + ri],
+                        c[(2 * static_cast<std::size_t>(j) + 1) * ldc + ri]);
+            err2 += std::norm(got - expected);
+            ref2 += std::norm(expected);
+        }
+        for (std::size_t i = 0; i < ldc; ++i) {
+            const int ii = static_cast<int>(i);
+            const R gr = c[2 * static_cast<std::size_t>(j) * ldc + i];
+            const R gi = c[(2 * static_cast<std::size_t>(j) + 1) * ldc + i];
+            if (ii >= row_off + rows && ii < split_ld(std::max(1, total_rows))) {
+                pad_max = std::max(pad_max, std::abs(C(gr, gi)));
+            } else if (ii < row_off || ii >= split_ld(std::max(1, total_rows))) {
+                sentinel_err =
+                    std::max(sentinel_err, std::max(std::abs(static_cast<double>(gr - sentinel)),
+                                                    std::abs(static_cast<double>(gi + sentinel))));
+            }
+        }
+    }
+    const double rel = (ref2 > 0.0) ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+    const double tol =
+        64.0 * std::max(1, inner) * static_cast<double>(std::numeric_limits<R>::epsilon());
+    check(rel < tol, "split_gemm accuracy", rows * 1000 + cols, rel);
+    check(pad_max == 0.0, "split_gemm zero padding rows", rows * 1000 + cols, pad_max);
+    check(sentinel_err == 0.0, "split_gemm sentinel rows untouched", rows * 1000 + cols,
+          sentinel_err);
+}
+
+template <typename R> void test_gemm_suite() {
+    const struct Shape {
+        int rows, cols, inner;
+    } shapes[] = {
+        {1, 1, 1}, {3, 5, 7}, {7, 4, 1},    {8, 6, 33},    {13, 9, 31},   {17, 7, 0},
+        {0, 5, 5}, {5, 0, 5}, {32, 12, 32}, {135, 11, 40}, {131, 15, 65},
+    };
+    for (const auto& s : shapes) {
+        test_gemm_case<R>(s.rows, s.cols, s.inner, R(1), 0);
+        test_gemm_case<R>(s.rows, s.cols, s.inner, R(-1), 0);
+    }
+    // Unaligned row offset (non-multiple of 4/8) to verify unaligned SIMD loads/stores
+    test_gemm_case<R>(19, 9, 35, R(1), 1);
+    test_gemm_case<R>(19, 9, 35, R(-1), 3);
+}
+
 } // namespace
 
 int main() {
@@ -259,6 +379,8 @@ int main() {
         test_size<double>(n);
     }
     test_fp16_roundtrip_and_scaling();
+    test_gemm_suite<float>();
+    test_gemm_suite<double>();
     test_singular();
     if (g_failures != 0) return 1;
     std::cout << "All split-complex dense tests passed.\n";

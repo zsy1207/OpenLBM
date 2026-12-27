@@ -1248,3 +1248,214 @@ def test_cmake_native_arch_unroll_jam_scoped_to_gnu_x86_64(tmp_path: Path):
     ]
     assert len(arm64_solver) == 1
     assert "-mcpu=native" in arm64_solver[0]
+
+
+_ZONAL_CUTOFF_WORKER = r"""
+import json
+import numpy as np
+import openlbm
+
+def make_model(num_threads: int = 4):
+    model = openlbm.DryLBM(truncation=21, nlev=5, num_threads=num_threads)
+    lat = np.deg2rad(model.lat)
+    lon = np.deg2rad(model.lon)
+    sigma = model.sigma
+    nlev, nlat, nlon = len(sigma), len(lat), len(lon)
+    u = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    v = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    T = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    ps = np.full((nlat, nlon), 100000.0, dtype=np.float64)
+    for k, s in enumerate(sigma):
+        vert = np.sin(np.pi * s)
+        for j, phi in enumerate(lat):
+            u[k, j, :] = 25.0 * vert * (np.sin(2.0 * phi) ** 2)
+            T[k, j, :] = 260.0 - 15.0 * (np.sin(phi) ** 2)
+    model.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+    forcing = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    for k, s in enumerate(sigma):
+        vert = np.sin(np.pi * s)
+        for j, phi in enumerate(lat):
+            lat_part = np.exp(-((phi / np.deg2rad(15.0)) ** 2))
+            for i, lam in enumerate(lon):
+                lon_part = np.exp(-(((lam - np.pi) / np.deg2rad(30.0)) ** 2))
+                forcing[k, j, i] = 1e-5 * vert * lat_part * lon_part
+    return model, forcing
+
+model, forcing = make_model(num_threads=4)
+# Exercise full cutoff (n_schur = T), low-budget cutoff change (finish_cutoff_change),
+# and restore back to full cutoff on 4 threads.
+model._check(model._core.set_precond_max_bytes(model._handle, 64 << 20))
+r_full = model.solve_steady(
+    forcing_T=forcing, solver="gmres", tol=1e-10, max_iter=200, restart=40,
+)
+model._check(model._core.set_precond_max_bytes(model._handle, 2 << 20))
+r_low = model.solve_steady(
+    forcing_T=forcing, solver="gmres", tol=1e-10, max_iter=200, restart=40,
+)
+model._check(model._core.set_precond_max_bytes(model._handle, 64 << 20))
+r_restored = model.solve_steady(
+    forcing_T=forcing, solver="gmres", tol=1e-10, max_iter=200, restart=40,
+)
+out = {
+    "full_converged": bool(r_full["info"].converged),
+    "low_converged": bool(r_low["info"].converged),
+    "restored_converged": bool(r_restored["info"].converged),
+    "full_T": r_full["T"].ravel().tolist(),
+    "low_T": r_low["T"].ravel().tolist(),
+    "restored_T": r_restored["T"].ravel().tolist(),
+}
+print(json.dumps(out))
+"""
+
+
+def test_zonal_build_parity_and_cutoff_transitions():
+    """Multi-threaded ZonalPreconditioner builds and cutoff transitions must agree across ISAs."""
+
+    def _run(simd: str, schur_cutoff: str | None = None) -> dict:
+        env = os.environ.copy()
+        env["OPENLBM_SIMD"] = simd
+        if schur_cutoff is None:
+            env.pop("OPENLBM_SCHUR_CUTOFF", None)
+        else:
+            env["OPENLBM_SCHUR_CUTOFF"] = schur_cutoff
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{_PYTHON_DIR}{os.pathsep}{existing}" if existing else _PYTHON_DIR
+        proc = subprocess.run(
+            [sys.executable, "-c", _ZONAL_CUTOFF_WORKER],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # Exercise both default (n_schur = T) with cutoff transitions and n_schur = 0 (zero pool slots).
+    for cutoff_env in (None, "0", "1", "21"):
+        res_auto = _run("auto", cutoff_env)
+        res_sse2 = _run("sse2", cutoff_env)
+        for key in ("full_converged", "low_converged", "restored_converged"):
+            assert res_auto[key], f"auto failed to converge for cutoff={cutoff_env} ({key})"
+            assert res_sse2[key], f"sse2 failed to converge for cutoff={cutoff_env} ({key})"
+        for key in ("full_T", "low_T", "restored_T"):
+            a = np.asarray(res_auto[key], dtype=np.float64)
+            b = np.asarray(res_sse2[key], dtype=np.float64)
+            rel_l2 = float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
+            assert rel_l2 < 1e-9, (
+                f"cutoff={cutoff_env} {key} auto vs sse2 rel_l2={rel_l2:.3e} >= 1e-9"
+            )
+        # Restoring back to full budget must match initial full-budget solve tightly.
+        a_init = np.asarray(res_auto["full_T"], dtype=np.float64)
+        a_rest = np.asarray(res_auto["restored_T"], dtype=np.float64)
+        rel_rest = float(np.linalg.norm(a_init - a_rest) / max(np.linalg.norm(a_init), 1e-30))
+        assert rel_rest < 1e-10, f"cutoff={cutoff_env} restored solve drifted: {rel_rest:.3e}"
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Linux /proc/self/status VmHWM isolated peak-memory regression check",
+)
+def test_zonal_build_pooled_dense_scratch_bounds_peak_memory():
+    """Paired isolated peak-memory regression: 4-thread build must share the 2-slot dense pool.
+
+    Comparing VmHWM deltas strictly across solve_steady_spec() in isolated 1-, 2-, and 4-thread
+    subprocesses cancels Python/NumPy/allocator startup and retained-table differences. With the
+    2-slot tiered dense scratch pool:
+      - 4t vs 2t adds only 2 non-dense per-worker BuildScratch buffers (~4 MiB) and 0 extra FP64
+        dense buffers (unpooled would add 2 * ~11.9 MiB = ~24 MiB -> ~28 MiB total).
+      - 4t vs 1t adds only 1 tiered dense slot (~11.4 MiB) + 3 non-dense BuildScratch (~6.5 MiB)
+        = ~18 MiB (unpooled would add 3 * ~11.9 MiB = ~36 MiB -> ~42 MiB total).
+      - Retained native handle memory_bytes delta stays unchanged across thread counts aside from
+        small per-worker spectral scratch (< 1 MiB).
+    """
+    worker = r"""
+import json
+import sys
+import numpy as np
+import openlbm
+
+num_threads = int(sys.argv[1])
+
+def read_hwm_mib() -> float:
+    with open("/proc/self/status", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("VmHWM:"):
+                return int(line.split(":", 1)[1].strip().split()[0]) / 1024.0
+    raise RuntimeError("VmHWM not found in /proc/self/status")
+
+with openlbm.DryLBM(truncation=42, nlev=20, num_threads=num_threads) as model:
+    lat = np.deg2rad(model.lat)
+    sigma = model.sigma
+    nlev, nlat, nlon = len(sigma), len(lat), len(model.lon)
+    u = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    v = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    T = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    ps = np.full((nlat, nlon), 100000.0, dtype=np.float64)
+    for k, s in enumerate(sigma):
+        vert = np.sin(np.pi * s)
+        for j, phi in enumerate(lat):
+            u[k, j, :] = 25.0 * vert * (np.sin(2.0 * phi) ** 2)
+            T[k, j, :] = 260.0 - 15.0 * (np.sin(phi) ** 2)
+    model.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+    f = np.zeros(model.state_size, dtype=np.float64)
+    f[2 * model.nlev * model.nmodes + 5] = 1e-6
+
+    hwm_before = read_hwm_mib()
+    mem_before = model.memory_bytes
+    model.solve_steady_spec(f, solver="gmres", tol=1e-2, max_iter=1, restart=1)
+    hwm_after = read_hwm_mib()
+    mem_after = model.memory_bytes
+
+print(
+    json.dumps(
+        {
+            "hwm_delta_mib": hwm_after - hwm_before,
+            "mem_delta_mib": (mem_after - mem_before) / (1024.0 * 1024.0),
+        }
+    )
+)
+"""
+
+    def _measure(simd: str, num_threads: int) -> dict[str, float]:
+        env = os.environ.copy()
+        env["OPENLBM_SIMD"] = simd
+        env.pop("OPENLBM_SCHUR_CUTOFF", None)
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{_PYTHON_DIR}{os.pathsep}{existing}" if existing else _PYTHON_DIR
+        proc = subprocess.run(
+            [sys.executable, "-c", worker, str(num_threads)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    for simd in ("auto", "sse2"):
+        m1 = _measure(simd, 1)
+        m2 = _measure(simd, 2)
+        m4 = _measure(simd, 4)
+
+        # Retained native memory must match across thread counts (only small worker scratch differs).
+        assert abs(m4["mem_delta_mib"] - m1["mem_delta_mib"]) < 1.0, (
+            f"simd={simd}: retained memory_bytes delta drifted between 1t and 4t: "
+            f"1t={m1['mem_delta_mib']:.2f} MiB, 4t={m4['mem_delta_mib']:.2f} MiB"
+        )
+        assert abs(m4["mem_delta_mib"] - m2["mem_delta_mib"]) < 1.0, (
+            f"simd={simd}: retained memory_bytes delta drifted between 2t and 4t: "
+            f"2t={m2['mem_delta_mib']:.2f} MiB, 4t={m4['mem_delta_mib']:.2f} MiB"
+        )
+
+        # 4t vs 2t must NOT add per-thread FP64 dense buffers (~4.2 MiB actual vs ~28 MiB unpooled).
+        delta_4_vs_2 = m4["hwm_delta_mib"] - m2["hwm_delta_mib"]
+        assert delta_4_vs_2 < 14.0, (
+            f"simd={simd}: 4t vs 2t isolated VmHWM delta={delta_4_vs_2:.2f} MiB >= 14.0 MiB "
+            f"(2t={m2['hwm_delta_mib']:.2f}, 4t={m4['hwm_delta_mib']:.2f})"
+        )
+
+        # 4t vs 1t must stay bounded by 1 extra tiered dense slot + 3 worker scratches
+        # (~18 MiB actual vs ~42 MiB unpooled).
+        delta_4_vs_1 = m4["hwm_delta_mib"] - m1["hwm_delta_mib"]
+        assert delta_4_vs_1 < 28.0, (
+            f"simd={simd}: 4t vs 1t isolated VmHWM delta={delta_4_vs_1:.2f} MiB >= 28.0 MiB "
+            f"(1t={m1['hwm_delta_mib']:.2f}, 4t={m4['hwm_delta_mib']:.2f})"
+        )

@@ -942,5 +942,15 @@ else()
                 "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include"
                 "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src"
         )
+        _openlbm_add_cpp_test(
+            cpp_dense_scratch_pool_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_dense_scratch_pool_test.cpp"
+            INCLUDE_DIRS
+                "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src"
+        )
+        if(TARGET cpp_dense_scratch_pool_test)
+            target_link_libraries(cpp_dense_scratch_pool_test PRIVATE Threads::Threads)
+        endif()
     endif()
 endif()

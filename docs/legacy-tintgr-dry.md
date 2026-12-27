@@ -90,7 +90,7 @@ with DryLBM(
     heating = 1e-5 * model.sigma[:, None, None] * np.cos(phi)**2 * np.cos(2*lam)
     f = model.state_grid_to_spec(T=heating)
     historical = LegacyTintgrDry(
-        model, delta=1200, f_spec=f,
+        model, dt=1200, f_spec=f,
         historic_ke=True,
         vor_tau_days=1000.0,
         div_tau_days=1000.0,
@@ -99,6 +99,7 @@ with DryLBM(
     first = next(historical.days(total_days=1))
     assert first.sample_count == 71
     assert first.duration_seconds == 85200
+    assert first.ps.shape == (model.nlat, model.nlon)  # canonical Pa alias for ps_Pa
     # Safely continue from BOTH time levels and prior physical pressure.
     saved = historical.checkpoint(first.terminal_history)
     resumed = historical.restore(saved)
@@ -106,6 +107,13 @@ with DryLBM(
     assert second.sample_count == 72
     assert second.duration_seconds == 86400
 ```
+
+*(Post-`0.2.0`, `main`)*: `dt`, `f_spec`, and `history` are the canonical parameter
+names (`delta` and `state` remain accepted as backward-compatible aliases emitting
+`DeprecationWarning`). `LegacyDryDay` exposes canonical `.ps` (and `.to_grid_dict()`
+returning `{'u', 'v', 'T', 'ps'}`) alongside `.ps_Pa`; across the legacy AIM
+grid-response mappings (`LegacyAIMDry.grid_response`), `'ps'` is canonical and
+`'ps_Pa'` is deprecated.
 
 The forcing is copied, must be constant in time and use real packed dry
 state ordering and physical model tendency units: vorticity/divergence
