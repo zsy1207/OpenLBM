@@ -10,17 +10,25 @@ OpenLBM applies its linear operator without assembling a dense matrix. It provid
 
 ## Installation
 
-Portable `py3-none` binary wheels for Linux (`manylinux_2_28_x86_64`) and 64-bit Windows (`win_amd64`) are published on [GitHub Release `v0.2.0`](https://github.com/zsy1207/OpenLBM/releases/tag/v0.2.0) for Python 3.10+ with **no C++ compiler required**. Runtime dependencies (`numpy`, `netCDF4`, `xarray`, and `eccodes`) install automatically by default:
+Install OpenLBM from PyPI (Python 3.10+):
 
 ```bash
-# Linux (x86_64) — install the v0.2.0 binary wheel directly
-python3 -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2.0/openlbm-0.2.0-py3-none-manylinux_2_28_x86_64.whl
-
-# Windows (64-bit) — install the v0.2.0 binary wheel directly
-python -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2.0/openlbm-0.2.0-py3-none-win_amd64.whl
+python -m pip install openlbm
 
 # Verify installation
 openlbm info -T 7 -L 5
+```
+
+Prebuilt `py3-none` binary wheels cover Linux (`manylinux_2_28_x86_64`) and 64-bit Windows (`win_amd64`) with **no C++ compiler required**, and install runtime dependencies (`numpy`, `netCDF4`, `xarray`, and `eccodes`) automatically. On macOS and Linux `aarch64`, `pip` builds from the source distribution using a C++20 compiler and CMake.
+
+If you prefer installing a release wheel directly from [GitHub Release `v0.2.0`](https://github.com/zsy1207/OpenLBM/releases/tag/v0.2.0):
+
+```bash
+# Linux (x86_64)
+python3 -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2.0/openlbm-0.2.0-py3-none-manylinux_2_28_x86_64.whl
+
+# Windows (64-bit)
+python -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2.0/openlbm-0.2.0-py3-none-win_amd64.whl
 ```
 
 For editable development from a local checkout (adding test, lint, and formatting tools):
@@ -106,10 +114,8 @@ If integration produces a non-finite state, residual, or output field, `openlbm 
 
 ### Residual Norms, Migration & Stored Metadata
 
-- **New Python & CLI default (`energy_scaled`)**: Changed from v0.1's unscaled Euclidean 2-norm, `DryLBM.solve_steady`, `DryLBM.solve_steady_spec`, and `openlbm solve` now default to `residual_norm="energy_scaled"` (`ResidualNorm.ENERGY_SCALED`). Convergence against `--tol`/`tol` is gated on the orientation-independent physical energy-scaled residual $\|D_L(L x + f)\|_2 / \|D_L f\|_2$ (balancing vorticity/divergence, temperature, and surface-pressure equations in dimensionless energy units, with $c_{\text{ref}} = \sqrt{R\,T_{\text{ref}}(\sigma_{\max})}$ evaluated at the lowest / largest-$\sigma$ model level). Both physical (`L(x) + f`) and gauge-pinned (`L_pinned(x) + f`) residuals are scaled consistently in the selected norm, while `converged` requires the physical residual to satisfy `tol`.
-- **Migrating from v0.1 unscaled tolerances**: Callers whose existing scripts or tolerance checks expect the legacy raw Euclidean 2-norm $\|L x + f\|_2 / \|f\|_2 \le \text{tol}$ can opt in explicitly via `residual_norm="unscaled"` (or `ResidualNorm.UNSCALED`) in Python or `--residual-norm unscaled` on `openlbm solve`.
-- **C ABI & older native-library compatibility**: The legacy v0.1 C entry points (`openlbm_solve_steady_{spec,grid}`) and PR #33 extended entry points (`openlbm_solve_steady_{spec,grid}_ex`) preserve the unscaled Euclidean 2-norm `tol` contract (`OPENLBM_NORM_UNSCALED`). C callers select the physically balanced norm via `openlbm_solve_steady_spec_with_norm` and `openlbm_solve_steady_grid_with_norm` with `OPENLBM_NORM_ENERGY_SCALED` (or `OPENLBM_NORM_UNSCALED`). In Python, `OpenLBMLib` feature-detects these symbols: against an older native library lacking `*_with_norm`, `residual_norm="unscaled"` continues to work (with `None` for unavailable diagnostics), whereas `residual_norm="energy_scaled"` (including the default) raises `NotImplementedError` rather than silently misreporting a norm.
-- **Stored residual metadata**: Steady solves populate `SolveInfo` and NetCDF4/xarray global attributes with `residual_norm` (`"energy_scaled"` or `"unscaled"`), the active-norm `rel_residual`, `abs_residual`, `pinned_converged`, `pinned_rel_residual`, and `pinned_abs_residual`, plus `scaled_rel_residual`, `scaled_abs_residual`, `unscaled_rel_residual`, `unscaled_abs_residual`, and per-equation energy-scaled residuals (`{vor,div,T,pi}_{rel,abs}_residual`). Time integration (`integrate`, `integrate_spec`) reports the raw Euclidean 2-norm trailing tendency residual $\|L x + f\|_2$ (or $\|L x\|_2$ when unforced / `f_spec=None`).
+Steady solves in Python and `openlbm solve` now default to `residual_norm="energy_scaled"` (pass `residual_norm="unscaled"` / `--residual-norm unscaled` for legacy v0.1 Euclidean 2-norm tolerances) and record full scaled, unscaled, and per-equation residual metadata.
+See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#residual-norms--stored-metadata) for Python/CLI migration and metadata details, and [Building from source — C ABI, C++ API & Versioning Policy](docs/building-from-source.md#c-abi-c-api--versioning-policy) for C entry-point compatibility.
 
 ## Core I/O
 
@@ -140,25 +146,13 @@ with DryLBM.from_grib("basic_state.grib2", vertical_scheme=VerticalScheme.SIMMON
 
 ### Variable Naming, CF Metadata & Forcing Migration
 
-- **Basic-state variables** (`DryLBM.from_netcdf`, `from_grib`, `from_xarray`): canonical names `u`, `v`, `T`, `ps`, common CF-1.8/reanalysis aliases (e.g. `u_wind`, `eastward_wind`, `air_temperature`, `ta`, `surface_air_pressure`), or matching CF `standard_name` attributes. Grid-relative CF wind components (`x_wind`, `y_wind`) are rejected rather than mapped unconditionally to geographic `u`/`v`; rotate them to geographic `eastward_wind`/`northward_wind` and regrid onto a regular geographic lat/lon grid first. Unrecognized files raise `ValueError` unless `allow_empty=True`.
-- **Forcing variables** (`DryLBM.read_forcing`, `openlbm solve`, `openlbm integrate`): canonical tendency names `forcing_vor` (`s-2`), `forcing_div` (`s-2`), `forcing_T` (`K s-1`), `forcing_ps` (`Pa s-1`), explicit tendency/heating aliases (e.g. `heating`, `diabatic_heating`, `heating_rate`, `vorticity_forcing`, `divergence_tendency`), or matching CF-1.8 tendency `standard_name` attributes (`tendency_of_*`). The global means of `forcing_vor` and `forcing_div` are removed, because no wind tendency has one; a noticeable mean triggers a `UserWarning`. In GRIB2 the forcing fields use local parameter numbers (192 and above), which are recognized only in files written by OpenLBM (originating centre 98); other centres use the same numbers for other quantities. A GRIB file with different messages for the same field and level (several dates, steps or members) is refused; select one first.
-- **Ambiguous aliases (`q`, `Q`, `q1`)**: Because `q` commonly denotes specific humidity (`kg kg-1`) in reanalysis datasets and attributes are frequently stripped in processing, metadata-free `q`/`Q`/`q1` variables are **not** implicitly treated as `forcing_T`. They resolve to `forcing_T` only when accompanied by unambiguous CF temperature-tendency `standard_name` and/or SI tendency `units` (`K s-1`, `K/s`, etc.).
-- **Migrating legacy bare forcing files (`T`, `vor`, `div`, `ps`)**: Earlier versions of `DryLBM.read_forcing()` fell back to bare `T`, `vor`, `div`, and `ps` variables. Bare state names without tendency metadata are now rejected to prevent accidental ingestion of atmospheric state files as forcings. Migrate legacy forcing files by renaming variables to `forcing_T`, `forcing_vor`, `forcing_div`, and `forcing_ps` (for example with `ncrename -v T,forcing_T forcing.nc` or `ds.rename({"T": "forcing_T"})`), or by attaching explicit CF-1.8 tendency `standard_name` and SI tendency `units` (`K s-1`, `s-2`, `Pa s-1`).
-- **Units**: The model reads SI units only (`m s-1`, `K`, `Pa`, `s-2`, `K s-1`, `Pa s-1`); a variable without `units` is taken to be in these units. If a variable for one of the roles above has other units and no other variable fills the role, loading raises `ValueError`. With `allow_empty=True` the variable is ignored with a warning. `openlbm convert` rewrites common units (`degC`, `hPa`, `km h-1`, `K day-1`, ...) to SI, values included. It takes `degC` as an absolute temperature unless `units_metadata` or `cell_methods` mark a difference or spread. NetCDF output keeps the values and `units` of everything else; GRIB2 output is refused if a known parameter has units or a `standard_name` that do not fit it.
-- **Vertical levels**: `write_netcdf`, `write_grib` and `openlbm convert` need the sigma levels of 3D fields and raise an error if they are missing. `openlbm convert` also refuses pressure, hybrid and other non-sigma levels; interpolate such data to sigma levels first. Variables unknown to the model, such as soil temperature, are left out with a warning if they are not on the sigma levels of the model fields. A 3D field on another dimension than the sigma coordinate of its file is refused as well. Loading 3D fields from a file without a sigma coordinate gives a warning and assumes the model order, surface first.
+Basic-state loaders accept canonical names (`u`, `v`, `T`, `ps`) and CF-1.8 geographic aliases, while forcing loaders require explicit tendency names (`forcing_vor`, `forcing_div`, `forcing_T`, `forcing_ps`), tendency aliases, or CF tendency metadata in SI units on sigma levels.
+See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#variable-naming-cf-metadata--forcing-migration) for legacy bare forcing migration, ambiguous `q`/`Q`/`q1` rules, unit conversion, and vertical-level validation.
 
 ### Vertical Discretization, Legacy Files & GRIB2 Compatibility
 
-- **Fresh-model default change**: Newly constructed `DryLBM(...)` models (and the versioned C API `openlbm_default_config_v2` / `openlbm_create_v2`) default to `VerticalScheme.SIMMONS_BURRIDGE` (Simmons & Burridge 1981 Eq. 3.11) using the exact CCSR/NIES L20 half-level interfaces when `nlev == 20`. Pass `vertical_scheme=VerticalScheme.LEGACY_MIDPOINT` to reproduce v0.1 arithmetic-midpoint results. The v0.1 C ABI (`OpenLBMConfig`, `openlbm_default_config`, `openlbm_create`) remains binary- and behavior-compatible with v0.1 legacy midpoint.
-- **Optional AS vertical physics**: `vertical_scheme=VerticalScheme.ARAKAWA_SUAREZ` selects Exner-coordinate hydrostatic and thermodynamic differences with a historical centered top internal temperature face. Supply the actual full/half sigma arrays for historical comparisons. This is an opt-in dry linear physical scheme, not a replacement for the default or a complete reproduction of historical time stepping, diffusion, moisture or nonlinear terms. See [the equations](docs/equations.md).
-- **NetCDF4 & xarray round-trips**: `model.to_netcdf()` and `model.to_xarray()` persist both `sigma_half` and `vertical_scheme`, so `DryLBM.from_netcdf()` and `DryLBM.from_xarray()` restore the exact vertical discretization automatically. Legacy v0.1 NetCDF files (or datasets without a `vertical_scheme` attribute) default to `VerticalScheme.LEGACY_MIDPOINT` on reload so existing files are not silently reinterpreted; pass `vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE` explicitly to migrate them.
-- **GRIB2 export & explicit import**: GRIB2 stores full-level `sigma` values only (not `vertical_scheme` or `sigma_half`). `model.to_grib()` emits a `UserWarning` when exporting models with a non-legacy vertical scheme or non-midpoint `sigma_half` interfaces, and `DryLBM.from_grib()` defaults to `VerticalScheme.LEGACY_MIDPOINT` with arithmetic-midpoint interfaces. Pass `vertical_scheme=...` (and `sigma_half=...` for custom interfaces) explicitly to `DryLBM.from_grib()`, or use NetCDF4 / xarray for lossless vertical-grid round-trips.
-- **C ABI & migration decision**:
-  - **v0.1 (`OpenLBMConfig`, `openlbm_default_config`, `openlbm_create`)** is frozen at its 128-byte LP64 layout and v0.1 semantics (legacy midpoint vertical discretization, linear grids allowed) so existing C/C++ consumers compiled against v0.1 headers continue to work without recompilation or silent physics changes.
-  - **v2 (`OpenLBMConfigV2`, `openlbm_default_config_v2`, `openlbm_create_v2`, `OPENLBM_CONFIG_V2_ABI_VERSION == 2`)** uses a single unified, prefix-sized, append-only layout coordinated across vertical discretization (`sigma_half`, `vertical_scheme`), the reserved deprecated no-op slot `allow_aliased_grid` (accepts `0` or `1` with no runtime effect; linear grid bounds remain active and callers can check quadratic dealiasing via `openlbm_is_grid_quadratic()`), and momentum hyper-diffusion (`hdiff_momentum_mode`). Callers pass `sizeof(*cfg)` to `openlbm_default_config_v2`; omitted trailing fields take their V2 defaults, and future fields may only be appended at the end with `0` as default (unknown non-zero trailing bytes are rejected). New C/C++ callers should migrate to `openlbm_default_config_v2` / `openlbm_create_v2`.
-  - **Python loader feature detection**: `OpenLBMLib` feature-detects `openlbm_default_config_v2`, `openlbm_create_v2`, and `openlbm_get_vertical_grid` at load time (`has_config_v2`, `has_vertical_grid`). Against an older v0.1 shared library, `DryLBM(..., vertical_scheme=VerticalScheme.LEGACY_MIDPOINT)` falls back cleanly to `openlbm_create`, while V2-only requests (SB, AS, or custom `sigma_half`) raise an explicit `RuntimeError`.
-  - See [Building from source — C ABI, C++ API & Versioning Policy](docs/building-from-source.md#c-abi-c-api--versioning-policy) for the full C++ header rebuild and versioning policy.
-- **Optional historical horizontal momentum diffusion**: `hdiff_momentum_mode="historical_shifted"` retains the scalar truncation normalization while subtracting the solid-body rotation eigenvalue from the momentum numerator. The modern `"shifted"` default and v0.1 `"legacy"` mode are unchanged. NetCDF4/xarray preserve the selector; GRIB2 requires explicit import settings. See [the equations](docs/equations.md).
+New `DryLBM(...)` models default to `VerticalScheme.SIMMONS_BURRIDGE` (with optional `LEGACY_MIDPOINT` and `ARAKAWA_SUAREZ` schemes); NetCDF4/xarray round-trip `sigma_half`, `vertical_scheme`, and `hdiff_momentum_mode` automatically, while legacy files and GRIB2 default to `LEGACY_MIDPOINT` unless specified.
+See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#vertical-discretization-legacy-files--grib2-compatibility) for I/O compatibility and [Building from source — C ABI, C++ API & Versioning Policy](docs/building-from-source.md#c-abi-c-api--versioning-policy) for C ABI v1/v2 layout and feature detection.
 
 ## Documentation Index
 
@@ -180,7 +174,8 @@ with DryLBM.from_grib("basic_state.grib2", vertical_scheme=VerticalScheme.SIMMON
 - [T42L20 reanalysis transient example](examples/reanalysis_transient.py) — Runnable transient integration script for user-supplied native-sigma reanalysis data.
 - [Fu et al. (2024) heating reconstruction example](examples/reconstruct_fu_forcing.py) — Constrained heating candidate digitization script from user-supplied Fig. S8 EPS.
 
-### Building, Verification & Benchmarks
+### Building, Migration, Verification & Benchmarks
+- [Migrating from v0.1 to v0.2](docs/migration-v0.2.md) — Residual-norm defaults, CF metadata and forcing-variable rules, vertical-scheme defaults, and NetCDF4/xarray/GRIB2 compatibility.
 - [Building from source](docs/building-from-source.md) — Linux/Windows source builds, CMake integration, Windows DLL ABI caveats, portable wheel flags, solver memory tables, and C ABI/C++ versioning policy.
 - [Verifying release downloads](docs/release-verification.md) — Linux (bash) and Windows (PowerShell) SHA-256 checksum and SLSA build provenance verification scripts.
 - [Historical benchmark report and projected dense baseline](docs/historical-benchmarks.md) — Superseded benchmark tables, dense baseline projections, OpenMP thread scaling, and I/O throughput measurements.
