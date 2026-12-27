@@ -812,8 +812,13 @@ def _parse_transient_only(value: Any) -> bool:
     return bool(value)
 
 
+def _supports_transient_only_native(core: OpenLBMLib | None = None) -> bool:
+    resolved = get_lib() if core is None else core
+    return bool(resolved.has_config_v2 and getattr(resolved, "has_create_v2_transient", False))
+
+
 def _require_transient_only_native(core: OpenLBMLib) -> None:
-    if not (core.has_config_v2 and getattr(core, "has_create_v2_transient", False)):
+    if not _supports_transient_only_native(core):
         raise NotImplementedError(
             "transient_only requires a native OpenLBM library with openlbm_create_v2_transient; "
             "rebuild or upgrade libopenlbm"
