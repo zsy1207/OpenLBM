@@ -2967,7 +2967,9 @@ def write_netcdf(
         fields in the same dataset).
     """
     if netCDF4 is None:
-        raise ImportError("netCDF4 is required for NetCDF I/O")
+        raise ImportError(
+            "netCDF4 is required for NetCDF I/O; install it with `python -m pip install netCDF4`."
+        )
 
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3521,7 +3523,9 @@ def _nc_attrs(var: Any) -> dict[str, Any]:
 def _open_netcdf_dataset(path: str | Path) -> Iterator[Any]:
     """Open a NetCDF4 file for reading using ``openlbm.io.netCDF4.Dataset``."""
     if netCDF4 is None:
-        raise ImportError("netCDF4 is required for NetCDF I/O")
+        raise ImportError(
+            "netCDF4 is required for NetCDF I/O; install it with `python -m pip install netCDF4`."
+        )
     with netCDF4.Dataset(str(Path(path)), "r") as ds:
         yield ds
 
@@ -3906,7 +3910,10 @@ def to_xarray(
         Explicit canonical CF-1.8 dimension tuples per variable.
     """
     if xr is None:
-        raise ImportError("xarray is required for to_xarray()")
+        raise ImportError(
+            "xarray is required for to_xarray(); install it with "
+            "`python -m pip install 'openlbm[xarray]'` or `python -m pip install xarray`."
+        )
 
     coord_entries, dp_arrays, has_time = _prepare_dataset_write(
         fields,
@@ -4359,8 +4366,8 @@ def _import_eccodes() -> Any:
     except (ImportError, RuntimeError, OSError) as exc:
         raise ImportError(
             "GRIB2 I/O requires the 'eccodes' Python package and its native ecCodes "
-            "library. From the OpenLBM source checkout, run `python -m pip install -e '.[grib]'` "
-            "or install ecCodes separately with `python -m pip install eccodes`."
+            "library; install it with `python -m pip install 'openlbm[grib]'` "
+            "or `python -m pip install eccodes`."
         ) from exc
 
 
