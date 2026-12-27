@@ -53,6 +53,16 @@ with DryLBM(truncation=21, nlev=20) as model:
     )
     info = result["info"]
     assert info.converged and info.rel_residual < 1e-8
+    print(
+        f"Converged in {info.iterations} iters (rel_residual={info.rel_residual:.2e}); "
+        f"max |u|={np.max(np.abs(result['u'])):.2f} m/s, "
+        f"max |T|={np.max(np.abs(result['T'])):.2f} K, "
+        f"max |ps|={np.max(np.abs(result['ps'])):.1f} Pa"
+    )
+
+    # Convert the steady response dict into a labeled xarray.Dataset
+    ds = model.to_xarray(result)
+    print(ds)
 
     # Or integrate transiently in time (10 days at dt = 1800 s)
     transient = model.integrate(
@@ -63,6 +73,18 @@ with DryLBM(truncation=21, nlev=20) as model:
     model.to_netcdf("openlbm_response.nc", result)
     model.to_grib("openlbm_response.grib2", result)
 ```
+
+`DryLBM.solve_steady(...)` returns a dictionary with the grid-space linear response arrays (all `float64` in SI units) and solver diagnostics:
+
+| Key | Description | Shape | SI Units |
+| --- | --- | --- | --- |
+| `u` | Zonal wind perturbation | `(nlev, nlat, nlon)` | `m s-1` |
+| `v` | Meridional wind perturbation | `(nlev, nlat, nlon)` | `m s-1` |
+| `vor` | Relative vorticity perturbation | `(nlev, nlat, nlon)` | `s-1` |
+| `div` | Horizontal divergence perturbation | `(nlev, nlat, nlon)` | `s-1` |
+| `T` | Temperature perturbation | `(nlev, nlat, nlon)` | `K` |
+| `ps` | Surface pressure perturbation | `(nlat, nlon)` | `Pa` |
+| `info` | `SolveInfo` diagnostics (`converged`, `iterations`, `rel_residual`, `abs_residual`, `residual_norm`, …) | scalar metadata | — |
 
 For a model that will only evaluate the dry operator or integrate in time, pass
 `transient_only=True` to `DryLBM(...)`. This explicitly disables every steady solver
@@ -79,8 +101,8 @@ persisted physical state or a total memory limit. Older native libraries raise
 # Show model grid, spectral modes, DOF count, and native memory footprint
 openlbm info -T 42 -L 20
 
-# Generate a synthetic tropical Gill heating file (forcing.nc) and verify steady/transient solves
-python examples/matsuno_gill_quickstart.py --write-forcing forcing.nc
+# Generate synthetic tropical Gill heating (forcing.nc) and basic state (basic_state.nc) using only the installed wheel
+python -c "import numpy as np; from openlbm import DryLBM, write_netcdf; m = DryLBM(21, 20); dlon = ((m.lon - 120.0 + 180.0) % 360.0) - 180.0; fT = (2.0 / 86400.0) * np.sin(np.pi * np.clip(m.sigma, 0.0, 1.0))[:, None, None] * np.exp(-0.5 * (m.lat[:, None] / 10.0) ** 2 - 0.5 * (dlon[None, :] / 25.0) ** 2)[None, :, :]; write_netcdf('forcing.nc', {'forcing_T': fT}, sigma=m.sigma, sigma_half=m.sigma_half, lat=m.lat, lon=m.lon); m.to_netcdf('basic_state.nc'); m.close()"
 
 # Solve steady linear response from NetCDF4 or GRIB2 forcing (and optional --basic-state)
 openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --restart 60
@@ -175,7 +197,7 @@ with DryLBM.from_grib("basic_state.grib2", vertical_scheme=VerticalScheme.SIMMON
 - [Independent nonlinear finite-difference validation](validation/nonlinear_fd/README.md) — Standalone nonlinear reference and exact-commit tangent-linear verification results.
 - [Independent Gaussian harmonic diagnostics for dry-model comparison](validation/legacy_alignment/README.md) — NumPy-only diagnostic suite for strictly dry daily anomaly archives on native Gaussian grids.
 - [Historical LBM comparison: dry-only protocol](examples/legacy_comparison/README.md) — Dry heating-only comparison templates, provenance rules, and a [measured historical dry TINTGR snapshot](examples/legacy_comparison/measured-historical-dry-e0355b10.md).
-- [Matsuno-Gill quickstart example](examples/matsuno_gill_quickstart.py) — Self-contained steady-state and transient experiment using core dependencies only (`numpy`, `openlbm`), with `--write-forcing`, `--write-basic-state`, and `--write-response` outputs for the CLI walkthrough.
+- [Matsuno-Gill quickstart example](examples/matsuno_gill_quickstart.py) — Source-checkout example (not packaged in binary wheels) running a self-contained steady-state and transient experiment with `numpy` and `openlbm`, with optional `--write-forcing`, `--write-basic-state`, and `--write-response` NetCDF4 exports.
 - [Reanalysis basic-state preparation example](examples/prepare_reanalysis_basic_state.py) — Converts pressure-level ERA5/NCEP NetCDF inputs (`u`, `v`, `T`, true surface pressure `ps`, and optional 2 m `T` / 10 m `u`/`v` anchors) onto native OpenLBM sigma and Gaussian grids using only `numpy`, `xarray`, and `openlbm` (supports `--demo`).
 - [T42L20 reanalysis transient example](examples/reanalysis_transient.py) — Runnable transient integration script for user-supplied native-sigma reanalysis data.
 - [Fu et al. (2024) heating reconstruction example](examples/reconstruct_fu_forcing.py) — Constrained heating candidate digitization script from user-supplied Fig. S8 EPS.
