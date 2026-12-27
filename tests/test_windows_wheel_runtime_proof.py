@@ -105,6 +105,11 @@ def _make_case(tmp_path: Path, *, mangled: bool = False, minor: int = 44, patch:
         "isa_isolation": {
             "avx2_section": ".lbmavx2",
             "exec_sections": [".lbmavx2", ".text"],
+            "coverage_status": "complete",
+            "exec_bytes_total": 4096,
+            "exec_bytes_decoded": 4096,
+            "exec_bytes_skipped": 0,
+            "exec_bytes_uncovered": 0,
             "text_instructions": 1200,
             "avx2_instructions": 400,
             "avx2_ymm_instructions": 120,
@@ -212,6 +217,10 @@ def test_cross_family_mismatches_fail_closed(
         ("duplicated-slot", "duplicate IAT slot"),
         ("replaced-in-bounds-slot", "actual native PE IAT/linker does not match proof"),
         ("missing-isa-isolation", "missing PE ISA isolation proof"),
+        ("isa-incomplete-status", "does not confirm complete disassembly coverage"),
+        ("isa-decoded-mismatch", "incomplete decoded byte coverage"),
+        ("isa-skipped-bytes", "skipped disassembly bytes"),
+        ("isa-uncovered-bytes", "uncovered disassembly bytes"),
         ("isa-nonzero-leaks", "PE ISA isolation proof reports baseline leaks"),
         ("isa-audit-mismatch", "actual native PE ISA isolation audit does not match proof"),
     ],
@@ -250,6 +259,14 @@ def test_proof_fails_closed(tmp_path: Path, monkeypatch, problem: str, expected:
         spec["iat"][NATIVE]["imports"]["vcomp140.dll"] = [64]
     elif problem == "missing-isa-isolation":
         del spec["isa_isolation"]
+    elif problem == "isa-incomplete-status":
+        spec["isa_isolation"]["coverage_status"] = "best-effort"
+    elif problem == "isa-decoded-mismatch":
+        spec["isa_isolation"]["exec_bytes_decoded"] = 4095
+    elif problem == "isa-skipped-bytes":
+        spec["isa_isolation"]["exec_bytes_skipped"] = 1
+    elif problem == "isa-uncovered-bytes":
+        spec["isa_isolation"]["exec_bytes_uncovered"] = 1
     elif problem == "isa-nonzero-leaks":
         spec["isa_isolation"]["non_avx2_leaks"] = 1
     elif problem == "isa-audit-mismatch":
@@ -691,6 +708,11 @@ def test_pe_isa_audit_passes_clean_text_and_lbmavx2(monkeypatch):
     assert summary == {
         "avx2_section": ".lbmavx2",
         "exec_sections": [".lbmavx2", ".text"],
+        "coverage_status": "complete",
+        "exec_bytes_total": len(_SSE2_CODE) + len(_AVX2_FMA_CODE),
+        "exec_bytes_decoded": len(_SSE2_CODE) + len(_AVX2_FMA_CODE),
+        "exec_bytes_skipped": 0,
+        "exec_bytes_uncovered": 0,
         "text_instructions": 2,
         "avx2_instructions": 4,
         "avx2_ymm_instructions": 2,
@@ -791,4 +813,68 @@ def test_pe_isa_audit_fails_closed_when_capstone_missing(monkeypatch):
     module = _load()
     monkeypatch.setitem(sys.modules, "capstone", None)
     with pytest.raises(RuntimeError, match="missing pefile or capstone"):
+        module.audit_pe_x86_64_isa_isolation(b"synthetic")
+
+
+@pytest.mark.parametrize(
+    "label,section_name,bad_code",
+    [
+        ("invalid-opcode-in-text", b".text", _SSE2_CODE + bytes.fromhex("06") + b"\xc3"),
+        ("truncated-vex-in-text", b".text", _SSE2_CODE + bytes.fromhex("c4e2")),
+        ("invalid-opcode-in-lbmavx2", b".lbmavx2", _AVX2_FMA_CODE + bytes.fromhex("06")),
+    ],
+)
+def test_pe_isa_audit_rejects_incomplete_disassembly_skipped_bytes(
+    monkeypatch, label: str, section_name: bytes, bad_code: bytes
+):
+    pytest.importorskip("capstone")
+    module = _load()
+    sections = [
+        (b".text", 0x1000, bad_code if section_name == b".text" else _SSE2_CODE, 0x60000020),
+        (
+            b".lbmavx2",
+            0x2000,
+            bad_code if section_name == b".lbmavx2" else _AVX2_FMA_CODE,
+            0x60000020,
+        ),
+    ]
+    _mock_disasm_pe(monkeypatch, sections=sections)
+    with pytest.raises(RuntimeError, match=r"audit inconclusive: incomplete disassembly coverage"):
+        module.audit_pe_x86_64_isa_isolation(b"synthetic")
+
+
+def test_pe_isa_audit_rejects_early_disassembly_stop(monkeypatch):
+    import sys
+    from types import SimpleNamespace as Obj
+
+    module = _load()
+    _mock_disasm_pe(
+        monkeypatch,
+        sections=[
+            (b".text", 0x1000, _SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x2000, _AVX2_FMA_CODE, 0x60000020),
+        ],
+    )
+
+    class _TruncatingCs:
+        def __init__(self, _arch, _mode):
+            self.skipdata = False
+
+        def disasm_lite(self, code: bytes, offset: int):
+            if offset == 0x1000:
+                # Stop after the first instruction, leaving the trailing `ret` uncovered.
+                return [(0x1000, 4, "addpd", "xmm0, xmm1")]
+            return [
+                (0x2000, 4, "vaddpd", "ymm0, ymm0, ymm1"),
+                (0x2004, 5, "vfmadd231pd", "ymm0, ymm1, ymm2"),
+                (0x2009, 3, "vzeroupper", ""),
+                (0x200C, 1, "ret", ""),
+            ]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "capstone",
+        Obj(CS_ARCH_X86=0, CS_MODE_64=0, Cs=_TruncatingCs),
+    )
+    with pytest.raises(RuntimeError, match=r"incomplete disassembly coverage.*uncovered tail"):
         module.audit_pe_x86_64_isa_isolation(b"synthetic")

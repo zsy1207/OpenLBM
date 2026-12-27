@@ -951,6 +951,11 @@ def test_windows_x86_64_disassembly_isa_isolation():
     assert summary["avx2_section"] == ".lbmavx2"
     assert ".text" in summary["exec_sections"]
     assert ".lbmavx2" in summary["exec_sections"]
+    assert summary["coverage_status"] == "complete"
+    assert summary["exec_bytes_total"] > 0
+    assert summary["exec_bytes_decoded"] == summary["exec_bytes_total"]
+    assert summary["exec_bytes_skipped"] == 0
+    assert summary["exec_bytes_uncovered"] == 0
     assert summary["text_instructions"] > 0
     assert summary["avx2_instructions"] > 0
     assert summary["avx2_ymm_instructions"] > 0
@@ -1012,6 +1017,11 @@ def test_windows_cmake_portable_x86_64_elevated_cxxflags(tmp_path: Path):
         built_dll.read_bytes(), require_exact_c_exports=False
     )
     assert summary["avx2_section"] == ".lbmavx2"
+    assert summary["coverage_status"] == "complete"
+    assert summary["exec_bytes_total"] > 0
+    assert summary["exec_bytes_decoded"] == summary["exec_bytes_total"]
+    assert summary["exec_bytes_skipped"] == 0
+    assert summary["exec_bytes_uncovered"] == 0
     assert summary["non_avx2_leaks"] == 0
     assert summary["avx2_ymm_instructions"] > 0
     assert summary["avx2_fma_instructions"] > 0

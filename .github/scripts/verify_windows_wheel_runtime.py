@@ -345,13 +345,34 @@ def audit_pe_x86_64_isa_isolation(
     md.skipdata = True
 
     section_counts: dict[str, tuple[int, int, int, int]] = {}
+    section_coverage: dict[str, tuple[int, int, int, int]] = {}
     leak_samples: list[str] = []
+    skip_samples: list[str] = []
     for sec_name in sorted(exec_sections):
         base_rva, _, raw_bytes = exec_sections[sec_name]
+        end_rva = base_rva + len(raw_bytes)
+        expected_rva = base_rva
         total = ymm = fma = disallowed = 0
+        decoded_bytes = skipped_bytes = uncovered_bytes = 0
         for addr, size, mnem, op_str in md.disasm_lite(raw_bytes, base_rva):
+            require(
+                size > 0 and addr >= expected_rva and addr + size <= end_rva,
+                "x86_64 PE ISA isolation audit inconclusive: non-monotonic or out-of-bounds "
+                f"disassembly in {sec_name}@0x{addr:x} (size={size}, expected>=0x{expected_rva:x}, "
+                f"end=0x{end_rva:x})",
+            )
+            if addr > expected_rva:
+                gap = addr - expected_rva
+                uncovered_bytes += gap
+                if len(skip_samples) < 5:
+                    skip_samples.append(f"{sec_name}@0x{expected_rva:x}: uncovered gap ({gap}B)")
+            expected_rva = addr + size
             if mnem == ".byte":
+                skipped_bytes += size
+                if len(skip_samples) < 5:
+                    skip_samples.append(f"{sec_name}@0x{addr:x}: {mnem} {op_str}".strip())
                 continue
+            decoded_bytes += size
             total += 1
             offset = addr - base_rva
             insn_bytes = raw_bytes[offset : offset + size]
@@ -367,7 +388,18 @@ def audit_pe_x86_64_isa_isolation(
                 disallowed += 1
                 if sec_name != AVX2_SECTION_NAME and len(leak_samples) < 5:
                     leak_samples.append(f"{sec_name}@0x{addr:x}: {mnem} {op_str}".strip())
+        if expected_rva < end_rva:
+            tail = end_rva - expected_rva
+            uncovered_bytes += tail
+            if len(skip_samples) < 5:
+                skip_samples.append(f"{sec_name}@0x{expected_rva:x}: uncovered tail ({tail}B)")
         section_counts[sec_name] = (total, ymm, fma, disallowed)
+        section_coverage[sec_name] = (
+            len(raw_bytes),
+            decoded_bytes,
+            skipped_bytes,
+            uncovered_bytes,
+        )
 
     leaks = {
         sec: counts
@@ -380,6 +412,22 @@ def audit_pe_x86_64_isa_isolation(
         f"{leaks} (samples: {leak_samples})",
     )
 
+    incomplete_coverage = {
+        sec: {
+            "total_bytes": total_bytes,
+            "decoded_bytes": decoded,
+            "skipped_bytes": skipped,
+            "uncovered_bytes": uncovered,
+        }
+        for sec, (total_bytes, decoded, skipped, uncovered) in section_coverage.items()
+        if skipped > 0 or uncovered > 0 or decoded != total_bytes
+    }
+    require(
+        not incomplete_coverage,
+        "x86_64 PE ISA isolation audit inconclusive: incomplete disassembly coverage "
+        f"{incomplete_coverage} (samples: {skip_samples})",
+    )
+
     text_total = section_counts[".text"][0]
     require(text_total > 0, "expected executable instructions in .text")
 
@@ -390,9 +438,19 @@ def audit_pe_x86_64_isa_isolation(
         f"got {section_counts[AVX2_SECTION_NAME]}",
     )
 
+    total_exec_bytes = sum(total_bytes for total_bytes, _, _, _ in section_coverage.values())
+    total_decoded_bytes = sum(decoded for _, decoded, _, _ in section_coverage.values())
+    total_skipped_bytes = sum(skipped for _, _, skipped, _ in section_coverage.values())
+    total_uncovered_bytes = sum(uncovered for _, _, _, uncovered in section_coverage.values())
+
     return {
         "avx2_section": AVX2_SECTION_NAME,
         "exec_sections": sorted(exec_sections),
+        "coverage_status": "complete",
+        "exec_bytes_total": total_exec_bytes,
+        "exec_bytes_decoded": total_decoded_bytes,
+        "exec_bytes_skipped": total_skipped_bytes,
+        "exec_bytes_uncovered": total_uncovered_bytes,
         "text_instructions": text_total,
         "avx2_instructions": avx2_total,
         "avx2_ymm_instructions": avx2_ymm,
@@ -408,6 +466,10 @@ def _validate_isa_isolation_proof(isa_isolation: object) -> dict[str, object]:
         isa_isolation.get("avx2_section") == AVX2_SECTION_NAME,
         "invalid PE ISA isolation avx2_section proof",
     )
+    require(
+        isa_isolation.get("coverage_status") == "complete",
+        "PE ISA isolation proof does not confirm complete disassembly coverage",
+    )
     exec_sections = isa_isolation.get("exec_sections")
     require(
         isinstance(exec_sections, list)
@@ -415,6 +477,26 @@ def _validate_isa_isolation_proof(isa_isolation: object) -> dict[str, object]:
         and ".text" in exec_sections
         and AVX2_SECTION_NAME in exec_sections,
         "invalid PE ISA isolation exec_sections proof",
+    )
+    exec_bytes_total = isa_isolation.get("exec_bytes_total")
+    exec_bytes_decoded = isa_isolation.get("exec_bytes_decoded")
+    exec_bytes_skipped = isa_isolation.get("exec_bytes_skipped")
+    exec_bytes_uncovered = isa_isolation.get("exec_bytes_uncovered")
+    require(
+        type(exec_bytes_total) is int and exec_bytes_total > 0,
+        "invalid PE ISA isolation exec_bytes_total proof",
+    )
+    require(
+        type(exec_bytes_decoded) is int and exec_bytes_decoded == exec_bytes_total,
+        "PE ISA isolation proof reports incomplete decoded byte coverage",
+    )
+    require(
+        type(exec_bytes_skipped) is int and exec_bytes_skipped == 0,
+        "PE ISA isolation proof reports skipped disassembly bytes",
+    )
+    require(
+        type(exec_bytes_uncovered) is int and exec_bytes_uncovered == 0,
+        "PE ISA isolation proof reports uncovered disassembly bytes",
     )
     require(
         type(isa_isolation.get("non_avx2_leaks")) is int and isa_isolation["non_avx2_leaks"] == 0,
