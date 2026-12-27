@@ -945,8 +945,8 @@ int main() {
         using openlbm::detail::kBasisTileSize;
 
         const std::size_t odd_lengths[] = {1, 7, 17, 513, 1029};
-        const int col_counts[] = {0, 1, 2, 3, 5, 7, 11};
-        constexpr int kMaxCols = 11;
+        const int col_counts[] = {0, 1, 2, 3, 5, 7, 11, 12, 15, 24, 60};
+        constexpr int kMaxCols = 60;
 
         for (const std::size_t n : odd_lengths) {
             FloatSlabBasis basis(n, /*requested_slab_cols=*/4, kMaxCols);
@@ -994,6 +994,81 @@ int main() {
                 }
                 openlbm::detail::set_force_baseline_for_testing(false);
 
+                CHECK(rel_l2_diff(out_default, ref) < 1e-13);
+                CHECK(rel_l2_diff(out_baseline, ref) < 1e-13);
+                CHECK(rel_l2_diff(out_default, out_baseline) < 1e-13);
+            }
+        }
+    }
+
+    // Direct coverage of dispatch_update_basis_tile_4way across odd/tile-aligned lengths
+    // and column counts including count >= 12 (where GCC unroll-and-jam previously broke
+    // inner-loop AVX2 vectorization).
+    {
+        using openlbm::detail::alloc_aligned_doubles;
+        using openlbm::detail::dispatch_update_basis_tile_4way;
+        using openlbm::detail::kBasisTileSize;
+        using openlbm::detail::SlabBasis;
+
+        const std::size_t lengths[] = {1, 7, 17, 512, 513, 1029};
+        const int col_counts[] = {0, 1, 2, 3, 4, 5, 7, 11, 12, 15, 24, 60};
+        constexpr int kMaxCols = 60;
+
+        for (const std::size_t n : lengths) {
+            SlabBasis basis(n, /*requested_slab_cols=*/4, kMaxCols);
+            for (int c = 0; c < kMaxCols; ++c) {
+                double* col = basis.ensure_col(c);
+                for (std::size_t t = 0; t < n; ++t) {
+                    col[t] =
+                        std::sin(0.11 * static_cast<double>(t + 1) + 0.53 * static_cast<double>(c));
+                }
+            }
+
+            std::vector<double> coeffs(kMaxCols, 0.0);
+            for (int c = 0; c < kMaxCols; ++c) {
+                coeffs[static_cast<std::size_t>(c)] =
+                    ((c % 2 == 0) ? 1.0 : -1.0) * (0.19 + 0.13 * static_cast<double>(c));
+            }
+
+            std::vector<double> init_w(n, 0.0);
+            for (std::size_t t = 0; t < n; ++t) {
+                init_w[t] = std::cos(0.17 * static_cast<double>(t + 1));
+            }
+
+            auto wb_default = alloc_aligned_doubles(n);
+            auto wb_baseline = alloc_aligned_doubles(n);
+            const std::size_t nblk = (n + kBasisTileSize - 1) / kBasisTileSize;
+
+            for (const int count : col_counts) {
+                std::vector<double> ref = init_w;
+                for (int c = 0; c < count; ++c) {
+                    const double* col = basis.col(c);
+                    const double ci = coeffs[static_cast<std::size_t>(c)];
+                    for (std::size_t t = 0; t < n; ++t) {
+                        ref[t] -= ci * col[t];
+                    }
+                }
+
+                std::copy(init_w.begin(), init_w.end(), wb_default.get());
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_update_basis_tile_4way(basis, coeffs.data(), count,
+                                                    wb_default.get() + b0, b0, len);
+                }
+
+                openlbm::detail::set_force_baseline_for_testing(true);
+                std::copy(init_w.begin(), init_w.end(), wb_baseline.get());
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_update_basis_tile_4way(basis, coeffs.data(), count,
+                                                    wb_baseline.get() + b0, b0, len);
+                }
+                openlbm::detail::set_force_baseline_for_testing(false);
+
+                const std::vector<double> out_default(wb_default.get(), wb_default.get() + n);
+                const std::vector<double> out_baseline(wb_baseline.get(), wb_baseline.get() + n);
                 CHECK(rel_l2_diff(out_default, ref) < 1e-13);
                 CHECK(rel_l2_diff(out_baseline, ref) < 1e-13);
                 CHECK(rel_l2_diff(out_default, out_baseline) < 1e-13);
