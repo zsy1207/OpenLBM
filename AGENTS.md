@@ -8,7 +8,7 @@ Guide for contributors and coding agents working in `OpenLBM`.
 - `CMakeLists.txt` & `pyproject.toml` — Cross-platform CMake build and `scikit-build-core` PEP 517 packaging.
 - `python/openlbm/` — Python `DryLBM` API, NetCDF4/xarray/GRIB2 I/O, and `openlbm` CLI.
 - `tests/` — `pytest` verification suite covering spectral, physics, dense-reference, I/O, CLI, and packaging.
-- `.github/workflows/ci.yml` — Unified Linux (`ubuntu-latest`) and Windows (`windows-latest`) CI workflow (`build-and-test` across Python 3.10–3.12, `cpp-tests` C++ libraries and CTest, and `build-wheels` via `cibuildwheel` with isolated wheel smoke tests).
+- `.github/workflows/ci.yml` — Unified Linux (`ubuntu-latest`) and Windows (`windows-latest`) CI workflow (`build-and-test` across Python 3.10–3.12, `cpp-tests` C++ libraries and CTest, `build-wheels` via `cibuildwheel` with isolated wheel smoke tests, and `verify-wheel-runtimes` across Python 3.10–3.15).
 
 ## Prerequisites
 

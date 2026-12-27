@@ -118,6 +118,42 @@ def test_all_workflows_yaml_and_release_gate():
     matrix = jobs["verify-wheel-runtimes"]["strategy"]["matrix"]
     assert matrix["os"] == ["ubuntu-latest", "windows-latest"]
     assert matrix["python-version"] == ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+
+    ci_jobs = docs["ci.yml"]["jobs"]
+    ci_verify = ci_jobs["verify-wheel-runtimes"]
+    assert ci_verify["needs"] == ["build-wheels"]
+    assert ci_verify["strategy"]["fail-fast"] == "false"
+    ci_matrix = ci_verify["strategy"]["matrix"]
+    assert ci_matrix["os"] == matrix["os"]
+    assert ci_matrix["python-version"] == matrix["python-version"]
+
+    ci_uploads = {
+        step["with"]["name"]: step
+        for step in ci_jobs["build-wheels"]["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    }
+    ci_downloads = {
+        step["with"]["name"]: step
+        for step in ci_verify["steps"]
+        if step.get("uses", "").startswith("actions/download-artifact@")
+    }
+    assert set(ci_downloads) == set(ci_uploads)
+    wheel_upload = next(
+        step for step in ci_uploads.values() if step["with"].get("path") == "wheelhouse/*.whl"
+    )
+    proof_upload = next(
+        step
+        for step in ci_uploads.values()
+        if step["with"].get("path") == "windows-repair-proof.json"
+    )
+    assert wheel_upload["with"].get("if-no-files-found") == "error"
+    assert proof_upload.get("if") == "runner.os == 'Windows'"
+    assert proof_upload["with"].get("if-no-files-found") == "error"
+    assert ci_downloads[wheel_upload["with"]["name"]]["with"]["path"] == "wheelhouse"
+    proof_download = ci_downloads[proof_upload["with"]["name"]]
+    assert proof_download.get("if") == "runner.os == 'Windows'"
+    assert proof_download["with"]["path"] == "windows-proof"
+
     for name, job in jobs.items():
         if name not in {"publish-release", "publish-pypi"}:
             assert job.get("permissions", {}).get("id-token") != "write"
@@ -202,6 +238,7 @@ def test_agents_and_makefile_ci_parity():
     assert "ctest --test-dir build -C Release --output-on-failure" in ctest_step["run"]
 
     assert "cpp-tests" in agents_md
+    assert "verify-wheel-runtimes" in agents_md
     assert "-DBUILD_TESTING=ON" in agents_md
     assert "-DOPENLBM_WERROR=ON" in agents_md
     assert "cmake -E chdir build ctest -C Release --output-on-failure --no-tests=error" in agents_md
