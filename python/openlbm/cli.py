@@ -33,6 +33,7 @@ from .model import (
     DryLBM,
     _check_grib_nonroundtrippable_config,
     _resolve_selected_sigma,
+    _supports_transient_only_native,
     _validate_vertical_coord_types,
 )
 
@@ -467,7 +468,7 @@ def _run_command(args: argparse.Namespace) -> int:
             precond_max_bytes=args.precond_max_bytes if args.cmd == "solve" else None,
             pi_damping=args.pi_damping,
             spectral_truncate=args.spectral_truncate,
-            transient_only=(args.cmd == "integrate"),
+            transient_only=args.cmd == "integrate" and _supports_transient_only_native(),
         ) as model:
             forcing = model.read_forcing(args.forcing) if args.forcing is not None else {}
             if args.cmd == "solve":

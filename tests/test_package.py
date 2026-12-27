@@ -2830,6 +2830,227 @@ def test_cli_integrate_instantiates_transient_only_model(tmp_io_dir: Path, monke
     assert observed[-1] is False
 
 
+def test_cli_integrate_falls_back_on_older_native_libraries(tmp_io_dir: Path, monkeypatch) -> None:
+    """CLI `integrate` falls back cleanly on v2-without-transient and v1-only native libs,
+    while explicit Python `transient_only=True` requests remain fail-closed."""
+    from conftest import make_gill_heating
+    from openlbm import cli as cli_mod
+    from openlbm import core as core_mod
+    from openlbm import model as model_mod
+    from openlbm.io import read_netcdf, write_netcdf
+
+    real_core = core_mod.get_lib()
+    assert real_core.has_config_v2 is True
+    assert real_core.has_create_v2_transient is True
+
+    with DryLBM(truncation=3, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_older_native.nc"
+        write_netcdf(
+            forcing_nc,
+            {"forcing_T": Q},
+            sigma=model.sigma,
+            sigma_half=model.sigma_half,
+            lat=model.lat,
+            lon=model.lon,
+        )
+        bs_v2_nc = tmp_io_dir / "bs_v2_older_native.nc"
+        model.to_netcdf(bs_v2_nc)
+        ref_v2_res = model.integrate(forcing_T=Q, dt=1800.0, nsteps=2)
+
+    with DryLBM(
+        truncation=3,
+        nlev=5,
+        vertical_scheme="legacy_midpoint",
+        hdiff_momentum_mode="legacy",
+    ) as legacy_model:
+        bs_v1_nc = tmp_io_dir / "bs_v1_older_native.nc"
+        legacy_model.to_netcdf(bs_v1_nc)
+        # Strip sigma_half so the v1-only library can reload it without V2 config.
+        legacy_bs = read_netcdf(bs_v1_nc)
+        write_netcdf(
+            bs_v1_nc,
+            legacy_bs["fields"],
+            sigma=legacy_bs["sigma"],
+            lat=legacy_bs["lat"],
+            lon=legacy_bs["lon"],
+            attrs={
+                "truncation": 3,
+                "vertical_scheme": "legacy_midpoint",
+                "hdiff_momentum_mode": "legacy",
+            },
+        )
+        ref_v1_res = legacy_model.integrate(forcing_T=Q, dt=1800.0, nsteps=2)
+
+    def _make_proxy_core(hidden_symbols: set[str]) -> core_mod.OpenLBMLib:
+        class _OlderLibProxy:
+            def __init__(self, wrapped) -> None:
+                self._wrapped = wrapped
+
+            def __getattr__(self, name: str) -> object:
+                if name in hidden_symbols:
+                    raise AttributeError(f"function '{name}' not found")
+                return getattr(self._wrapped, name)
+
+        proxy_core = object.__new__(core_mod.OpenLBMLib)
+        proxy_core.path = real_core.path
+        proxy_core.lib = _OlderLibProxy(real_core.lib)
+        proxy_core._bind()
+        return proxy_core
+
+    observed: list[bool] = []
+    real_open_model = cli_mod._open_model
+
+    def _spy_open_model(*args, **kwargs):
+        model_obj = real_open_model(*args, **kwargs)
+        observed.append(bool(model_obj.transient_only))
+        return model_obj
+
+    monkeypatch.setattr(cli_mod, "_open_model", _spy_open_model)
+
+    # 1. Older v2 native library lacking openlbm_create_v2_transient (e.g. 0.2.0)
+    v2_no_transient_core = _make_proxy_core({"openlbm_create_v2_transient"})
+    assert v2_no_transient_core.has_config_v2 is True
+    assert v2_no_transient_core.has_create_v2_transient is False
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: v2_no_transient_core)
+
+    v2_out = tmp_io_dir / "int_v2_fallback.nc"
+    rc_v2 = cli_mod.main(
+        [
+            "integrate",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(v2_out),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "2",
+        ]
+    )
+    assert rc_v2 == 0
+    assert observed[-1] is False
+    assert v2_out.exists()
+    np.testing.assert_allclose(
+        read_netcdf(v2_out)["fields"]["T"], ref_v2_res["T"], rtol=0, atol=1e-13
+    )
+
+    v2_bs_out = tmp_io_dir / "int_v2_bs_fallback.nc"
+    rc_v2_bs = cli_mod.main(
+        [
+            "integrate",
+            "--basic-state",
+            str(bs_v2_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(v2_bs_out),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "2",
+        ]
+    )
+    assert rc_v2_bs == 0
+    assert observed[-1] is False
+    assert v2_bs_out.exists()
+    np.testing.assert_allclose(
+        read_netcdf(v2_bs_out)["fields"]["T"], ref_v2_res["T"], rtol=0, atol=1e-13
+    )
+
+    # Explicit Python transient_only=True must still fail closed on v2-without-transient.
+    with pytest.raises(NotImplementedError, match="openlbm_create_v2_transient"):
+        DryLBM(truncation=3, nlev=5, transient_only=True)
+    with pytest.raises(NotImplementedError, match="openlbm_create_v2_transient"):
+        DryLBM.from_netcdf(bs_v2_nc, transient_only=True)
+
+    # 2. Older v1-only native library (no V2 config or transient creation)
+    v1_only_core = _make_proxy_core(
+        {
+            "openlbm_default_config_v2",
+            "openlbm_create_v2",
+            "openlbm_create_v2_transient",
+            "openlbm_get_vertical_grid",
+            "openlbm_get_hdiff_momentum_mode",
+            "openlbm_set_basic_state_grid_checked",
+            "openlbm_integrate_spec_ex",
+            "openlbm_integrate_grid_ex",
+            "openlbm_integrate_skips_null_info",
+        }
+    )
+    assert v1_only_core.has_config_v2 is False
+    assert v1_only_core.has_create_v2_transient is False
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: v1_only_core)
+
+    v1_out = tmp_io_dir / "int_v1_fallback.nc"
+    rc_v1 = cli_mod.main(
+        [
+            "integrate",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--vertical-scheme",
+            "legacy_midpoint",
+            "--hdiff-momentum-mode",
+            "legacy",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(v1_out),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "2",
+        ]
+    )
+    assert rc_v1 == 0
+    assert observed[-1] is False
+    assert v1_out.exists()
+    np.testing.assert_allclose(
+        read_netcdf(v1_out)["fields"]["T"], ref_v1_res["T"], rtol=0, atol=1e-13
+    )
+
+    v1_bs_out = tmp_io_dir / "int_v1_bs_fallback.nc"
+    rc_v1_bs = cli_mod.main(
+        [
+            "integrate",
+            "--basic-state",
+            str(bs_v1_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(v1_bs_out),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "2",
+        ]
+    )
+    assert rc_v1_bs == 0
+    assert observed[-1] is False
+    assert v1_bs_out.exists()
+    np.testing.assert_allclose(
+        read_netcdf(v1_bs_out)["fields"]["T"], ref_v1_res["T"], rtol=0, atol=1e-13
+    )
+
+    # Explicit Python transient_only=True must still fail closed on v1-only libraries.
+    with pytest.raises(NotImplementedError, match="openlbm_create_v2_transient"):
+        DryLBM(
+            truncation=3,
+            nlev=5,
+            vertical_scheme="legacy_midpoint",
+            hdiff_momentum_mode="legacy",
+            transient_only=True,
+        )
+    with pytest.raises(NotImplementedError, match="openlbm_create_v2_transient"):
+        DryLBM.from_netcdf(bs_v1_nc, transient_only=True)
+
+
 def test_cli_hdiff_order_and_efold_sec_solve_and_integrate(tmp_io_dir: Path) -> None:
     """`--hdiff-order` and `--hdiff-efold-sec` match Python DryLBM runs and validate inputs."""
     from conftest import make_gill_heating, resolve_openlbm_cli
