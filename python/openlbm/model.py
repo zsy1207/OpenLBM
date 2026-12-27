@@ -401,6 +401,29 @@ def _validate_c_int(
     return iv
 
 
+def _require_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a real number, not bool")
+    if not isinstance(value, Real):
+        raise TypeError(f"{name} must be a real number, got {type(value).__name__}")
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite, got {value!r}") from exc
+    except (TypeError, ValueError) as exc:
+        raise TypeError(f"{name} must be a real number, got {type(value).__name__}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return val
+
+
+def _validate_positive_float(value: Any, name: str) -> float:
+    val = _require_finite_float(value, name)
+    if val <= 0.0:
+        raise ValueError(f"{name} must be finite and positive, got {value!r}")
+    return val
+
+
 def _validate_dimensions(
     truncation: Any, nlev: Any, nlat: Any, nlon: Any
 ) -> tuple[int, int, int, int]:
@@ -2248,9 +2271,13 @@ class DryLBM:
         self,
         solver: SolverType | int | str,
         residual_norm: ResidualNorm | int | str,
+        tol: float,
         max_iter: int,
         restart: int,
-    ) -> tuple[SolverType, ResidualNorm, int, int]:
+        *,
+        with_norm_symbol: str,
+        has_with_norm: bool,
+    ) -> tuple[SolverType, ResidualNorm, float, int, int]:
         solver_enum = _parse_solver_type(solver)
         supports_solver = getattr(self._core, "supports_solver_type", None)
         if supports_solver is not None and not supports_solver(solver_enum):
@@ -2263,18 +2290,29 @@ class DryLBM:
                 f"or pass solver='gmres' or solver='bicgstab'."
             )
         norm_enum = _parse_residual_norm(residual_norm)
+        if not has_with_norm and norm_enum != ResidualNorm.UNSCALED:
+            raise NotImplementedError(
+                f"Convergence norm residual_norm={norm_enum.name.lower()!r} requires C symbol "
+                f"'{with_norm_symbol}', which is not exported by the loaded "
+                f"native library ({self._core.path}). Rebuild or upgrade libopenlbm "
+                f"(e.g. `cmake --build build --config Release` or `pip install -U openlbm`), "
+                f"or pass residual_norm='unscaled'."
+            )
+        tol_val = _require_finite_float(tol, "tol")
         max_iter = _validate_c_int(max_iter, "max_iter", min_value=1, max_value=_INT32_MAX)
         restart = _validate_c_int(restart, "restart", min_value=1, max_value=_INT32_MAX)
-        return solver_enum, norm_enum, max_iter, restart
+        return solver_enum, norm_enum, tol_val, max_iter, restart
 
     @staticmethod
     def _parse_integrate_args(
         scheme: TimeScheme | int | str,
+        dt: float,
         nsteps: int,
-    ) -> tuple[TimeScheme, int]:
+    ) -> tuple[TimeScheme, float, int]:
         scheme_enum = _parse_time_scheme(scheme)
+        dt_val = _validate_positive_float(dt, "dt")
         nsteps = _validate_c_int(nsteps, "nsteps", min_value=0, max_value=_INT32_MAX)
-        return scheme_enum, nsteps
+        return scheme_enum, dt_val, nsteps
 
     def _dispatch_steady_solve(
         self,
@@ -2380,6 +2418,12 @@ class DryLBM:
 
         Parameters
         ----------
+        tol : float, default 1e-8
+            Relative residual convergence tolerance. Must be a finite real number
+            (booleans and non-numeric values raise :class:`TypeError`; non-finite
+            values raise :class:`ValueError`). For v0.1 compatibility, finite
+            values with ``tol <= 0`` (e.g., ``0.0`` or ``-1.0``) are accepted and
+            select the default ``1e-8`` tolerance in the native C solver.
         residual_norm : ResidualNorm or {"energy_scaled", "unscaled"}, default "energy_scaled"
             Norm used to gate convergence against ``tol`` and scale both physical
             and gauge-pinned residuals consistently. Defaults to ``"energy_scaled"``
@@ -2403,8 +2447,14 @@ class DryLBM:
         h = self._require_handle()
         if self.transient_only:
             raise RuntimeError("steady solve unavailable on a transient-only model")
-        solver_enum, norm_enum, max_iter, restart = self._parse_steady_args(
-            solver, residual_norm, max_iter, restart
+        solver_enum, norm_enum, tol_val, max_iter, restart = self._parse_steady_args(
+            solver,
+            residual_norm,
+            tol,
+            max_iter,
+            restart,
+            with_norm_symbol="openlbm_solve_steady_spec_with_norm",
+            has_with_norm=self._core.has_solve_steady_spec_with_norm,
         )
         fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x = np.empty(self.state_size, dtype=np.float64)
@@ -2419,7 +2469,7 @@ class DryLBM:
                 h,
                 fp,
                 x.ctypes.data_as(_DOUBLE_P),
-                float(tol),
+                tol_val,
                 max_iter,
                 restart,
                 int(solver_enum),
@@ -2464,12 +2514,23 @@ class DryLBM:
         scaled and unscaled residuals plus per-variable energy-scaled residuals are
         stored on ``result["info"]`` and exported by :meth:`to_netcdf` and
         :meth:`to_xarray`.
+
+        ``tol`` must be a finite real number (booleans and non-numeric values raise
+        :class:`TypeError`; non-finite values raise :class:`ValueError`). For v0.1
+        compatibility, finite values with ``tol <= 0`` (e.g., ``0.0`` or ``-1.0``)
+        are accepted and select the default ``1e-8`` tolerance in the native C solver.
         """
         h = self._require_handle()
         if self.transient_only:
             raise RuntimeError("steady solve unavailable on a transient-only model")
-        solver_enum, norm_enum, max_iter, restart = self._parse_steady_args(
-            solver, residual_norm, max_iter, restart
+        solver_enum, norm_enum, tol_val, max_iter, restart = self._parse_steady_args(
+            solver,
+            residual_norm,
+            tol,
+            max_iter,
+            restart,
+            with_norm_symbol="openlbm_solve_steady_grid_with_norm",
+            has_with_norm=self._core.has_solve_steady_grid_with_norm,
         )
         _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
             forcing_vor, forcing_div, forcing_T, forcing_ps
@@ -2489,7 +2550,7 @@ class DryLBM:
                 ftp,
                 fpp,
                 int(bool(forcing_ps_is_pa)),
-                float(tol),
+                tol_val,
                 max_iter,
                 restart,
                 int(solver_enum),
@@ -2630,8 +2691,7 @@ class DryLBM:
         ``||f||_2 > 0`` (otherwise ``rel_residual = abs_residual``).
         """
         h = self._require_handle()
-        scheme_enum, nsteps = self._parse_integrate_args(scheme, nsteps)
-        dt_val = float(dt)
+        scheme_enum, dt_val, nsteps = self._parse_integrate_args(scheme, dt, nsteps)
         _x0a, x0p = _as_c_double(x0_spec, (self.state_size,), "x0_spec")
         _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
         x_out = np.empty(self.state_size, dtype=np.float64)
@@ -2679,10 +2739,7 @@ class DryLBM:
         ``initial_state`` ``vor``/``div``) are removed as in :meth:`solve_steady`.
         """
         h = self._require_handle()
-        scheme_enum, nsteps = self._parse_integrate_args(scheme, nsteps)
-        dt_val = float(dt)
-        if not math.isfinite(dt_val) or dt_val <= 0.0:
-            raise RuntimeError(f"dt must be finite and positive, got {dt!r}")
+        scheme_enum, dt_val, nsteps = self._parse_integrate_args(scheme, dt, nsteps)
 
         if output_interval is not None:
             output_interval = _validate_c_int(

@@ -173,11 +173,11 @@ def test_solve_steady_rejects_non_finite_tol(solver: SolverType, bad_tol: float)
     with DryLBM(truncation=4, nlev=2) as model:
         f_spec = np.zeros(model.state_size, dtype=np.float64)
         f_spec[0] = 1e-6
-        with pytest.raises(RuntimeError, match="tol"):
+        with pytest.raises(ValueError, match="tol"):
             model.solve_steady_spec(f_spec, tol=bad_tol, max_iter=5, solver=solver)
 
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
-        with pytest.raises(RuntimeError, match="tol"):
+        with pytest.raises(ValueError, match="tol"):
             model.solve_steady(forcing_T=Q, tol=bad_tol, max_iter=5, solver=solver)
 
 
@@ -222,6 +222,16 @@ def test_v01_compat_solve_steady_tol_sentinel_defaults_to_1e8(
         assert res["info"].rel_residual <= 1e-8
         np.testing.assert_array_equal(res["T"], ref["T"])
 
+        f_spec = model.state_grid_to_spec(T=Q)
+        ref_spec, ref_info = model.solve_steady_spec(f_spec, tol=1e-8, max_iter=200, solver=solver)
+        res_spec, res_info = model.solve_steady_spec(
+            f_spec, tol=sentinel_tol, max_iter=200, solver=solver
+        )
+        assert ref_info.converged
+        assert res_info.converged
+        assert res_info.rel_residual <= 1e-8
+        np.testing.assert_array_equal(res_spec, ref_spec)
+
 
 @pytest.mark.parametrize("scheme", [TimeScheme.SEMI_IMPLICIT, TimeScheme.RK4])
 @pytest.mark.parametrize("bad_dt", NON_POSITIVE_OR_NON_FINITE)
@@ -229,12 +239,41 @@ def test_integrate_rejects_invalid_dt(scheme: TimeScheme, bad_dt: float) -> None
     with DryLBM(truncation=4, nlev=2) as model:
         f_spec = np.zeros(model.state_size, dtype=np.float64)
         f_spec[0] = 1e-6
-        with pytest.raises(RuntimeError, match="dt"):
+        with pytest.raises(ValueError, match="dt"):
             model.integrate_spec(f_spec=f_spec, dt=bad_dt, nsteps=2, scheme=scheme)
 
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
-        with pytest.raises(RuntimeError, match="dt"):
+        with pytest.raises(ValueError, match="dt"):
             model.integrate(forcing_T=Q, dt=bad_dt, nsteps=2, scheme=scheme)
+
+
+@pytest.mark.parametrize(
+    "bad_val",
+    [True, False, np.bool_(True), np.bool_(False), "1.0", b"1.0", None],
+)
+def test_solver_and_integrator_reject_bool_and_non_numeric_floats(bad_val: object) -> None:
+    with DryLBM(truncation=4, nlev=2) as model:
+        f_spec = np.zeros(model.state_size, dtype=np.float64)
+        f_spec[0] = 1e-6
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+
+        with pytest.raises(TypeError, match="tol"):
+            model.solve_steady_spec(f_spec, tol=bad_val, max_iter=5)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="tol"):
+            model.solve_steady(forcing_T=Q, tol=bad_val, max_iter=5)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="dt"):
+            model.integrate_spec(f_spec=f_spec, dt=bad_val, nsteps=2)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="dt"):
+            model.integrate(forcing_T=Q, dt=bad_val, nsteps=2)  # type: ignore[arg-type]
+
+
+def test_integrate_validates_dt_before_marshaling_inputs() -> None:
+    with DryLBM(truncation=4, nlev=2) as model:
+        bad_shape = np.zeros((1,), dtype=np.float64)
+        with pytest.raises(ValueError, match="dt"):
+            model.integrate_spec(f_spec=bad_shape, dt=-1.0, nsteps=1)
+        with pytest.raises(ValueError, match="dt"):
+            model.integrate(forcing_T=bad_shape, dt=0.0, nsteps=1)
 
 
 def test_integrate_allows_zero_nsteps() -> None:
