@@ -9,6 +9,7 @@ Guide for contributors and coding agents working in `OpenLBM`.
 - `python/openlbm/` — Python `DryLBM` API, NetCDF4/xarray/GRIB2 I/O, and `openlbm` CLI.
 - `tests/` — `pytest` verification suite covering spectral, physics, dense-reference, I/O, CLI, and packaging.
 - `.github/workflows/ci.yml` — Unified Linux (`ubuntu-latest`) and Windows (`windows-latest`) CI workflow (`build-and-test` across Python 3.10–3.12, `cpp-tests` C++ libraries and CTest, `build-wheels` via `cibuildwheel` with isolated wheel smoke tests, and `verify-wheel-runtimes` across Python 3.10–3.15).
+- `.github/workflows/release.yml` — Tag (`v*.*.*`) and `workflow_dispatch` release workflow that enforces the same `lint` (`make lint`, `make lint-ci`, `make typecheck`, `make format-check`) and `cpp-tests` (`-DBUILD_TESTING=ON -DOPENLBM_WERROR=ON` and CTest `--no-tests=error` on Linux and Windows, matching `make ctest`) gates as PR CI before `stage-release`, `publish-release`, and `publish-pypi`.
 
 ## Prerequisites
 
@@ -123,6 +124,6 @@ Run `make lint`, `make lint-ci`, `make typecheck`, and `make format-check` from 
 `make lint-ci` runs `actionlint` on tracked `.github/workflows/*.yml` / `*.yaml` files (and automatically lints embedded `run:` shell blocks when `shellcheck` is on `PATH`) and runs `shellcheck` on tracked `*.sh` scripts.
 `make typecheck` runs `mypy` on `python/openlbm` and `.github/scripts` using `[tool.mypy]` in `pyproject.toml`.
 `make format` applies formatting to tracked Python, C and C++ source/test files.
-The corresponding Lint workflow (`.github/workflows/lint.yml`) runs `make lint`, `make lint-ci`, `make typecheck`, and `make format-check` on pull requests and pushes to `main`.
+The corresponding Lint workflow (`.github/workflows/lint.yml`) runs `make lint`, `make lint-ci`, `make typecheck`, and `make format-check` on pull requests and pushes to `main`, and the Release workflow (`.github/workflows/release.yml`) runs the same `lint` and `cpp-tests` (`make ctest` parity) gates before `stage-release` on `v*.*.*` tags and `workflow_dispatch` dry runs.
 Optional pre-commit hooks (`.pre-commit-config.yaml`) pin the same Ruff, clang-format, mypy, `actionlint` (`v1.7.12`), and `shellcheck` (`v0.12.0.1`) versions; inspect lint fixes
 before applying them and do not change numerical behavior to satisfy formatting or type checks.
