@@ -927,6 +927,450 @@ def test_remap_apis_preserve_masked_array_missingness() -> None:
         interpolate_hybrid_to_sigma(field_hyb, ps_hyb, sigma_hyb, ap=ap, b=b_masked)
 
 
+def _reference_interpolate_hybrid_to_sigma(
+    field_hybrid: np.ndarray,
+    ps_pa: np.ndarray,
+    target_sigma: np.ndarray,
+    *,
+    ap: np.ndarray,
+    b: np.ndarray,
+    anchor_field: np.ndarray | None = None,
+    anchor_pressure_pa: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Explicit 3D-materialized reference matching the pre-optimization baseline."""
+    field_arr = np.asarray(
+        np.ma.filled(np.ma.asarray(field_hybrid, dtype=np.float64), np.nan)
+        if np.ma.isMaskedArray(field_hybrid)
+        else field_hybrid,
+        dtype=np.float64,
+    )
+    ps_arr = np.asarray(ps_pa, dtype=np.float64)
+    ap_pa = np.asarray(ap, dtype=np.float64)
+    b_arr = np.asarray(b, dtype=np.float64)
+    sigma_arr = np.asarray(target_sigma, dtype=np.float64)
+
+    p_3d = ap_pa[:, None, None] + b_arr[:, None, None] * ps_arr[None, :, :]
+    dp = np.diff(p_3d, axis=0)
+    if np.all(dp < 0.0):
+        p_3d = p_3d[::-1, :, :]
+        field_arr = field_arr[::-1, :, :]
+
+    n_hyb, n_lat, n_lon = field_arr.shape
+    n_sigma = sigma_arr.shape[0]
+    log_p3d = np.log(p_3d)
+    geom_above = p_3d <= ps_arr[None, :, :]
+    masked_field = np.where(geom_above & np.isfinite(field_arr), field_arr, np.nan)
+    has_any = np.any(geom_above, axis=0)
+    deepest_idx = (n_hyb - 1) - np.argmax(geom_above[::-1, :, :], axis=0)
+    jj, ii = np.meshgrid(np.arange(n_lat), np.arange(n_lon), indexing="ij")
+    p_deepest = np.where(has_any, p_3d[deepest_idx, jj, ii], np.nan)
+    val_deepest = np.where(has_any, masked_field[deepest_idx, jj, ii], np.nan)
+    deepest_valid = has_any & np.isfinite(val_deepest)
+
+    out = np.full((n_sigma, n_lat, n_lon), np.nan, dtype=np.float64)
+    anchored = np.zeros((n_sigma, n_lat, n_lon), dtype=bool)
+    use_anchor = anchor_field is not None and anchor_pressure_pa is not None
+    if use_anchor:
+        assert anchor_field is not None and anchor_pressure_pa is not None
+        af = np.asarray(anchor_field, dtype=np.float64)
+        ap_a = np.asarray(anchor_pressure_pa, dtype=np.float64)
+        valid_anchor = (
+            deepest_valid
+            & np.isfinite(af)
+            & np.isfinite(ap_a)
+            & (ap_a > p_deepest)
+            & (ap_a <= ps_arr)
+        )
+        log_p_deepest = np.where(valid_anchor, np.log(p_deepest), np.nan)
+        log_p_anchor = np.where(valid_anchor, np.log(ap_a), np.nan)
+
+    p_top = p_3d[0]
+    for k in range(n_sigma):
+        p_t = sigma_arr[k] * ps_arr
+        valid_pt = np.isfinite(p_t) & (p_t > 0.0)
+        log_pt = np.where(valid_pt, np.log(np.where(valid_pt, p_t, 1.0)), np.nan)
+        cnt = np.sum(p_3d <= p_t[None, :, :], axis=0)
+        idx_lo = np.clip(cnt - 1, 0, n_hyb - 2)
+        idx_hi = idx_lo + 1
+        in_range = valid_pt & (p_t >= p_top) & (p_t <= p_deepest)
+        val_lo = masked_field[idx_lo, jj, ii]
+        val_hi = masked_field[idx_hi, jj, ii]
+        both_valid = in_range & np.isfinite(val_lo) & np.isfinite(val_hi)
+        w = (log_pt - log_p3d[idx_lo, jj, ii]) / (log_p3d[idx_hi, jj, ii] - log_p3d[idx_lo, jj, ii])
+        level_out = np.where(both_valid, (1.0 - w) * val_lo + w * val_hi, np.nan)
+
+        idx_fl = np.clip(cnt - 1, 0, n_hyb - 1)
+        fl_hit = valid_pt & (cnt >= 1) & np.isclose(p_t, p_3d[idx_fl, jj, ii], rtol=0.0, atol=1e-9)
+        fl_val = masked_field[idx_fl, jj, ii]
+        level_out = np.where(fl_hit & np.isfinite(fl_val), fl_val, level_out)
+
+        idx_cl = np.clip(cnt, 0, n_hyb - 1)
+        cl_hit = (
+            valid_pt & (cnt < n_hyb) & np.isclose(p_t, p_3d[idx_cl, jj, ii], rtol=0.0, atol=1e-9)
+        )
+        cl_val = masked_field[idx_cl, jj, ii]
+        level_out = np.where(cl_hit & np.isfinite(cl_val), cl_val, level_out)
+
+        if use_anchor:
+            assert anchor_field is not None and anchor_pressure_pa is not None
+            need_anc = (
+                valid_pt
+                & ~np.isfinite(level_out)
+                & valid_anchor
+                & (p_t > p_deepest)
+                & (p_t <= ap_a)
+            )
+            w_anc = np.where(
+                need_anc,
+                (log_pt - log_p_deepest) / np.where(need_anc, log_p_anchor - log_p_deepest, 1.0),
+                0.0,
+            )
+            level_out = np.where(need_anc, (1.0 - w_anc) * val_deepest + w_anc * af, level_out)
+            anchored[k] = need_anc
+
+        out[k] = level_out
+    return out, anchored
+
+
+def test_hybrid_binary_search_parity_exact_hits_descending_and_anchors() -> None:
+    """Binary-search hybrid interpolation matches 3D reference across ascending/descending, exact hits, holes, and anchors."""
+    rng = np.random.default_rng(1234)
+    n_hyb, n_lat, n_lon = 15, 6, 8
+    # Include an underground level at the bottom (b[-1] = 1.05 -> p > ps) to test deepest-above-ground logic.
+    ap = np.array(
+        [
+            100.0,
+            500.0,
+            1500.0,
+            3500.0,
+            6000.0,
+            8000.0,
+            9000.0,
+            8500.0,
+            7000.0,
+            5000.0,
+            3000.0,
+            1500.0,
+            500.0,
+            0.0,
+            0.0,
+        ],
+        dtype=np.float64,
+    )
+    b = np.array(
+        [0.0, 0.0, 0.0, 0.01, 0.05, 0.12, 0.22, 0.35, 0.50, 0.65, 0.78, 0.88, 0.94, 0.97, 1.05],
+        dtype=np.float64,
+    )
+    ps = 95000.0 + rng.uniform(0.0, 7000.0, size=(n_lat, n_lon))
+    p_3d = ap[:, None, None] + b[:, None, None] * ps[None, :, :]
+    field = 220.0 + 18.0 * np.log(p_3d / 1000.0) + rng.normal(0.0, 2.5, size=(n_hyb, n_lat, n_lon))
+
+    # Inject NaN holes including an interior level and a deepest above-ground level.
+    field[5, 1, 2] = np.nan
+    field[13, 2, 3] = np.nan  # deepest above-ground level missing -> must block anchoring there
+
+    # Target sigmas include top extrapolation, exact top hit, exact interior hit (within 1e-9),
+    # exact deepest above-ground hit (0.97), and anchor zone (0.99).
+    sigma_exact_top = float(p_3d[0, 0, 0] / ps[0, 0])
+    sigma_exact_mid = float((p_3d[7, 0, 0] + 5e-10) / ps[0, 0])
+    target_sigma = np.array(
+        [0.0005, sigma_exact_top, 0.15, sigma_exact_mid, 0.5, 0.97, 0.99], dtype=np.float64
+    )
+
+    anchor_p = ps * np.exp(-reanalysis.GRAVITY * 2.0 / (reanalysis.RD_DRY * 285.0))
+    anchor_val = 285.0 + rng.normal(0.0, 1.0, size=(n_lat, n_lon))
+    anchor_val[4, 5] = np.nan
+
+    for flip in (False, True):
+        f_in = field[::-1].copy() if flip else field
+        ap_in = ap[::-1].copy() if flip else ap
+        b_in = b[::-1].copy() if flip else b
+
+        out, anc = interpolate_hybrid_to_sigma(
+            f_in,
+            ps,
+            target_sigma,
+            ap=ap_in,
+            b=b_in,
+            anchor_field=anchor_val,
+            anchor_pressure_pa=anchor_p,
+        )
+        ref_out, ref_anc = _reference_interpolate_hybrid_to_sigma(
+            f_in,
+            ps,
+            target_sigma,
+            ap=ap_in,
+            b=b_in,
+            anchor_field=anchor_val,
+            anchor_pressure_pa=anchor_p,
+        )
+
+        np.testing.assert_array_equal(np.isnan(out), np.isnan(ref_out))
+        np.testing.assert_array_equal(anc, ref_anc)
+        finite = np.isfinite(ref_out)
+        assert float(np.max(np.abs(out[finite] - ref_out[finite]))) <= 1e-12
+
+        # Also verify shared bracket plan matches the reference identically.
+        plan = reanalysis._build_hybrid_bracket_plan(ap_in, b_in, ps, target_sigma)
+        plan_out, plan_anc = reanalysis._apply_vertical_bracket_plan(
+            plan,
+            f_in,
+            anchor_field=anchor_val,
+            anchor_pressure_pa=anchor_p,
+        )
+        np.testing.assert_array_equal(np.isnan(plan_out), np.isnan(ref_out))
+        np.testing.assert_array_equal(plan_anc, ref_anc)
+        assert float(np.max(np.abs(plan_out[finite] - ref_out[finite]))) <= 1e-12
+
+
+def test_shared_vertical_brackets_isolate_nans_and_preserve_separate_anchors() -> None:
+    """Shared bracket plans isolate NaN holes per variable and keep separate p_anchor_uv and p_anchor_t."""
+    ds_hyb = reanalysis.make_synthetic_hybrid_dataset(n_lat=19, n_lon=36, use_a_p0=False)
+    ps = ds_hyb["ps"].values
+    ap = ds_hyb["ap"].values
+    b = ds_hyb["b"].values
+    u = ds_hyb["ua"].values.copy()
+    v = ds_hyb["va"].values.copy()
+    t = ds_hyb["ta"].values.copy()
+
+    # Inject a NaN hole in u only; v and T must remain completely finite at that column.
+    u[8, 5, 10] = np.nan
+
+    # Use sigma levels including a near-surface level that requires anchoring (0.999 > 0.998).
+    target_sigma = np.array([0.05, 0.3, 0.7, 0.999], dtype=np.float64)
+    t2m = np.full_like(ps, 285.0)
+    u10 = np.full_like(ps, 3.0)
+    v10 = np.full_like(ps, -2.0)
+    p_anchor_t = ps * np.exp(-reanalysis.GRAVITY * 2.0 / (reanalysis.RD_DRY * t2m))
+    p_anchor_uv = ps * np.exp(-reanalysis.GRAVITY * 10.0 / (reanalysis.RD_DRY * t2m))
+
+    plan = reanalysis._build_hybrid_bracket_plan(ap, b, ps, target_sigma)
+    u_out, u_anc = reanalysis._apply_vertical_bracket_plan(
+        plan, u, anchor_field=u10, anchor_pressure_pa=p_anchor_uv
+    )
+    v_out, v_anc = reanalysis._apply_vertical_bracket_plan(
+        plan, v, anchor_field=v10, anchor_pressure_pa=p_anchor_uv
+    )
+    t_out, t_anc = reanalysis._apply_vertical_bracket_plan(
+        plan, t, anchor_field=t2m, anchor_pressure_pa=p_anchor_t
+    )
+
+    # u has a NaN from its hole; v and T are unaffected by u's NaN hole.
+    assert np.any(np.isnan(u_out[:, 5, 10]))
+    assert np.all(np.isfinite(v_out[:3]))
+    assert np.all(np.isfinite(t_out))
+
+    # Separate anchor pressures: 10 m p_anchor_uv (~0.9988*ps) < 0.999*ps < 2 m p_anchor_t (~0.99976*ps),
+    # so sigma=0.999 is anchored for T (2 m) but NOT for u/v (10 m)!
+    assert np.all(t_anc[3])
+    assert not np.any(u_anc[3])
+    assert not np.any(v_anc[3])
+
+
+def test_noop_unit_converters_and_sorted_grid_avoid_copy_and_mutation() -> None:
+    """Already-normalized SI arrays and sorted [0, 360) grids skip redundant copies without mutating caller arrays."""
+    p_pa = np.array([10000.0, 50000.0, 100000.0], dtype=np.float64)
+    t_k = np.array([250.0, 270.0, 290.0], dtype=np.float64)
+    u_ms = np.array([-5.0, 0.0, 15.0], dtype=np.float64)
+
+    p_orig = p_pa.copy()
+    t_orig = t_k.copy()
+    u_orig = u_ms.copy()
+
+    p_out = reanalysis._convert_pressure_to_pa(p_pa, "Pa", "p")
+    t_out = reanalysis._convert_temperature_to_k(t_k, "K", "T")
+    u_out = reanalysis._convert_wind_to_ms(u_ms, "m s-1", "u")
+
+    assert p_out is p_pa
+    assert t_out is t_k
+    assert u_out is u_ms
+
+    lat = np.linspace(-90.0, 90.0, 19, dtype=np.float64)
+    lon = np.linspace(0.0, 360.0, 36, endpoint=False, dtype=np.float64)
+    field = np.ones((4, 19, 36), dtype=np.float64)
+    field_orig = field.copy()
+
+    arr_norm, lat_norm, lon_norm = reanalysis._normalize_lat_lon_grid(field, lat, lon)
+    assert arr_norm is field
+    np.testing.assert_array_equal(lat_norm, lat)
+    np.testing.assert_array_equal(lon_norm, lon)
+
+    # End-to-end prepare_basic_state with SI [0, 360) inputs must not mutate caller arrays.
+    ds_base = reanalysis.make_synthetic_hybrid_dataset(n_lat=19, n_lon=36)
+    lat_asc = ds_base["lat"].values[::-1].copy()
+    lon_360 = np.linspace(0.0, 360.0, 36, endpoint=False, dtype=np.float64)
+    u_arr = ds_base["ua"].values[:, ::-1, :].copy()
+    v_arr = ds_base["va"].values[:, ::-1, :].copy()
+    t_arr = ds_base["ta"].values[:, ::-1, :].copy()
+    ps_arr = ds_base["ps"].values[::-1, :].copy()
+    u_snap, v_snap, t_snap, ps_snap = u_arr.copy(), v_arr.copy(), t_arr.copy(), ps_arr.copy()
+
+    ds_si = xr.Dataset(
+        data_vars={
+            "u": (("lev", "lat", "lon"), u_arr, {"units": "m s-1"}),
+            "v": (("lev", "lat", "lon"), v_arr, {"units": "m s-1"}),
+            "t": (("lev", "lat", "lon"), t_arr, {"units": "K"}),
+            "ps": (("lat", "lon"), ps_arr, {"units": "Pa"}),
+            "ap": (("lev",), ds_base["ap"].values.copy(), {"units": "Pa"}),
+            "b": (("lev",), ds_base["b"].values.copy(), {"units": "1"}),
+        },
+        coords={"lev": ds_base["lev"].values.copy(), "lat": lat_asc, "lon": lon_360},
+    )
+    ds_prepared = prepare_basic_state(ds_si, truncation=7, nlev=5)
+    assert all(np.isfinite(ds_prepared[k].values).all() for k in ("u", "v", "T", "ps"))
+    np.testing.assert_array_equal(u_arr, u_snap)
+    np.testing.assert_array_equal(v_arr, v_snap)
+    np.testing.assert_array_equal(t_arr, t_snap)
+    np.testing.assert_array_equal(ps_arr, ps_snap)
+    np.testing.assert_array_equal(p_pa, p_orig)
+    np.testing.assert_array_equal(t_k, t_orig)
+    np.testing.assert_array_equal(u_ms, u_orig)
+    np.testing.assert_array_equal(field, field_orig)
+
+
+def test_interpolate_hybrid_to_sigma_memory_budget_1deg_l137() -> None:
+    """tracemalloc peak in interpolate_hybrid_to_sigma on 1 deg L137 stays at or below 30 MiB."""
+    import tracemalloc
+
+    n_hyb, n_lat, n_lon = 137, 181, 360
+    eta = np.linspace(0.0001, 0.998, n_hyb, dtype=np.float64)
+    b = np.clip((eta - 0.1) / 0.9, 0.0, 1.0) ** 1.5
+    ap = np.maximum(eta - b, 0.0) * 100000.0
+    lat = np.linspace(90.0, -90.0, n_lat, dtype=np.float64)
+    ps = np.full((n_lat, n_lon), 101325.0, dtype=np.float64) - 5000.0 * (
+        np.cos(np.deg2rad(lat))[:, None] ** 2
+    )
+    field = np.full((n_hyb, n_lat, n_lon), 260.0, dtype=np.float64)
+    target_sigma = np.linspace(0.05, 0.99, 20, dtype=np.float64)
+
+    tracemalloc.start()
+    try:
+        out, anchored = interpolate_hybrid_to_sigma(field, ps, target_sigma, ap=ap, b=b)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert out.shape == (20, n_lat, n_lon)
+    assert not np.any(anchored)
+    assert peak_bytes / (1024**2) <= 30.0
+
+
+def test_hybrid_realized_float64_monotonicity_regression() -> None:
+    """Nearly identical hybrid coefficients collapsing in float64 must be rejected."""
+    ps = np.array([[50000.0, 100000.0], [100000.0, 100000.0]], dtype=np.float64)
+    # dap = 1e-12 > 0, db = 0, so dap + db * ps > 0 in 1D, but at ps = 100000 Pa
+    # fl(10000.0 + 0.5 * 100000.0) == fl((10000.0 + 1e-12) + 0.5 * 100000.0) == 60000.0.
+    ap = np.array([10000.0, 10000.0 + 1e-12, 50000.0], dtype=np.float64)
+    b = np.array([0.5, 0.5, 0.5], dtype=np.float64)
+    field = np.ones((3, 2, 2), dtype=np.float64)
+    target_sigma = np.array([0.5, 0.8], dtype=np.float64)
+
+    with pytest.raises(ValueError, match="strictly monotonic"):
+        interpolate_hybrid_to_sigma(field, ps, target_sigma, ap=ap, b=b)
+
+    with pytest.raises(ValueError, match="strictly monotonic"):
+        interpolate_hybrid_to_sigma(field[::-1], ps, target_sigma, ap=ap[::-1], b=b[::-1])
+
+    with pytest.raises(ValueError, match="strictly monotonic"):
+        reanalysis._build_hybrid_bracket_plan(ap, b, ps, target_sigma)
+
+    # Also verify a case strictly monotonic at ps_min and ps_max (1 ULP apart in float64)
+    # where np.log(p_hi) == np.log(p_lo) does not trigger divide-by-zero / invalid warnings.
+    p_lo = 60000.0
+    p_hi = float(np.nextafter(p_lo, np.inf))
+    assert p_hi > p_lo
+    ap_1ulp = np.array([p_lo, p_hi, 90000.0], dtype=np.float64)
+    b_zero = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    ps_uni = np.full((2, 2), 100000.0, dtype=np.float64)
+    with np.errstate(invalid="raise", divide="raise"):
+        out_1ulp, anc_1ulp = interpolate_hybrid_to_sigma(
+            field, ps_uni, np.array([0.6, 0.75]), ap=ap_1ulp, b=b_zero
+        )
+        plan_1ulp = reanalysis._build_hybrid_bracket_plan(
+            ap_1ulp, b_zero, ps_uni, np.array([0.6, 0.75])
+        )
+        out_plan, anc_plan = reanalysis._apply_vertical_bracket_plan(plan_1ulp, field)
+    np.testing.assert_allclose(out_1ulp, 1.0)
+    np.testing.assert_allclose(out_plan, 1.0)
+    assert not np.any(anc_1ulp)
+    assert not np.any(anc_plan)
+
+
+def test_interpolation_nonfinite_endpoints_no_invalid_warnings() -> None:
+    """Missing/non-finite endpoints preserve NaN output without invalid arithmetic warnings."""
+    ps = np.full((2, 3), 100000.0, dtype=np.float64)
+    plev = np.array([10000.0, 50000.0, 90000.0, 105000.0], dtype=np.float64)
+    ap = plev.copy()
+    b = np.zeros_like(plev)
+    target_sigma = np.array([0.1, 0.3, 0.5, 0.7, 0.9, 0.95], dtype=np.float64)
+
+    field = np.full((4, 2, 3), 250.0, dtype=np.float64)
+    # Place inf, -inf, and NaN at endpoints, exact hits, deepest above-ground, and underground.
+    field[0, 0, 0] = np.inf  # top endpoint = +inf (triggers 0 * inf at sigma=0.5)
+    field[1, 0, 1] = -np.inf  # interior endpoint = -inf (triggers 0 * -inf at sigma=0.1)
+    field[0, 0, 2] = np.inf
+    field[1, 0, 2] = -np.inf  # opposing infinities (triggers inf + (-inf))
+    field[1, 1, 0] = np.nan  # NaN endpoint
+    field[2, 1, 1] = np.inf  # deepest above-ground = +inf
+    field[3, :, :] = np.inf  # underground level = +inf
+
+    anchor_field = np.full((2, 3), 280.0, dtype=np.float64)
+    anchor_field[0, 0] = np.inf  # non-finite anchor at column with valid deepest level
+    anchor_field[0, 1] = -np.inf
+    anchor_field[1, 0] = np.nan
+    anchor_p = np.full((2, 3), 99000.0, dtype=np.float64)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with np.errstate(invalid="raise", divide="raise"):
+            out_p, anc_p = interpolate_pressure_to_sigma(
+                field,
+                plev,
+                ps,
+                target_sigma,
+                anchor_field=anchor_field,
+                anchor_pressure_pa=anchor_p,
+            )
+            out_h, anc_h = interpolate_hybrid_to_sigma(
+                field,
+                ps,
+                target_sigma,
+                ap=ap,
+                b=b,
+                anchor_field=anchor_field,
+                anchor_pressure_pa=anchor_p,
+            )
+            plan_p = reanalysis._build_pressure_bracket_plan(plev, ps, target_sigma)
+            out_pp, anc_pp = reanalysis._apply_vertical_bracket_plan(
+                plan_p, field, anchor_field=anchor_field, anchor_pressure_pa=anchor_p
+            )
+            plan_h = reanalysis._build_hybrid_bracket_plan(ap, b, ps, target_sigma)
+            out_hp, anc_hp = reanalysis._apply_vertical_bracket_plan(
+                plan_h, field, anchor_field=anchor_field, anchor_pressure_pa=anchor_p
+            )
+
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warnings == []
+
+    # All four code paths must match identically (including NaN and anchored masks).
+    for out_cand, anc_cand in ((out_h, anc_h), (out_pp, anc_pp), (out_hp, anc_hp)):
+        np.testing.assert_array_equal(np.isnan(out_cand), np.isnan(out_p))
+        np.testing.assert_allclose(out_cand, out_p, equal_nan=True, rtol=0.0, atol=1e-12)
+        np.testing.assert_array_equal(anc_cand, anc_p)
+
+    # Non-finite endpoints yield NaN in their adjacent brackets, while finite exact hits survive.
+    assert np.isnan(out_p[0, 0, 0])  # exact hit on +inf level -> NaN
+    assert np.isnan(out_p[1, 0, 0])  # bracket (0, 1) with +inf endpoint -> NaN
+    assert out_p[2, 0, 0] == pytest.approx(250.0)  # exact hit on finite level 1 -> 250.0
+    assert np.isnan(out_p[1, 0, 2])  # opposing infinities -> NaN
+    assert np.isnan(out_p[5, 0, 0])  # +inf anchor -> NaN (not anchored)
+    assert not anc_p[5, 0, 0]
+    assert np.isnan(out_p[5, 1, 1])  # +inf deepest above-ground -> NaN (not anchored)
+    assert not anc_p[5, 1, 1]
+    assert np.isfinite(out_p[5, 1, 2])  # valid column uses anchor
+    assert anc_p[5, 1, 2]
+
+
 def test_import_openlbm_and_numpy_reanalysis_helpers_without_xarray() -> None:
     """import openlbm and pure-NumPy reanalysis helpers work when xarray is unavailable."""
     import os
