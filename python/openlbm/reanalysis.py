@@ -19,10 +19,10 @@ hybrid-sigma-pressure atmospheric datasets (ERA5, NCEP, CMIP, CF-1.8) onto any
 
 from __future__ import annotations
 
-import importlib
 import os
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, Union, overload
 
@@ -32,6 +32,7 @@ from .core import HdiffMomentumMode, VerticalScheme
 from .io import (
     _GRID_RELATIVE_WIND_STANDARD_NAMES,
     _grid_relative_wind_reason,
+    _import_xarray,
     _parse_unit,
     to_xarray,
     write_netcdf,
@@ -44,13 +45,7 @@ RD_DRY: float = 287.05
 
 def _require_xarray() -> Any:
     """Import and return ``xarray`` on demand with actionable install guidance."""
-    try:
-        return importlib.import_module("xarray")
-    except ImportError as exc:
-        raise ImportError(
-            "xarray is required for reanalysis dataset operations; install it with "
-            "`python -m pip install 'openlbm[xarray]'` or `python -m pip install xarray`."
-        ) from exc
+    return _import_xarray("reanalysis dataset operations")
 
 
 if TYPE_CHECKING:
@@ -72,8 +67,6 @@ else:
 
     xr = _LazyXarray()
     DatasetOrPath: TypeAlias = Union["xr.Dataset", str, os.PathLike[str]]
-
-
 _PLEV_COORD_ALIASES: tuple[str, ...] = (
     "level",
     "plev",
@@ -220,11 +213,18 @@ def _convert_pressure_to_pa(values: np.ndarray, units: object | None, label: str
                 f"{label} has no 'units' attribute and max value {max_val:g} looks like hPa; "
                 "set explicit pressure units ('Pa' or 'hPa') on the input variable."
             )
-        return values.astype(np.float64, copy=True)
+        return np.asarray(values, dtype=np.float64)
     parsed = _parse_unit(str(units))
     if parsed is not None and parsed[0] == "Pa":
         _, factor, offset = parsed
-        return values.astype(np.float64, copy=True) * factor + offset
+        arr = np.asarray(values, dtype=np.float64)
+        if factor == 1.0 and offset == 0.0:
+            return arr
+        if offset == 0.0:
+            return arr * factor
+        if factor == 1.0:
+            return arr + offset
+        return arr * factor + offset
     raise ValueError(f"Unsupported pressure units {units!r} for {label}")
 
 
@@ -242,22 +242,36 @@ def _convert_temperature_to_k(values: np.ndarray, units: object | None, label: s
                 "look like Celsius rather than Kelvin; "
                 "set explicit temperature units ('K' or 'degC') on the input variable."
             )
-        return values.astype(np.float64, copy=True)
+        return np.asarray(values, dtype=np.float64)
     parsed = _parse_unit(str(units))
     if parsed is not None and parsed[0] == "K":
         _, factor, offset = parsed
-        return values.astype(np.float64, copy=True) * factor + offset
+        arr = np.asarray(values, dtype=np.float64)
+        if factor == 1.0 and offset == 0.0:
+            return arr
+        if offset == 0.0:
+            return arr * factor
+        if factor == 1.0:
+            return arr + offset
+        return arr * factor + offset
     raise ValueError(f"Unsupported temperature units {units!r} for {label}")
 
 
 def _convert_wind_to_ms(values: np.ndarray, units: object | None, label: str) -> np.ndarray:
     u = _normalize_unit_str(units)
     if u == "":
-        return values.astype(np.float64, copy=True)
+        return np.asarray(values, dtype=np.float64)
     parsed = _parse_unit(str(units))
     if parsed is not None and parsed[0] == "m s-1":
         _, factor, offset = parsed
-        return values.astype(np.float64, copy=True) * factor + offset
+        arr = np.asarray(values, dtype=np.float64)
+        if factor == 1.0 and offset == 0.0:
+            return arr
+        if offset == 0.0:
+            return arr * factor
+        if factor == 1.0:
+            return arr + offset
+        return arr * factor + offset
     raise ValueError(f"Unsupported wind units {units!r} for {label}")
 
 
@@ -808,6 +822,58 @@ def _as_float64_preserving_mask(arr: Any) -> np.ndarray:
     return np.asarray(arr, dtype=np.float64)
 
 
+def _normalize_lat_lon_coords(
+    lat: np.ndarray,
+    lon: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate and normalize 1D ``(lat, lon)`` coordinates without touching 3D data arrays."""
+    lat = _as_float64_preserving_mask(lat)
+    lon = _as_float64_preserving_mask(lon)
+    if lat.ndim != 1 or lon.ndim != 1:
+        raise ValueError("Latitude and longitude coordinates must be 1D")
+    if not (np.all(np.isfinite(lat)) and np.all(np.isfinite(lon))):
+        raise ValueError("Latitude/longitude coordinates contain non-finite values")
+    if lat.size < 2 or lon.size < 2:
+        raise ValueError("Latitude and longitude coordinates must have at least 2 points")
+
+    dlat = np.diff(lat)
+    if np.all(dlat < 0.0):
+        lat = lat[::-1]
+    elif not np.all(dlat > 0.0):
+        raise ValueError("Latitude coordinate must be strictly monotonic")
+
+    if float(lat[0]) < -90.0 - 1e-6 or float(lat[-1]) > 90.0 + 1e-6:
+        raise ValueError(f"Latitude values out of [-90, 90] range: [{lat[0]}, {lat[-1]}]")
+
+    if lon.size >= 2 and np.isclose(
+        abs(float(lon[-1]) - float(lon[0])), 360.0, rtol=0.0, atol=1e-6
+    ):
+        lon = lon[:-1]
+    if lon.size < 2:
+        raise ValueError(
+            "Longitude coordinate must have at least 2 unique points after removing cyclic endpoint"
+        )
+
+    lon_wrapped = np.mod(lon, 360.0)
+    lon_wrapped = np.where(np.isclose(lon_wrapped, 360.0, rtol=0.0, atol=1e-9), 0.0, lon_wrapped)
+    if np.all(np.diff(lon_wrapped) > 1e-9):
+        lon_sorted = lon_wrapped
+    else:
+        order = np.argsort(lon_wrapped, kind="mergesort")
+        lon_sorted = lon_wrapped[order]
+        if np.any(np.diff(lon_sorted) <= 1e-9):
+            raise ValueError(
+                "Longitude coordinate contains duplicate values after wrapping to [0, 360)"
+            )
+
+    if float(lon_sorted[0]) + 360.0 - float(lon_sorted[-1]) <= 1e-9:
+        raise ValueError(
+            "Longitude coordinate contains duplicate values after wrapping to [0, 360)"
+        )
+
+    return lat, lon_sorted
+
+
 def _normalize_lat_lon_grid(
     arr: np.ndarray,
     lat: np.ndarray,
@@ -856,18 +922,23 @@ def _normalize_lat_lon_grid(
 
     lon_wrapped = np.mod(lon, 360.0)
     lon_wrapped = np.where(np.isclose(lon_wrapped, 360.0, rtol=0.0, atol=1e-9), 0.0, lon_wrapped)
-    order = np.argsort(lon_wrapped, kind="mergesort")
-    lon_sorted = lon_wrapped[order]
-    arr = np.take(arr, order, axis=-1)
+    if np.all(np.diff(lon_wrapped) > 1e-9):
+        lon_sorted = lon_wrapped
+    else:
+        order = np.argsort(lon_wrapped, kind="mergesort")
+        lon_sorted = lon_wrapped[order]
+        if np.any(np.diff(lon_sorted) <= 1e-9):
+            raise ValueError(
+                "Longitude coordinate contains duplicate values after wrapping to [0, 360)"
+            )
+        arr = np.take(arr, order, axis=-1)
 
-    if np.any(np.diff(lon_sorted) <= 1e-9) or (
-        float(lon_sorted[0]) + 360.0 - float(lon_sorted[-1]) <= 1e-9
-    ):
+    if float(lon_sorted[0]) + 360.0 - float(lon_sorted[-1]) <= 1e-9:
         raise ValueError(
             "Longitude coordinate contains duplicate values after wrapping to [0, 360)"
         )
 
-    return np.ascontiguousarray(arr, dtype=np.float64), lat, lon_sorted
+    return arr, lat, lon_sorted
 
 
 def _assert_same_grid(
@@ -919,6 +990,429 @@ def _validate_anchor_inputs(
             f"got anchor_field={af.shape}, anchor_pressure_pa={ap.shape}"
         )
     return af, ap
+
+
+@dataclass
+class _VerticalBracketPlan:
+    """Precomputed vertical interpolation brackets shared across u, v, and T."""
+
+    n_in: int
+    n_sigma: int
+    n_lat: int
+    n_lon: int
+    flip_vertical: bool
+    ps_arr: np.ndarray
+    sigma_arr: np.ndarray
+    has_any_geom_above: np.ndarray
+    deepest_geom_idx: np.ndarray
+    p_deepest_geom: np.ndarray
+    idx_lo_safe: np.ndarray
+    weight: np.ndarray
+    in_bracket: np.ndarray
+    floor_hit: np.ndarray
+    floor_at_hi: np.ndarray
+    ceil_hit: np.ndarray
+    ceil_at_lo: np.ndarray
+
+
+def _log_pressure_weight(
+    log_pt: np.ndarray,
+    log_p_lo: np.ndarray,
+    log_p_hi: np.ndarray,
+    p_t: np.ndarray,
+    p_lo: np.ndarray,
+    p_hi: np.ndarray,
+) -> np.ndarray:
+    """Compute ``(log_pt - log_p_lo) / (log_p_hi - log_p_lo)`` with safe 1-ULP linear fallback."""
+    denom = log_p_hi - log_p_lo
+    denom_pos = denom > 0.0
+    if np.all(denom_pos):
+        return (log_pt - log_p_lo) / denom
+    return np.where(
+        denom_pos,
+        (log_pt - log_p_lo) / np.where(denom_pos, denom, 1.0),
+        (p_t - p_lo) / (p_hi - p_lo),
+    )
+
+
+def _validate_hybrid_levels(
+    ap_pa: np.ndarray,
+    b_arr: np.ndarray,
+    ps_arr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Validate strict monotonicity and positivity of realized float64 hybrid pressures."""
+    ps_min = float(np.min(ps_arr))
+    ps_max = float(np.max(ps_arr))
+    p_at_min = ap_pa + b_arr * ps_min
+    p_at_max = ap_pa + b_arr * ps_max
+    if not (np.all(np.isfinite(p_at_min)) and np.all(np.isfinite(p_at_max))):
+        raise ValueError("Hybrid level pressures p = ap + b * ps must be finite and positive")
+
+    dp_at_min = np.diff(p_at_min)
+    dp_at_max = np.diff(p_at_max)
+
+    flip_vertical = False
+    if np.all(dp_at_min < 0.0) and np.all(dp_at_max < 0.0):
+        ap_pa = ap_pa[::-1]
+        b_arr = b_arr[::-1]
+        p_at_min = p_at_min[::-1]
+        p_at_max = p_at_max[::-1]
+        dp_at_min = -dp_at_min[::-1]
+        dp_at_max = -dp_at_max[::-1]
+        flip_vertical = True
+    elif not (np.all(dp_at_min > 0.0) and np.all(dp_at_max > 0.0)):
+        raise ValueError(
+            "Hybrid level pressures p = ap + b * ps must be strictly monotonic in every column"
+        )
+
+    # For any adjacent level pair whose endpoint gap is close enough to float64
+    # precision that an intermediate ps value could collapse realized pressures,
+    # verify strict monotonicity directly on 2D realized pressures (O(nlat*nlon)).
+    finfo = np.finfo(np.float64)
+    p_scale = np.maximum(p_at_max[:-1], p_at_max[1:])
+    safe_margin = 64.0 * finfo.eps * p_scale + 64.0 * finfo.tiny
+    suspect_levels = np.flatnonzero(np.minimum(dp_at_min, dp_at_max) <= safe_margin)
+    for k in suspect_levels:
+        p_lo_2d = ap_pa[k] + b_arr[k] * ps_arr
+        p_hi_2d = ap_pa[k + 1] + b_arr[k + 1] * ps_arr
+        if not np.all(p_hi_2d > p_lo_2d):
+            raise ValueError(
+                "Hybrid level pressures p = ap + b * ps must be strictly monotonic in every column"
+            )
+
+    p_min = float(p_at_min[0])
+    p_max = float(p_at_max[-1])
+    if not (np.isfinite(p_min) and np.isfinite(p_max)) or p_min <= 0.0:
+        raise ValueError("Hybrid level pressures p = ap + b * ps must be finite and positive")
+
+    return ap_pa, b_arr, flip_vertical
+
+
+def _hybrid_searchsorted_right(
+    ap_pa: np.ndarray,
+    b_arr: np.ndarray,
+    ps_arr: np.ndarray,
+    target_p: np.ndarray,
+) -> np.ndarray:
+    """Return ``cnt[j, i]`` = count of levels with ``ap[k] + b[k] * ps[j, i] <= target_p[j, i]``."""
+    n_hyb = ap_pa.size
+    lo = np.zeros(ps_arr.shape, dtype=np.int32)
+    hi = np.full(ps_arr.shape, n_hyb, dtype=np.int32)
+    n_iter = int(n_hyb).bit_length()
+    for _ in range(n_iter):
+        active = lo < hi
+        mid = (lo + hi) >> 1
+        mid_safe = np.where(active, mid, 0)
+        p_mid = ap_pa[mid_safe] + b_arr[mid_safe] * ps_arr
+        le = p_mid <= target_p
+        lo = np.where(active & le, mid + 1, lo)
+        hi = np.where(active & ~le, mid, hi)
+    return lo
+
+
+def _build_pressure_bracket_plan(
+    plev_arr: np.ndarray,
+    ps_arr: np.ndarray,
+    sigma_arr: np.ndarray,
+) -> _VerticalBracketPlan:
+    """Precompute vertical brackets for 1D ascending pressure levels onto ``sigma * ps``."""
+    n_plev = plev_arr.size
+    n_lat, n_lon = ps_arr.shape
+    n_sigma = sigma_arr.shape[0]
+    log_plev = np.log(plev_arr)
+
+    valid_ps = np.isfinite(ps_arr) & (ps_arr > 0.0)
+    cnt_above = np.where(
+        valid_ps,
+        np.searchsorted(plev_arr, np.where(valid_ps, ps_arr, -1.0), side="right"),
+        0,
+    ).astype(np.int32)
+    has_any_geom_above = cnt_above > 0
+    deepest_geom_idx = np.maximum(cnt_above - 1, 0)
+    p_deepest_geom = np.where(has_any_geom_above, plev_arr[deepest_geom_idx], np.nan)
+
+    idx_lo_all = np.empty((n_sigma, n_lat, n_lon), dtype=np.int32)
+    weight_all = np.empty((n_sigma, n_lat, n_lon), dtype=np.float64)
+    in_bracket_all = np.empty((n_sigma, n_lat, n_lon), dtype=bool)
+    floor_hit_all = np.zeros((n_sigma, n_lat, n_lon), dtype=bool)
+    floor_at_hi_all = np.zeros((n_sigma, n_lat, n_lon), dtype=bool)
+    ceil_hit_all = np.empty((n_sigma, n_lat, n_lon), dtype=bool)
+    ceil_at_lo_all = np.empty((n_sigma, n_lat, n_lon), dtype=bool)
+
+    for k in range(n_sigma):
+        p_t = sigma_arr[k] * ps_arr
+        valid_pt = np.isfinite(p_t) & (p_t > 0.0)
+        log_pt = np.where(valid_pt, np.log(np.where(valid_pt, p_t, 1.0)), np.nan)
+
+        idx_hi = np.searchsorted(plev_arr, np.where(valid_pt, p_t, -1.0), side="left").astype(
+            np.int32
+        )
+        idx_hi_safe = np.clip(idx_hi, 1, n_plev - 1)
+        idx_lo_safe = idx_hi_safe - 1
+
+        in_p_range = valid_pt & (p_t >= plev_arr[0]) & (p_t <= p_deepest_geom)
+        in_bracket_all[k] = in_p_range & has_any_geom_above & (idx_hi_safe <= deepest_geom_idx)
+
+        idx_exact = np.clip(idx_hi, 0, n_plev - 1)
+        ceil_hit_all[k] = (
+            valid_pt
+            & (idx_hi < n_plev)
+            & has_any_geom_above
+            & (idx_exact <= deepest_geom_idx)
+            & np.isclose(p_t, plev_arr[idx_exact], rtol=0.0, atol=1e-9)
+        )
+        ceil_at_lo_all[k] = idx_hi == 0
+
+        p_lo_k = plev_arr[idx_lo_safe]
+        p_t_safe = np.where(valid_pt, p_t, p_lo_k)
+        weight_all[k] = np.where(
+            valid_pt,
+            _log_pressure_weight(
+                log_pt,
+                log_plev[idx_lo_safe],
+                log_plev[idx_hi_safe],
+                p_t_safe,
+                p_lo_k,
+                plev_arr[idx_hi_safe],
+            ),
+            np.nan,
+        )
+        idx_lo_all[k] = idx_lo_safe
+
+    return _VerticalBracketPlan(
+        n_in=n_plev,
+        n_sigma=n_sigma,
+        n_lat=n_lat,
+        n_lon=n_lon,
+        flip_vertical=False,
+        ps_arr=ps_arr,
+        sigma_arr=sigma_arr,
+        has_any_geom_above=has_any_geom_above,
+        deepest_geom_idx=deepest_geom_idx,
+        p_deepest_geom=p_deepest_geom,
+        idx_lo_safe=idx_lo_all,
+        weight=weight_all,
+        in_bracket=in_bracket_all,
+        floor_hit=floor_hit_all,
+        floor_at_hi=floor_at_hi_all,
+        ceil_hit=ceil_hit_all,
+        ceil_at_lo=ceil_at_lo_all,
+    )
+
+
+def _build_hybrid_bracket_plan(
+    ap_pa: np.ndarray,
+    b_arr: np.ndarray,
+    ps_arr: np.ndarray,
+    sigma_arr: np.ndarray,
+) -> _VerticalBracketPlan:
+    """Precompute vertical brackets for hybrid-sigma-pressure levels onto ``sigma * ps``."""
+    ap_pa = _as_float64_preserving_mask(ap_pa)
+    b_arr = _as_float64_preserving_mask(b_arr)
+    ps_arr = _as_float64_preserving_mask(ps_arr)
+    sigma_arr = _validate_target_sigma(sigma_arr)
+
+    if not np.all(np.isfinite(ps_arr)) or float(np.min(ps_arr)) <= 0.0:
+        raise ValueError("True surface pressure ps_pa must be finite and strictly positive")
+    n_hyb = ap_pa.size
+    if n_hyb < 2:
+        raise ValueError("Hybrid-sigma-pressure input must have at least 2 vertical levels")
+    if ap_pa.shape != (n_hyb,) or b_arr.shape != (n_hyb,):
+        raise ValueError(
+            f"Hybrid coefficients must be 1D with length {n_hyb}, "
+            f"got ap={ap_pa.shape}, b={b_arr.shape}"
+        )
+    if not (np.all(np.isfinite(ap_pa)) and np.all(np.isfinite(b_arr))):
+        raise ValueError("Hybrid coefficients ap/a and b must be finite")
+    if np.any(ap_pa < 0.0) or np.any(b_arr < 0.0):
+        raise ValueError("Hybrid coefficients ap/a and b must be non-negative")
+
+    ap_pa, b_arr, flip_vertical = _validate_hybrid_levels(ap_pa, b_arr, ps_arr)
+    n_lat, n_lon = ps_arr.shape
+    n_sigma = sigma_arr.shape[0]
+
+    cnt_above = _hybrid_searchsorted_right(ap_pa, b_arr, ps_arr, ps_arr)
+    has_any_geom_above = cnt_above > 0
+    deepest_geom_idx = np.maximum(cnt_above - 1, 0)
+    p_deepest_geom = np.where(
+        has_any_geom_above,
+        ap_pa[deepest_geom_idx] + b_arr[deepest_geom_idx] * ps_arr,
+        np.nan,
+    )
+    p_top = ap_pa[0] + b_arr[0] * ps_arr
+
+    idx_lo_all = np.empty((n_sigma, n_lat, n_lon), dtype=np.int32)
+    weight_all = np.empty((n_sigma, n_lat, n_lon), dtype=np.float64)
+    in_bracket_all = np.empty((n_sigma, n_lat, n_lon), dtype=bool)
+    floor_hit_all = np.empty((n_sigma, n_lat, n_lon), dtype=bool)
+    floor_at_hi_all = np.empty((n_sigma, n_lat, n_lon), dtype=bool)
+    ceil_hit_all = np.empty((n_sigma, n_lat, n_lon), dtype=bool)
+    ceil_at_lo_all = np.empty((n_sigma, n_lat, n_lon), dtype=bool)
+
+    for k in range(n_sigma):
+        p_t = sigma_arr[k] * ps_arr
+        valid_pt = np.isfinite(p_t) & (p_t > 0.0)
+        log_pt = np.where(valid_pt, np.log(np.where(valid_pt, p_t, 1.0)), np.nan)
+
+        cnt = _hybrid_searchsorted_right(ap_pa, b_arr, ps_arr, p_t)
+        idx_lo_safe = np.clip(cnt - 1, 0, n_hyb - 2)
+        idx_hi_safe = idx_lo_safe + 1
+
+        in_p_range = valid_pt & (p_t >= p_top) & (p_t <= p_deepest_geom)
+        in_bracket_all[k] = in_p_range & has_any_geom_above & (idx_hi_safe <= deepest_geom_idx)
+
+        p_lo = ap_pa[idx_lo_safe] + b_arr[idx_lo_safe] * ps_arr
+        p_hi = ap_pa[idx_hi_safe] + b_arr[idx_hi_safe] * ps_arr
+        log_p_lo = np.log(p_lo)
+        log_p_hi = np.log(p_hi)
+        weight_all[k] = _log_pressure_weight(log_pt, log_p_lo, log_p_hi, p_t, p_lo, p_hi)
+        idx_lo_all[k] = idx_lo_safe
+
+        at_bottom = cnt == n_hyb
+        idx_floor = np.where(at_bottom, idx_hi_safe, idx_lo_safe)
+        p_floor = np.where(at_bottom, p_hi, p_lo)
+        floor_hit_all[k] = (
+            valid_pt
+            & (cnt >= 1)
+            & has_any_geom_above
+            & (idx_floor <= deepest_geom_idx)
+            & np.isclose(p_t, p_floor, rtol=0.0, atol=1e-9)
+        )
+        floor_at_hi_all[k] = at_bottom
+
+        at_top = cnt == 0
+        idx_ceil = np.where(at_top, idx_lo_safe, idx_hi_safe)
+        p_ceil = np.where(at_top, p_lo, p_hi)
+        ceil_hit_all[k] = (
+            valid_pt
+            & (cnt < n_hyb)
+            & has_any_geom_above
+            & (idx_ceil <= deepest_geom_idx)
+            & np.isclose(p_t, p_ceil, rtol=0.0, atol=1e-9)
+        )
+        ceil_at_lo_all[k] = at_top
+
+    return _VerticalBracketPlan(
+        n_in=n_hyb,
+        n_sigma=n_sigma,
+        n_lat=n_lat,
+        n_lon=n_lon,
+        flip_vertical=flip_vertical,
+        ps_arr=ps_arr,
+        sigma_arr=sigma_arr,
+        has_any_geom_above=has_any_geom_above,
+        deepest_geom_idx=deepest_geom_idx,
+        p_deepest_geom=p_deepest_geom,
+        idx_lo_safe=idx_lo_all,
+        weight=weight_all,
+        in_bracket=in_bracket_all,
+        floor_hit=floor_hit_all,
+        floor_at_hi=floor_at_hi_all,
+        ceil_hit=ceil_hit_all,
+        ceil_at_lo=ceil_at_lo_all,
+    )
+
+
+def _apply_vertical_bracket_plan(
+    plan: _VerticalBracketPlan,
+    field_arr: np.ndarray,
+    *,
+    anchor_field: np.ndarray | None = None,
+    anchor_pressure_pa: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply a precomputed vertical bracket plan to a single 3D field with isolated NaN masks."""
+    if plan.flip_vertical:
+        field_arr = field_arr[::-1, :, :]
+
+    af, ap_anchor = _validate_anchor_inputs(
+        anchor_field, anchor_pressure_pa, (plan.n_lat, plan.n_lon)
+    )
+    jj = np.arange(plan.n_lat, dtype=np.intp)[:, None]
+    ii = np.arange(plan.n_lon, dtype=np.intp)[None, :]
+
+    out = np.full((plan.n_sigma, plan.n_lat, plan.n_lon), np.nan, dtype=np.float64)
+    anchored = np.zeros((plan.n_sigma, plan.n_lat, plan.n_lon), dtype=bool)
+
+    use_anchor = af is not None and ap_anchor is not None
+    if use_anchor:
+        assert af is not None and ap_anchor is not None  # noqa: S101
+        val_deepest_geom = np.where(
+            plan.has_any_geom_above,
+            field_arr[plan.deepest_geom_idx, jj, ii],
+            np.nan,
+        )
+        deepest_geom_valid = plan.has_any_geom_above & np.isfinite(val_deepest_geom)
+        valid_anchor = (
+            deepest_geom_valid
+            & np.isfinite(af)
+            & np.isfinite(ap_anchor)
+            & (ap_anchor > plan.p_deepest_geom)
+            & (ap_anchor <= plan.ps_arr)
+        )
+        log_p_deepest = np.where(
+            valid_anchor,
+            np.log(np.where(valid_anchor, plan.p_deepest_geom, 1.0)),
+            np.nan,
+        )
+        log_p_anchor = np.where(
+            valid_anchor,
+            np.log(np.where(valid_anchor, ap_anchor, 1.0)),
+            np.nan,
+        )
+
+    for k in range(plan.n_sigma):
+        idx_lo_k = plan.idx_lo_safe[k]
+        idx_hi_k = idx_lo_k + 1
+        val_lo = field_arr[idx_lo_k, jj, ii]
+        val_hi = field_arr[idx_hi_k, jj, ii]
+        both_valid = plan.in_bracket[k] & np.isfinite(val_lo) & np.isfinite(val_hi)
+
+        level_out = np.full((plan.n_lat, plan.n_lon), np.nan, dtype=np.float64)
+        if np.any(both_valid):
+            w_v = plan.weight[k][both_valid]
+            level_out[both_valid] = (1.0 - w_v) * val_lo[both_valid] + w_v * val_hi[both_valid]
+
+        floor_hit_k = plan.floor_hit[k]
+        if np.any(floor_hit_k):
+            idx_floor = np.where(plan.floor_at_hi[k], idx_hi_k, idx_lo_k)
+            floor_val = field_arr[idx_floor, jj, ii]
+            level_out = np.where(floor_hit_k & np.isfinite(floor_val), floor_val, level_out)
+
+        ceil_hit_k = plan.ceil_hit[k]
+        if np.any(ceil_hit_k):
+            idx_ceil = np.where(plan.ceil_at_lo[k], idx_lo_k, idx_hi_k)
+            ceil_val = field_arr[idx_ceil, jj, ii]
+            level_out = np.where(ceil_hit_k & np.isfinite(ceil_val), ceil_val, level_out)
+
+        if use_anchor:
+            assert af is not None and ap_anchor is not None  # noqa: S101
+            p_t = plan.sigma_arr[k] * plan.ps_arr
+            valid_pt = np.isfinite(p_t) & (p_t > 0.0)
+            need_anchor = (
+                valid_pt
+                & ~np.isfinite(level_out)
+                & valid_anchor
+                & (p_t > plan.p_deepest_geom)
+                & (p_t <= ap_anchor)
+            )
+            if np.any(need_anchor):
+                p_t_a = p_t[need_anchor]
+                w_anchor = _log_pressure_weight(
+                    np.log(p_t_a),
+                    log_p_deepest[need_anchor],
+                    log_p_anchor[need_anchor],
+                    p_t_a,
+                    plan.p_deepest_geom[need_anchor],
+                    ap_anchor[need_anchor],
+                )
+                level_out[need_anchor] = (1.0 - w_anchor) * val_deepest_geom[
+                    need_anchor
+                ] + w_anchor * af[need_anchor]
+                anchored[k] = need_anchor
+
+        out[k] = level_out
+
+    return out, anchored
 
 
 def interpolate_pressure_to_sigma(
@@ -992,20 +1486,20 @@ def interpolate_pressure_to_sigma(
     n_sigma = sigma_arr.shape[0]
     log_plev = np.log(plev_arr)
 
-    # Mask underground pressure levels (p > ps) and any non-finite input values.
-    geom_above_ground = plev_arr[:, None, None] <= ps_arr[None, :, :]
-    above_ground_valid = geom_above_ground & np.isfinite(field_arr)
-    masked_field = np.where(above_ground_valid, field_arr, np.nan)
-
-    # Track the deepest geometrically above-ground source level at each column.
-    # Anchoring requires that exact deepest above-ground level to be valid so
-    # missing intermediate above-ground endpoints are never bridged.
-    has_any_geom_above = np.any(geom_above_ground, axis=0)
-    rev_idx = np.argmax(geom_above_ground[::-1, :, :], axis=0)
-    deepest_geom_idx = (n_plev - 1) - rev_idx
-    jj, ii = np.meshgrid(np.arange(n_lat), np.arange(n_lon), indexing="ij")
+    # Track the deepest geometrically above-ground source level at each column
+    # without materializing 3D mask arrays.
+    valid_ps = np.isfinite(ps_arr) & (ps_arr > 0.0)
+    cnt_above = np.where(
+        valid_ps,
+        np.searchsorted(plev_arr, np.where(valid_ps, ps_arr, -1.0), side="right"),
+        0,
+    ).astype(np.int32)
+    has_any_geom_above = cnt_above > 0
+    deepest_geom_idx = np.maximum(cnt_above - 1, 0)
+    jj = np.arange(n_lat, dtype=np.intp)[:, None]
+    ii = np.arange(n_lon, dtype=np.intp)[None, :]
     p_deepest_geom = np.where(has_any_geom_above, plev_arr[deepest_geom_idx], np.nan)
-    val_deepest_geom = np.where(has_any_geom_above, masked_field[deepest_geom_idx, jj, ii], np.nan)
+    val_deepest_geom = np.where(has_any_geom_above, field_arr[deepest_geom_idx, jj, ii], np.nan)
     deepest_geom_valid = has_any_geom_above & np.isfinite(val_deepest_geom)
 
     out = np.full((n_sigma, n_lat, n_lon), np.nan, dtype=np.float64)
@@ -1021,8 +1515,16 @@ def interpolate_pressure_to_sigma(
             & (ap > p_deepest_geom)
             & (ap <= ps_arr)
         )
-        log_p_deepest = np.where(valid_anchor, np.log(p_deepest_geom), np.nan)
-        log_p_anchor = np.where(valid_anchor, np.log(ap), np.nan)
+        log_p_deepest = np.where(
+            valid_anchor,
+            np.log(np.where(valid_anchor, p_deepest_geom, 1.0)),
+            np.nan,
+        )
+        log_p_anchor = np.where(
+            valid_anchor,
+            np.log(np.where(valid_anchor, ap, 1.0)),
+            np.nan,
+        )
 
     for k in range(n_sigma):
         p_t = sigma_arr[k] * ps_arr
@@ -1031,30 +1533,50 @@ def interpolate_pressure_to_sigma(
 
         # Find upper/lower bracket indices in ascending plev_arr:
         # plev_arr[idx_hi - 1] <= p_t <= plev_arr[idx_hi]
-        idx_hi = np.searchsorted(plev_arr, p_t, side="left")
+        idx_hi = np.searchsorted(plev_arr, np.where(valid_pt, p_t, -1.0), side="left").astype(
+            np.int32
+        )
         in_p_range = valid_pt & (p_t >= plev_arr[0]) & (p_t <= p_deepest_geom)
 
         idx_hi_safe = np.clip(idx_hi, 1, n_plev - 1)
         idx_lo_safe = idx_hi_safe - 1
 
-        val_lo = masked_field[idx_lo_safe, jj, ii]
-        val_hi = masked_field[idx_hi_safe, jj, ii]
-        both_valid = in_p_range & np.isfinite(val_lo) & np.isfinite(val_hi)
+        val_lo = field_arr[idx_lo_safe, jj, ii]
+        val_hi = field_arr[idx_hi_safe, jj, ii]
+        both_valid = (
+            in_p_range
+            & has_any_geom_above
+            & (idx_hi_safe <= deepest_geom_idx)
+            & np.isfinite(val_lo)
+            & np.isfinite(val_hi)
+        )
+
+        level_out = np.full((n_lat, n_lon), np.nan, dtype=np.float64)
+        if np.any(both_valid):
+            idx_lo_v = idx_lo_safe[both_valid]
+            idx_hi_v = idx_hi_safe[both_valid]
+            w_v = _log_pressure_weight(
+                log_pt[both_valid],
+                log_plev[idx_lo_v],
+                log_plev[idx_hi_v],
+                p_t[both_valid],
+                plev_arr[idx_lo_v],
+                plev_arr[idx_hi_v],
+            )
+            level_out[both_valid] = (1.0 - w_v) * val_lo[both_valid] + w_v * val_hi[both_valid]
 
         # Exact match on any valid above-ground level (including top or deepest level).
         idx_exact = np.clip(idx_hi, 0, n_plev - 1)
         exact_hit = (
-            valid_pt & (idx_hi < n_plev) & np.isclose(p_t, plev_arr[idx_exact], rtol=0.0, atol=1e-9)
+            valid_pt
+            & (idx_hi < n_plev)
+            & has_any_geom_above
+            & (idx_exact <= deepest_geom_idx)
+            & np.isclose(p_t, plev_arr[idx_exact], rtol=0.0, atol=1e-9)
         )
-        exact_val = masked_field[idx_exact, jj, ii]
-        exact_valid = exact_hit & np.isfinite(exact_val)
-
-        denom = log_plev[idx_hi_safe] - log_plev[idx_lo_safe]
-        weight = (log_pt - log_plev[idx_lo_safe]) / denom
-        interp_val = (1.0 - weight) * val_lo + weight * val_hi
-
-        level_out = np.where(both_valid, interp_val, np.nan)
-        level_out = np.where(exact_valid, exact_val, level_out)
+        if np.any(exact_hit):
+            exact_val = field_arr[idx_exact, jj, ii]
+            level_out = np.where(exact_hit & np.isfinite(exact_val), exact_val, level_out)
 
         if use_anchor:
             assert af is not None and ap is not None  # noqa: S101
@@ -1065,14 +1587,19 @@ def interpolate_pressure_to_sigma(
                 & (p_t > p_deepest_geom)
                 & (p_t <= ap)
             )
-            w_anchor = np.where(
-                need_anchor,
-                (log_pt - log_p_deepest) / np.where(need_anchor, log_p_anchor - log_p_deepest, 1.0),
-                0.0,
-            )
-            anchor_interp = (1.0 - w_anchor) * val_deepest_geom + w_anchor * af
-            level_out = np.where(need_anchor, anchor_interp, level_out)
-            anchored[k] = need_anchor
+            if np.any(need_anchor):
+                w_anchor = _log_pressure_weight(
+                    log_pt[need_anchor],
+                    log_p_deepest[need_anchor],
+                    log_p_anchor[need_anchor],
+                    p_t[need_anchor],
+                    p_deepest_geom[need_anchor],
+                    ap[need_anchor],
+                )
+                level_out[need_anchor] = (1.0 - w_anchor) * val_deepest_geom[
+                    need_anchor
+                ] + w_anchor * af[need_anchor]
+                anchored[k] = need_anchor
 
         out[k] = level_out
 
@@ -1093,7 +1620,7 @@ def interpolate_hybrid_to_sigma(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Interpolate a 3D hybrid-sigma-pressure field in ``ln(p)`` onto ``sigma * ps``.
 
-    Computes 3D level pressures from true surface pressure ``ps_pa`` using
+    Computes level pressures on demand from true surface pressure ``ps_pa`` using
     either ``p(k, j, i) = ap(k) + b(k) * ps(j, i)`` (when ``ap`` in Pa is
     supplied) or ``p(k, j, i) = a(k) * p0 + b(k) * ps(j, i)`` (when
     dimensionless ``a`` and reference pressure ``p0`` in Pa are supplied), then
@@ -1177,35 +1704,23 @@ def interpolate_hybrid_to_sigma(
     if np.any(ap_pa < 0.0) or np.any(b_arr < 0.0):
         raise ValueError("Hybrid coefficients ap/a and b must be non-negative")
 
-    p_3d = ap_pa[:, None, None] + b_arr[:, None, None] * ps_arr[None, :, :]
-    dp = np.diff(p_3d, axis=0)
-    if np.all(dp < 0.0):
-        p_3d = p_3d[::-1, :, :]
+    ap_pa, b_arr, flip_vertical = _validate_hybrid_levels(ap_pa, b_arr, ps_arr)
+    if flip_vertical:
         field_arr = field_arr[::-1, :, :]
-    elif not np.all(dp > 0.0):
-        raise ValueError(
-            "Hybrid level pressures p = ap + b * ps must be strictly monotonic in every column"
-        )
-    if not np.all(np.isfinite(p_3d)) or float(np.min(p_3d)) <= 0.0:
-        raise ValueError("Hybrid level pressures p = ap + b * ps must be finite and positive")
 
     af, ap_anchor = _validate_anchor_inputs(anchor_field, anchor_pressure_pa, (n_lat, n_lon))
 
     n_sigma = sigma_arr.shape[0]
-    log_p3d = np.log(p_3d)
-
-    # Mask any levels below the surface (p > ps) and any non-finite input values.
-    geom_above_ground = p_3d <= ps_arr[None, :, :]
-    above_ground_valid = geom_above_ground & np.isfinite(field_arr)
-    masked_field = np.where(above_ground_valid, field_arr, np.nan)
-
-    has_any_geom_above = np.any(geom_above_ground, axis=0)
-    rev_idx = np.argmax(geom_above_ground[::-1, :, :], axis=0)
-    deepest_geom_idx = (n_hyb - 1) - rev_idx
-    jj, ii = np.meshgrid(np.arange(n_lat), np.arange(n_lon), indexing="ij")
-    p_deepest_geom = np.where(has_any_geom_above, p_3d[deepest_geom_idx, jj, ii], np.nan)
-    val_deepest_geom = np.where(has_any_geom_above, masked_field[deepest_geom_idx, jj, ii], np.nan)
-    deepest_geom_valid = has_any_geom_above & np.isfinite(val_deepest_geom)
+    cnt_above = _hybrid_searchsorted_right(ap_pa, b_arr, ps_arr, ps_arr)
+    has_any_geom_above = cnt_above > 0
+    deepest_geom_idx = np.maximum(cnt_above - 1, 0)
+    jj = np.arange(n_lat, dtype=np.intp)[:, None]
+    ii = np.arange(n_lon, dtype=np.intp)[None, :]
+    p_deepest_geom = np.where(
+        has_any_geom_above,
+        ap_pa[deepest_geom_idx] + b_arr[deepest_geom_idx] * ps_arr,
+        np.nan,
+    )
 
     out = np.full((n_sigma, n_lat, n_lon), np.nan, dtype=np.float64)
     anchored = np.zeros((n_sigma, n_lat, n_lon), dtype=bool)
@@ -1213,6 +1728,8 @@ def interpolate_hybrid_to_sigma(
     use_anchor = af is not None and ap_anchor is not None
     if use_anchor:
         assert af is not None and ap_anchor is not None  # noqa: S101
+        val_deepest_geom = np.where(has_any_geom_above, field_arr[deepest_geom_idx, jj, ii], np.nan)
+        deepest_geom_valid = has_any_geom_above & np.isfinite(val_deepest_geom)
         valid_anchor = (
             deepest_geom_valid
             & np.isfinite(af)
@@ -1220,47 +1737,83 @@ def interpolate_hybrid_to_sigma(
             & (ap_anchor > p_deepest_geom)
             & (ap_anchor <= ps_arr)
         )
-        log_p_deepest = np.where(valid_anchor, np.log(p_deepest_geom), np.nan)
-        log_p_anchor = np.where(valid_anchor, np.log(ap_anchor), np.nan)
+        log_p_deepest = np.where(
+            valid_anchor,
+            np.log(np.where(valid_anchor, p_deepest_geom, 1.0)),
+            np.nan,
+        )
+        log_p_anchor = np.where(
+            valid_anchor,
+            np.log(np.where(valid_anchor, ap_anchor, 1.0)),
+            np.nan,
+        )
 
-    p_top = p_3d[0]
+    p_top = ap_pa[0] + b_arr[0] * ps_arr
 
     for k in range(n_sigma):
         p_t = sigma_arr[k] * ps_arr
         valid_pt = np.isfinite(p_t) & (p_t > 0.0)
         log_pt = np.where(valid_pt, np.log(np.where(valid_pt, p_t, 1.0)), np.nan)
 
-        # Since p_3d is strictly ascending along axis 0 in every column,
-        # cnt = number of levels with p_3d <= p_t.
-        cnt = np.sum(p_3d <= p_t[None, :, :], axis=0)
+        cnt = _hybrid_searchsorted_right(ap_pa, b_arr, ps_arr, p_t)
         idx_lo_safe = np.clip(cnt - 1, 0, n_hyb - 2)
         idx_hi_safe = idx_lo_safe + 1
 
         in_p_range = valid_pt & (p_t >= p_top) & (p_t <= p_deepest_geom)
-        val_lo = masked_field[idx_lo_safe, jj, ii]
-        val_hi = masked_field[idx_hi_safe, jj, ii]
-        both_valid = in_p_range & np.isfinite(val_lo) & np.isfinite(val_hi)
+        val_lo = field_arr[idx_lo_safe, jj, ii]
+        val_hi = field_arr[idx_hi_safe, jj, ii]
+        both_valid = (
+            in_p_range
+            & has_any_geom_above
+            & (idx_hi_safe <= deepest_geom_idx)
+            & np.isfinite(val_lo)
+            & np.isfinite(val_hi)
+        )
 
-        log_p_lo = log_p3d[idx_lo_safe, jj, ii]
-        log_p_hi = log_p3d[idx_hi_safe, jj, ii]
-        weight = (log_pt - log_p_lo) / (log_p_hi - log_p_lo)
-        interp_val = (1.0 - weight) * val_lo + weight * val_hi
-        level_out = np.where(both_valid, interp_val, np.nan)
+        p_lo = ap_pa[idx_lo_safe] + b_arr[idx_lo_safe] * ps_arr
+        p_hi = ap_pa[idx_hi_safe] + b_arr[idx_hi_safe] * ps_arr
+        level_out = np.full((n_lat, n_lon), np.nan, dtype=np.float64)
+        if np.any(both_valid):
+            p_lo_v = p_lo[both_valid]
+            p_hi_v = p_hi[both_valid]
+            w_v = _log_pressure_weight(
+                log_pt[both_valid],
+                np.log(p_lo_v),
+                np.log(p_hi_v),
+                p_t[both_valid],
+                p_lo_v,
+                p_hi_v,
+            )
+            level_out[both_valid] = (1.0 - w_v) * val_lo[both_valid] + w_v * val_hi[both_valid]
 
         # Exact hits on either the floor (cnt - 1) or ceiling (cnt) level.
-        idx_floor = np.clip(cnt - 1, 0, n_hyb - 1)
+        at_bottom = cnt == n_hyb
+        idx_floor = np.where(at_bottom, idx_hi_safe, idx_lo_safe)
+        p_floor = np.where(at_bottom, p_hi, p_lo)
         floor_hit = (
-            valid_pt & (cnt >= 1) & np.isclose(p_t, p_3d[idx_floor, jj, ii], rtol=0.0, atol=1e-9)
+            valid_pt
+            & (cnt >= 1)
+            & has_any_geom_above
+            & (idx_floor <= deepest_geom_idx)
+            & np.isclose(p_t, p_floor, rtol=0.0, atol=1e-9)
         )
-        floor_val = masked_field[idx_floor, jj, ii]
-        level_out = np.where(floor_hit & np.isfinite(floor_val), floor_val, level_out)
+        if np.any(floor_hit):
+            floor_val = field_arr[idx_floor, jj, ii]
+            level_out = np.where(floor_hit & np.isfinite(floor_val), floor_val, level_out)
 
-        idx_ceil = np.clip(cnt, 0, n_hyb - 1)
+        at_top = cnt == 0
+        idx_ceil = np.where(at_top, idx_lo_safe, idx_hi_safe)
+        p_ceil = np.where(at_top, p_lo, p_hi)
         ceil_hit = (
-            valid_pt & (cnt < n_hyb) & np.isclose(p_t, p_3d[idx_ceil, jj, ii], rtol=0.0, atol=1e-9)
+            valid_pt
+            & (cnt < n_hyb)
+            & has_any_geom_above
+            & (idx_ceil <= deepest_geom_idx)
+            & np.isclose(p_t, p_ceil, rtol=0.0, atol=1e-9)
         )
-        ceil_val = masked_field[idx_ceil, jj, ii]
-        level_out = np.where(ceil_hit & np.isfinite(ceil_val), ceil_val, level_out)
+        if np.any(ceil_hit):
+            ceil_val = field_arr[idx_ceil, jj, ii]
+            level_out = np.where(ceil_hit & np.isfinite(ceil_val), ceil_val, level_out)
 
         if use_anchor:
             assert af is not None and ap_anchor is not None  # noqa: S101
@@ -1271,37 +1824,40 @@ def interpolate_hybrid_to_sigma(
                 & (p_t > p_deepest_geom)
                 & (p_t <= ap_anchor)
             )
-            w_anchor = np.where(
-                need_anchor,
-                (log_pt - log_p_deepest) / np.where(need_anchor, log_p_anchor - log_p_deepest, 1.0),
-                0.0,
-            )
-            anchor_interp = (1.0 - w_anchor) * val_deepest_geom + w_anchor * af
-            level_out = np.where(need_anchor, anchor_interp, level_out)
-            anchored[k] = need_anchor
+            if np.any(need_anchor):
+                w_anchor = _log_pressure_weight(
+                    log_pt[need_anchor],
+                    log_p_deepest[need_anchor],
+                    log_p_anchor[need_anchor],
+                    p_t[need_anchor],
+                    p_deepest_geom[need_anchor],
+                    ap_anchor[need_anchor],
+                )
+                level_out[need_anchor] = (1.0 - w_anchor) * val_deepest_geom[
+                    need_anchor
+                ] + w_anchor * af[need_anchor]
+                anchored[k] = need_anchor
 
         out[k] = level_out
 
     return out, anchored
 
 
-def regrid_horizontal_to_gaussian(
+def _regrid_horizontal_to_gaussian_impl(
     field: np.ndarray,
     src_lat: np.ndarray,
     src_lon: np.ndarray,
     dst_lat: np.ndarray,
     dst_lon: np.ndarray,
+    *,
+    normalized: bool = False,
 ) -> np.ndarray:
-    """Bilinearly regrid ``(..., nlat, nlon)`` onto ``(dst_lat, dst_lon)`` in pure NumPy.
-
-    Accepts strictly ascending or descending source latitudes and ``[0, 360)``,
-    ``[-180, 180)``, or cyclic-endpoint longitudes. Requires verified global
-    latitude coverage (no poleward extrapolation) and global regular periodic
-    longitude coverage on ``[0, 360)`` (no regional longitude extrapolation).
-    Any ``NaN`` corner in the 2x2 source stencil propagates as ``NaN`` so masks
-    are strictly retained.
-    """
-    field_norm, lat_norm, lon_norm = _normalize_lat_lon_grid(field, src_lat, src_lon)
+    if normalized:
+        field_norm = _as_float64_preserving_mask(field)
+        lat_norm = _as_float64_preserving_mask(src_lat)
+        lon_norm = _as_float64_preserving_mask(src_lon)
+    else:
+        field_norm, lat_norm, lon_norm = _normalize_lat_lon_grid(field, src_lat, src_lon)
     dst_lat_arr = _as_float64_preserving_mask(dst_lat)
     dst_lon_arr = _as_float64_preserving_mask(dst_lon)
 
@@ -1367,6 +1923,27 @@ def regrid_horizontal_to_gaussian(
     return np.ascontiguousarray(out, dtype=np.float64)
 
 
+def regrid_horizontal_to_gaussian(
+    field: np.ndarray,
+    src_lat: np.ndarray,
+    src_lon: np.ndarray,
+    dst_lat: np.ndarray,
+    dst_lon: np.ndarray,
+) -> np.ndarray:
+    """Bilinearly regrid ``(..., nlat, nlon)`` onto ``(dst_lat, dst_lon)`` in pure NumPy.
+
+    Accepts strictly ascending or descending source latitudes and ``[0, 360)``,
+    ``[-180, 180)``, or cyclic-endpoint longitudes. Requires verified global
+    latitude coverage (no poleward extrapolation) and global regular periodic
+    longitude coverage on ``[0, 360)`` (no regional longitude extrapolation).
+    Any ``NaN`` corner in the 2x2 source stencil propagates as ``NaN`` so masks
+    are strictly retained.
+    """
+    return _regrid_horizontal_to_gaussian_impl(
+        field, src_lat, src_lon, dst_lat, dst_lon, normalized=False
+    )
+
+
 def _extract_2d_field(
     ds: xr.Dataset,
     var_name: str,
@@ -1393,6 +1970,44 @@ def _extract_2d_field(
     lon_vals = np.asarray(da.coords[londim].values, dtype=np.float64)
     arr, lat_vals, lon_vals = _normalize_lat_lon_grid(arr, lat_vals, lon_vals)
     return arr, lat_vals, lon_vals, timestamp
+
+
+def _inspect_3d_pressure_meta(
+    ds: xr.Dataset,
+    var_name: str,
+    *,
+    time_index: int | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, object | None]:
+    """Validate 3D pressure-level variable metadata and return ``(plev_pa, lat, lon, ts)``."""
+    da, timestamp = _select_time_slice(ds[var_name], time_index)
+    pdim = _find_dim_name(da, _PLEV_COORD_ALIASES, "pressure level")
+    latdim = _find_dim_name(da, _LAT_COORD_ALIASES, "latitude")
+    londim = _find_dim_name(da, _LON_COORD_ALIASES, "longitude")
+    if da.ndim != 3:
+        raise ValueError(
+            f"Expected 3D pressure-level variable for '{var_name}' after time selection, "
+            f"got dims={tuple(da.dims)}"
+        )
+    plev_coord = ds.coords[pdim] if pdim in ds.coords else da.coords[pdim]
+    plev_pa = _convert_pressure_to_pa(
+        np.asarray(plev_coord.values, dtype=np.float64),
+        plev_coord.attrs.get("units"),
+        f"pressure coordinate '{pdim}'",
+    )
+    if plev_pa.ndim != 1 or plev_pa.size < 2 or not np.all(np.isfinite(plev_pa)):
+        raise ValueError(f"Pressure coordinate '{pdim}' must be a finite 1D array with >= 2 levels")
+    if np.any(plev_pa <= 0.0):
+        raise ValueError(f"Pressure coordinate '{pdim}' must be strictly positive")
+    dp = np.diff(plev_pa)
+    if np.all(dp < 0.0):
+        plev_pa = plev_pa[::-1]
+    elif not np.all(dp > 0.0):
+        raise ValueError(f"Pressure coordinate '{pdim}' must be strictly monotonic")
+
+    lat_vals = np.asarray(da.coords[latdim].values, dtype=np.float64)
+    lon_vals = np.asarray(da.coords[londim].values, dtype=np.float64)
+    lat_vals, lon_vals = _normalize_lat_lon_coords(lat_vals, lon_vals)
+    return plev_pa, lat_vals, lon_vals, timestamp
 
 
 def _extract_3d_pressure_field(
@@ -1662,6 +2277,42 @@ def _assert_consistent_surface_pressure(
             f"Surface pressure values conflict between {ref_label} and {other_label}: "
             f"max absolute difference is {max_diff:.3g} Pa."
         )
+
+
+def _inspect_3d_hybrid_meta(
+    ds: xr.Dataset,
+    var_name: str,
+    *,
+    time_index: int | None,
+    ap_var: str | None = None,
+    a_var: str | None = None,
+    b_var: str | None = None,
+    p0_var: str | None = None,
+    p0: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, object | None]:
+    """Validate 3D hybrid-level variable metadata and return ``(ap_pa, b, lat, lon, ts)``."""
+    da, timestamp = _select_time_slice(ds[var_name], time_index)
+    latdim = _find_dim_name(da, _LAT_COORD_ALIASES, "latitude")
+    londim = _find_dim_name(da, _LON_COORD_ALIASES, "longitude")
+    if da.ndim != 3:
+        raise ValueError(
+            f"Expected 3D hybrid-level variable for '{var_name}' after time selection, "
+            f"got dims={tuple(da.dims)}"
+        )
+    remaining = [str(d) for d in da.dims if d not in (latdim, londim)]
+    if len(remaining) != 1:
+        raise ValueError(
+            f"Could not uniquely identify vertical hybrid dimension on '{var_name}' "
+            f"(dims={tuple(da.dims)})"
+        )
+    vdim = remaining[0]
+    ap_pa, b_arr = _resolve_hybrid_coefficients(
+        ds, vdim, ap_var=ap_var, a_var=a_var, b_var=b_var, p0_var=p0_var, p0=p0
+    )
+    lat_vals = np.asarray(da.coords[latdim].values, dtype=np.float64)
+    lon_vals = np.asarray(da.coords[londim].values, dtype=np.float64)
+    lat_vals, lon_vals = _normalize_lat_lon_coords(lat_vals, lon_vals)
+    return ap_pa, b_arr, lat_vals, lon_vals, timestamp
 
 
 def _extract_3d_hybrid_field(
@@ -2283,33 +2934,30 @@ def _prepare_basic_state_with_diagnostics(
             )
 
         if is_hybrid:
-            u_in, ap_u, b_u, lat_u, lon_u, ts_u = _extract_3d_hybrid_field(
+            ap_u, b_u, lat_u, lon_u, ts_u = _inspect_3d_hybrid_meta(
                 ds_u,
                 resolved_u,
                 time_index=time_index,
-                unit_converter=_convert_wind_to_ms,
                 ap_var=ap_var,
                 a_var=a_var,
                 b_var=b_var,
                 p0_var=p0_var,
                 p0=p0,
             )
-            v_in, ap_v, b_v, lat_v, lon_v, ts_v = _extract_3d_hybrid_field(
+            ap_v, b_v, lat_v, lon_v, ts_v = _inspect_3d_hybrid_meta(
                 ds_v,
                 resolved_v,
                 time_index=time_index,
-                unit_converter=_convert_wind_to_ms,
                 ap_var=ap_var,
                 a_var=a_var,
                 b_var=b_var,
                 p0_var=p0_var,
                 p0=p0,
             )
-            t_in, ap_t, b_t, lat_t, lon_t, ts_t = _extract_3d_hybrid_field(
+            ap_t, b_t, lat_t, lon_t, ts_t = _inspect_3d_hybrid_meta(
                 ds_t,
                 resolved_t,
                 time_index=time_index,
-                unit_converter=_convert_temperature_to_k,
                 ap_var=ap_var,
                 a_var=a_var,
                 b_var=b_var,
@@ -2326,14 +2974,14 @@ def _prepare_basic_state_with_diagnostics(
             plev_u: np.ndarray | None = None
             src_nlev = ap_u.size
         else:
-            u_in, plev_u, lat_u, lon_u, ts_u = _extract_3d_pressure_field(
-                ds_u, resolved_u, time_index=time_index, unit_converter=_convert_wind_to_ms
+            plev_u, lat_u, lon_u, ts_u = _inspect_3d_pressure_meta(
+                ds_u, resolved_u, time_index=time_index
             )
-            v_in, plev_v, lat_v, lon_v, ts_v = _extract_3d_pressure_field(
-                ds_v, resolved_v, time_index=time_index, unit_converter=_convert_wind_to_ms
+            plev_v, lat_v, lon_v, ts_v = _inspect_3d_pressure_meta(
+                ds_v, resolved_v, time_index=time_index
             )
-            t_in, plev_t, lat_t, lon_t, ts_t = _extract_3d_pressure_field(
-                ds_t, resolved_t, time_index=time_index, unit_converter=_convert_temperature_to_k
+            plev_t, lat_t, lon_t, ts_t = _inspect_3d_pressure_meta(
+                ds_t, resolved_t, time_index=time_index
             )
             if not (np.allclose(plev_u, plev_v) and np.allclose(plev_u, plev_t)):
                 raise ValueError("Pressure levels of u, v, and T must match")
@@ -2473,71 +3121,92 @@ def _prepare_basic_state_with_diagnostics(
                 target_hdiff_mode = template.hdiff_momentum_mode.name.lower()
 
         if is_hybrid:
-            u_sig, anchored_u = interpolate_hybrid_to_sigma(
-                u_in,
-                ps_src,
-                target_sigma,
-                ap=ap_u,
-                b=b_u,
-                anchor_field=anchor_u,
-                anchor_pressure_pa=p_anchor_uv,
-            )
-            v_sig, anchored_v = interpolate_hybrid_to_sigma(
-                v_in,
-                ps_src,
-                target_sigma,
-                ap=ap_u,
-                b=b_u,
-                anchor_field=anchor_v,
-                anchor_pressure_pa=p_anchor_uv,
-            )
-            t_sig, anchored_t = interpolate_hybrid_to_sigma(
-                t_in,
-                ps_src,
-                target_sigma,
-                ap=ap_u,
-                b=b_u,
-                anchor_field=anchor_t,
-                anchor_pressure_pa=p_anchor_t,
-            )
+            bracket_plan = _build_hybrid_bracket_plan(ap_u, b_u, ps_src, target_sigma)
             p_3d_top = float(
                 np.max(np.minimum(ap_u[0] + b_u[0] * ps_src, ap_u[-1] + b_u[-1] * ps_src))
             )
         else:
             assert plev_u is not None  # noqa: S101
-            u_sig, anchored_u = interpolate_pressure_to_sigma(
-                u_in,
-                plev_u,
-                ps_src,
-                target_sigma,
-                anchor_field=anchor_u,
-                anchor_pressure_pa=p_anchor_uv,
-            )
-            v_sig, anchored_v = interpolate_pressure_to_sigma(
-                v_in,
-                plev_u,
-                ps_src,
-                target_sigma,
-                anchor_field=anchor_v,
-                anchor_pressure_pa=p_anchor_uv,
-            )
-            t_sig, anchored_t = interpolate_pressure_to_sigma(
-                t_in,
-                plev_u,
-                ps_src,
-                target_sigma,
-                anchor_field=anchor_t,
-                anchor_pressure_pa=p_anchor_t,
-            )
+            bracket_plan = _build_pressure_bracket_plan(plev_u, ps_src, target_sigma)
             p_3d_top = float(plev_u[0])
 
-        # Remap horizontally onto the target DryLBM Gaussian latitudes and longitudes.
-        u_native = regrid_horizontal_to_gaussian(u_sig, lat_u, lon_u, target_lat, target_lon)
-        v_native = regrid_horizontal_to_gaussian(v_sig, lat_u, lon_u, target_lat, target_lon)
-        t_native = regrid_horizontal_to_gaussian(t_sig, lat_u, lon_u, target_lat, target_lon)
-        ps_native = regrid_horizontal_to_gaussian(ps_src, lat_u, lon_u, target_lat, target_lon)
+        def _extract_3d_var(
+            ds_var: xr.Dataset,
+            var_name: str,
+            unit_converter: Callable[[np.ndarray, object | None, str], np.ndarray],
+        ) -> np.ndarray:
+            if is_hybrid:
+                arr_3d, _, _, _, _, _ = _extract_3d_hybrid_field(
+                    ds_var,
+                    var_name,
+                    time_index=time_index,
+                    unit_converter=unit_converter,
+                    ap_var=ap_var,
+                    a_var=a_var,
+                    b_var=b_var,
+                    p0_var=p0_var,
+                    p0=p0,
+                )
+                return arr_3d
+            arr_3d, _, _, _, _ = _extract_3d_pressure_field(
+                ds_var,
+                var_name,
+                time_index=time_index,
+                unit_converter=unit_converter,
+            )
+            return arr_3d
 
-        anchored_any = anchored_u | anchored_v | anchored_t
+        # Process u, v, and T sequentially using the shared vertical bracket plan,
+        # releasing each full-resolution 3D input array as soon as vertical
+        # interpolation finishes for that variable.
+        u_in = _extract_3d_var(ds_u, resolved_u, _convert_wind_to_ms)
+        u_sig, anchored_any = _apply_vertical_bracket_plan(
+            bracket_plan,
+            u_in,
+            anchor_field=anchor_u,
+            anchor_pressure_pa=p_anchor_uv,
+        )
+        del u_in
+        u_native = _regrid_horizontal_to_gaussian_impl(
+            u_sig, lat_u, lon_u, target_lat, target_lon, normalized=True
+        )
+        del u_sig
+
+        v_in = _extract_3d_var(ds_v, resolved_v, _convert_wind_to_ms)
+        v_sig, anchored_v = _apply_vertical_bracket_plan(
+            bracket_plan,
+            v_in,
+            anchor_field=anchor_v,
+            anchor_pressure_pa=p_anchor_uv,
+        )
+        del v_in
+        anchored_any |= anchored_v
+        del anchored_v
+        v_native = _regrid_horizontal_to_gaussian_impl(
+            v_sig, lat_u, lon_u, target_lat, target_lon, normalized=True
+        )
+        del v_sig
+
+        t_in = _extract_3d_var(ds_t, resolved_t, _convert_temperature_to_k)
+        t_sig, anchored_t = _apply_vertical_bracket_plan(
+            bracket_plan,
+            t_in,
+            anchor_field=anchor_t,
+            anchor_pressure_pa=p_anchor_t,
+        )
+        del t_in
+        del bracket_plan
+        anchored_any |= anchored_t
+        del anchored_t
+        t_native = _regrid_horizontal_to_gaussian_impl(
+            t_sig, lat_u, lon_u, target_lat, target_lon, normalized=True
+        )
+        del t_sig
+
+        ps_native = _regrid_horizontal_to_gaussian_impl(
+            ps_src, lat_u, lon_u, target_lat, target_lon, normalized=True
+        )
+
         anchor_pct_by_level = [
             100.0 * float(np.mean(anchored_any[k])) for k in range(target_sigma.size)
         ]
