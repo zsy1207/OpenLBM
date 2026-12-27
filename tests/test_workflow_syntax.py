@@ -49,6 +49,43 @@ def test_all_workflows_yaml_and_release_gate():
     )
     for publisher in ("publish-release", "publish-pypi"):
         assert jobs[publisher]["if"] == expected_gate
+    github_release = jobs["publish-release"]
+    assert github_release["environment"] == {"name": "github-release"}
+    assert github_release["permissions"] == {
+        "contents": "write",
+        "id-token": "write",
+        "attestations": "write",
+        "actions": "read",
+    }
+    assert "stage-release" in github_release["needs"]
+    names = [step["name"] for step in github_release["steps"]]
+    assert (
+        names.index("Verify exact staged bytes and independent deployment approval")
+        < names.index("Generate SLSA build provenance attestations")
+        < names.index("Publish GitHub Release")
+    )
+    stage_job = jobs["stage-release"]
+    assert stage_job["permissions"] == {"contents": "read", "actions": "read"}
+    preflight = next(step for step in stage_job["steps"] if step.get("id") == "release-protection")
+    assert preflight["if"] == (
+        "github.repository == 'zsy1207/OpenLBM' && "
+        "github.event_name == 'push' && github.ref_type == 'tag'"
+    )
+    seal = next(step for step in stage_job["steps"] if step.get("id") == "seal-release")
+    assert stage_job["steps"].index(preflight) < stage_job["steps"].index(seal)
+    assert (
+        stage_job["outputs"]["release_approval_sha256"]
+        == "${{ steps.seal-release.outputs.sha256 }}"
+    )
+    verifier = next(
+        step
+        for step in github_release["steps"]
+        if "independent deployment approval" in step["name"]
+    )
+    assert (
+        verifier["env"]["APPROVAL_SHA256"]
+        == "${{ needs.stage-release.outputs.release_approval_sha256 }}"
+    )
     pypi = jobs["publish-pypi"]
     assert pypi["needs"] == ["verify-and-build", "stage-release", "publish-release"]
     assert pypi["environment"]["name"] == "pypi"
