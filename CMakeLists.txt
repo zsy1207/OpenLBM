@@ -127,6 +127,7 @@ if(_openlbm_enable_avx2_dispatch)
     set(_openlbm_avx2_sources
         cpp/src/spectral_kernels_avx2.cpp
         cpp/src/spectral_panels_avx2.cpp
+        cpp/src/spectral_packed_avx2.cpp
         cpp/src/zonal_preconditioner_kernels_avx2.cpp
         cpp/src/operator_kernels_avx2.cpp
         cpp/src/solver_kernels_avx2.cpp
@@ -150,6 +151,39 @@ if(_openlbm_enable_avx2_dispatch)
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
             COMPILE_OPTIONS "-mavx2;-mfma;-fno-lto"
         )
+    endif()
+endif()
+
+# The old scalar reduction is contraction-sensitive. Only the canonical portable
+# GCC 14 Linux Release build has been validated bitwise for the packed path.
+# Keep nondefault flags/configurations and embedding projects on the old kernel.
+# Project/toolchain hooks can append otherwise invisible source-specific flags.
+# Keep those builds on the original path; the definition is private to the AVX2 TU.
+if(_openlbm_enable_avx2_dispatch AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+   AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 14
+   AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 15
+   AND CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR
+   AND NOT CMAKE_CROSSCOMPILING AND NOT CMAKE_TOOLCHAIN_FILE
+   AND NOT CMAKE_PROJECT_INCLUDE AND NOT CMAKE_PROJECT_INCLUDE_BEFORE
+   AND NOT CMAKE_PROJECT_TOP_LEVEL_INCLUDES
+   AND NOT CMAKE_PROJECT_openlbm_INCLUDE AND NOT CMAKE_PROJECT_openlbm_INCLUDE_BEFORE
+   AND NOT CMAKE_USER_MAKE_RULES_OVERRIDE AND NOT CMAKE_USER_MAKE_RULES_OVERRIDE_CXX
+   AND NOT CMAKE_CXX_COMPILER_ARG1 AND NOT CMAKE_CXX_FLAGS
+   AND NOT CMAKE_INTERPROCEDURAL_OPTIMIZATION AND NOT CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE)
+    separate_arguments(_openlbm_release_flags NATIVE_COMMAND "${CMAKE_CXX_FLAGS_RELEASE}")
+    if(_openlbm_release_flags STREQUAL "-O3;-DNDEBUG")
+        # Evaluate target (including inherited/transitive) compile options for
+        # each configuration. Do not infer the optimization level from its name.
+        set(_openlbm_canonical_option "^(-Wall|-Wextra|-Wshadow|-Werror|-ffp-contract=fast|-fno-math-errno|-fno-trapping-math|-fcx-limited-range|-march=x86-64|-mtune=generic|-fopenmp|SHELL:-fopenmp)$")
+        set(_openlbm_extra_options "$<FILTER:$<TARGET_PROPERTY:COMPILE_OPTIONS>,EXCLUDE,${_openlbm_canonical_option}>")
+        set(_openlbm_no_option_override "$<NOT:$<BOOL:${_openlbm_extra_options}>>")
+        set(_openlbm_no_target_flags "$<NOT:$<BOOL:$<TARGET_PROPERTY:COMPILE_FLAGS>>>")
+        # Stock ccache/sccache only; an unknown launcher can inject unreported flags.
+        set(_openlbm_extra_launcher "$<FILTER:$<TARGET_PROPERTY:CXX_COMPILER_LAUNCHER>,EXCLUDE,^(.*/)?(ccache|sccache)$>")
+        set(_openlbm_no_launcher_override "$<NOT:$<BOOL:${_openlbm_extra_launcher}>>")
+        set_property(SOURCE cpp/src/spectral_kernels_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+            "$<$<AND:$<CONFIG:Release>,${_openlbm_no_option_override},${_openlbm_no_target_flags},${_openlbm_no_launcher_override}>:OPENLBM_GCC14_CANONICAL_SCALAR=1>")
     endif()
 endif()
 
@@ -734,6 +768,8 @@ else()
             endif()
             add_test(NAME cpp_spectral_batch_test_avx2_fma_panels COMMAND cpp_spectral_batch_test)
             set_tests_properties(cpp_spectral_batch_test_avx2_fma_panels PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-panels")
+            add_test(NAME cpp_spectral_batch_test_avx2_fma_packed COMMAND cpp_spectral_batch_test)
+            set_tests_properties(cpp_spectral_batch_test_avx2_fma_packed PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-packed")
         endif()
         _openlbm_add_cpp_test(
             cpp_c_api_abi_test
@@ -760,6 +796,8 @@ else()
             set_tests_properties(cpp_simd_dispatch_test_sse2 PROPERTIES ENVIRONMENT "OPENLBM_SIMD=sse2")
             add_test(NAME cpp_simd_dispatch_test_avx2_fma_panels COMMAND cpp_simd_dispatch_test)
             set_tests_properties(cpp_simd_dispatch_test_avx2_fma_panels PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-panels")
+            add_test(NAME cpp_simd_dispatch_test_avx2_fma_packed COMMAND cpp_simd_dispatch_test)
+            set_tests_properties(cpp_simd_dispatch_test_avx2_fma_packed PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-packed")
         endif()
         if(TARGET openlbm_static)
             _openlbm_add_cpp_test(

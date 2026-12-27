@@ -55,6 +55,20 @@ bool env_requests_avx2_fma_analysis_panels() noexcept {
     return env_val != nullptr && equals_ignore_case(env_val, "avx2-fma-panels");
 }
 
+bool env_requests_avx2_fma_analysis_packed() noexcept {
+    const char* env_val = nullptr;
+#if defined(_MSC_VER)
+    char env_buf[64] = {};
+    std::size_t env_len = 0;
+    if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OPENLBM_SIMD") == 0 && env_len > 1) {
+        env_val = env_buf;
+    }
+#else
+    env_val = std::getenv("OPENLBM_SIMD");
+#endif
+    return env_val != nullptr && equals_ignore_case(env_val, "avx2-fma-packed");
+}
+
 double rel_l2_diff(const std::vector<double>& a, const std::vector<double>& b) {
     double diff_sq = 0.0;
     double ref_sq = 0.0;
@@ -537,6 +551,20 @@ void test_legendre_analysis_level_slices() {
         CHECK(rel_l2_diff(div_def, div_base) < 1e-13);
         CHECK(rel_l2_diff(s0_def, s0_base) < 1e-13);
         CHECK(rel_l2_diff(s1_def, s1_base) < 1e-13);
+
+        openlbm::detail::set_avx2_fma_analysis_packed_for_testing(true);
+        std::vector<double> curl_packed, div_packed, s0_packed, s1_packed;
+        run_slice(curl_packed, div_packed, s0_packed, s1_packed);
+        openlbm::detail::set_avx2_fma_analysis_packed_for_testing(false);
+
+        CHECK(rel_l2_diff(curl_packed, curl_base) < 1e-13);
+        CHECK(rel_l2_diff(div_packed, div_base) < 1e-13);
+        CHECK(rel_l2_diff(s0_packed, s0_base) < 1e-13);
+        CHECK(rel_l2_diff(s1_packed, s1_base) < 1e-13);
+        CHECK(rel_l2_diff(curl_packed, curl_def) < 1e-13);
+        CHECK(rel_l2_diff(div_packed, div_def) < 1e-13);
+        CHECK(rel_l2_diff(s0_packed, s0_def) < 1e-13);
+        CHECK(rel_l2_diff(s1_packed, s1_def) < 1e-13);
 #endif
     }
 }
@@ -547,12 +575,20 @@ int main() {
     test_legendre_analysis_level_slices();
 
     const bool env_requests_panels = env_requests_avx2_fma_analysis_panels();
+    const bool env_requests_packed = env_requests_avx2_fma_analysis_packed();
     const int initial_panels_c_api = openlbm_avx2_analysis_panels_enabled();
+    const int initial_packed_c_api = openlbm_avx2_analysis_packed_enabled();
     if (!env_requests_panels) {
         CHECK(initial_panels_c_api == 0);
     } else {
         CHECK(initial_panels_c_api == 0 || initial_panels_c_api == 1);
     }
+    if (!env_requests_packed) {
+        CHECK(initial_packed_c_api == 0);
+    } else {
+        CHECK(initial_packed_c_api == 0 || initial_packed_c_api == 1);
+    }
+    CHECK(!(initial_panels_c_api != 0 && initial_packed_c_api != 0));
 
     DispatchRunResult default_res = run_workload();
     CHECK(default_res.gmres_info.pinned_converged == 1);
@@ -666,16 +702,26 @@ int main() {
     // Exercise both runtime-dispatched AVX2+FMA (when supported) and forced SSE2 baseline
     // in the same process and verify numerical parity across every hot kernel.
     const bool expected_initial_panels = env_requests_panels && openlbm::detail::use_avx2_fma();
+    const bool expected_initial_packed =
+        env_requests_packed && openlbm::detail::use_avx2_fma() && !expected_initial_panels;
     CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == expected_initial_panels);
     CHECK(openlbm_avx2_analysis_panels_enabled() == (expected_initial_panels ? 1 : 0));
+    CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_initial_packed);
+    CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_initial_packed ? 1 : 0));
     openlbm::detail::set_force_baseline_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma());
     CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
     CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_packed());
+    CHECK(openlbm_avx2_analysis_packed_enabled() == 0);
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
     CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
+    openlbm::detail::set_avx2_fma_analysis_packed_for_testing(true);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_packed());
+    CHECK(openlbm_avx2_analysis_packed_enabled() == 0);
+    openlbm::detail::set_avx2_fma_analysis_packed_for_testing(false);
     DispatchRunResult baseline_res = run_workload();
     const GcroDrRecycleResult baseline_recycle = run_gcrodr_recycling_workload();
     openlbm::detail::set_force_baseline_for_testing(false);
@@ -752,6 +798,55 @@ int main() {
     CHECK(rel_l2_diff(panels_res.gmres_x, default_res.gmres_x) < 1e-9);
     CHECK(rel_l2_diff(panels_res.gcrodr_x, default_res.gcrodr_x) < 1e-9);
     CHECK(rel_l2_diff(panels_res.bicgstab_x, default_res.bicgstab_x) < 1e-9);
+
+    // Exercise the opted-in AVX2+FMA exact-order packed analysis and verify
+    // parity against both the default path and forced SSE2 baseline, as well as
+    // mutual exclusion with panels.
+    openlbm::detail::set_avx2_fma_analysis_packed_for_testing(true);
+    const bool expected_packed_active =
+        openlbm::detail::use_avx2_fma() && !openlbm::detail::use_avx2_fma_analysis_panels();
+    CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_packed_active);
+    CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_packed_active ? 1 : 0));
+    openlbm::detail::set_avx2_fma_analysis_panels_for_testing(true);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_packed());
+    CHECK(openlbm_avx2_analysis_packed_enabled() == 0);
+    openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_packed_active);
+    DispatchRunResult packed_res = run_workload();
+    openlbm::detail::set_avx2_fma_analysis_packed_for_testing(false);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_initial_packed);
+    CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_initial_packed ? 1 : 0));
+
+    CHECK(packed_res.gmres_info.pinned_converged == 1);
+    CHECK(packed_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(packed_res.gcrodr_info.pinned_converged == 1);
+    CHECK(packed_res.gcrodr_info.pinned_rel_residual <= 1e-10);
+    CHECK(packed_res.bicgstab_info.pinned_converged == 1);
+    CHECK(packed_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+
+    CHECK(rel_l2_diff(packed_res.s2g_out, baseline_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.g2s_out, baseline_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.uv_u, baseline_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.uv_v, baseline_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.curl_out, baseline_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.div_out, baseline_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.op_apply, baseline_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.op_gw, baseline_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.gmres_x, baseline_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(packed_res.gcrodr_x, baseline_res.gcrodr_x) < 1e-9);
+    CHECK(rel_l2_diff(packed_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
+
+    CHECK(rel_l2_diff(packed_res.s2g_out, default_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.g2s_out, default_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.uv_u, default_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.uv_v, default_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.curl_out, default_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.div_out, default_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.op_apply, default_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.op_gw, default_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.gmres_x, default_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(packed_res.gcrodr_x, default_res.gcrodr_x) < 1e-9);
+    CHECK(rel_l2_diff(packed_res.bicgstab_x, default_res.bicgstab_x) < 1e-9);
 
     // Direct coverage of dispatch_float_basis_combine_tile across odd vector lengths and
     // column counts not divisible by 4, verifying both default (AVX2 when available) and

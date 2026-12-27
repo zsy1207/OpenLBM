@@ -230,6 +230,8 @@ def default_simd_receipt(model, request):
     core = model._core
     require(core.has_avx2_analysis_panels_enabled, "actual native panel status query required")
     require(not core.avx2_analysis_panels_enabled(), "opt-in native analysis panels active")
+    if getattr(core, "has_avx2_analysis_packed_enabled", False):
+        require(not core.avx2_analysis_packed_enabled(), "opt-in native packed analysis active")
     return {"OPENLBM_SIMD": request, "avx2_analysis_panels_enabled": False}
 
 

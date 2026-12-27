@@ -363,6 +363,13 @@ OPENLBM_C_API const char* openlbm_version(void);
  */
 OPENLBM_C_API int openlbm_avx2_analysis_panels_enabled(void);
 
+/**
+ * Return 1 if the opted-in AVX2+FMA exact-order packed forward Legendre
+ * analysis path is active in this process (e.g. OPENLBM_SIMD=avx2-fma-packed
+ * on AVX2+FMA hardware), or 0 otherwise.
+ */
+OPENLBM_C_API int openlbm_avx2_analysis_packed_enabled(void);
+
 /** Return approximate heap memory footprint of the handle in bytes. */
 OPENLBM_C_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);
 

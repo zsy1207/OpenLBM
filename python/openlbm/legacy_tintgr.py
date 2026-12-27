@@ -31,6 +31,7 @@ from .model import MAX_TRUNCATION, DryLBM
 _DAY = 86400
 _VERSION = "experimental-dry-tintgr-1"
 _AVX2_ANALYSIS_PANELS_TAG = "numerical_path:avx2-fma-analysis-panels-1"
+_AVX2_ANALYSIS_PACKED_TAG = "numerical_path:avx2-fma-analysis-packed-1"
 
 
 def _avx2_analysis_panels_enabled(model):
@@ -46,6 +47,22 @@ def _avx2_analysis_panels_enabled(model):
         and getattr(core_lib, "has_avx2_analysis_panels_enabled", False)
     ):
         return bool(lib.openlbm_avx2_analysis_panels_enabled())
+    return False
+
+
+def _avx2_analysis_packed_enabled(model):
+    core_lib = getattr(model, "_core", None)
+    if core_lib is not None:
+        query = getattr(core_lib, "avx2_analysis_packed_enabled", None)
+        if callable(query):
+            return bool(query())
+    lib = getattr(model, "_lib", None)
+    if (
+        core_lib is not None
+        and lib is not None
+        and getattr(core_lib, "has_avx2_analysis_packed_enabled", False)
+    ):
+        return bool(lib.openlbm_avx2_analysis_packed_enabled())
     return False
 
 
@@ -305,6 +322,7 @@ class LegacyTintgrDry:
         self._projection = model.spectral_truncate
         self._version = model.version
         self._avx2_analysis_panels = _avx2_analysis_panels_enabled(model)
+        self._avx2_analysis_packed = _avx2_analysis_packed_enabled(model)
         # The model's public coordinate arrays are cached Python values.
         # Require an actual native readback at construction and catch later
         # unsupported edits without making ordinary public arrays immutable.
@@ -434,6 +452,8 @@ class LegacyTintgrDry:
                 _hash_array(digest, key, np.broadcast_to(val, (self._nlev,)))
         if self._avx2_analysis_panels:
             digest.update(_AVX2_ANALYSIS_PANELS_TAG.encode())
+        if self._avx2_analysis_packed:
+            digest.update(_AVX2_ANALYSIS_PACKED_TAG.encode())
         self._fingerprint = digest.hexdigest()
         self._require_fixed()
 
@@ -460,6 +480,7 @@ class LegacyTintgrDry:
             or self._model.spectral_truncate is not self._projection
             or self._model.version != self._version
             or _avx2_analysis_panels_enabled(self._model) is not self._avx2_analysis_panels
+            or _avx2_analysis_packed_enabled(self._model) is not self._avx2_analysis_packed
             or self._dimensions
             != (
                 self._model.truncation,

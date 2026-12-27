@@ -68,6 +68,10 @@ out = {
         model._core.has_avx2_analysis_panels_enabled
         and model._lib.openlbm_avx2_analysis_panels_enabled()
     ),
+    "avx2_analysis_packed_enabled": bool(
+        model._core.has_avx2_analysis_packed_enabled
+        and model._lib.openlbm_avx2_analysis_packed_enabled()
+    ),
     "gmres_converged": bool(res_gmres["info"].converged),
     "gmres_rel_residual": float(res_gmres["info"].rel_residual),
     "gmres_T": res_gmres["T"].ravel().tolist(),
@@ -100,17 +104,23 @@ def _run_worker(simd_env: str | None) -> dict:
 
 
 def test_simd_dispatch_auto_vs_sse2_parity():
-    """Default AVX2+FMA path, opt-in avx2-fma-panels, and forced sse2 must agree tightly."""
+    """Default AVX2+FMA path, opt-in panels/packed, and forced sse2 must agree tightly."""
     res_default = _run_worker(None)
     res_auto = _run_worker("auto")
     res_sse2 = _run_worker("sse2")
     res_panels = _run_worker("avx2-fma-panels")
+    res_packed = _run_worker("avx2-fma-packed")
 
     assert not res_default["avx2_analysis_panels_enabled"]
     assert not res_auto["avx2_analysis_panels_enabled"]
     assert not res_sse2["avx2_analysis_panels_enabled"]
+    assert not res_packed["avx2_analysis_panels_enabled"]
+    assert not res_default["avx2_analysis_packed_enabled"]
+    assert not res_auto["avx2_analysis_packed_enabled"]
+    assert not res_sse2["avx2_analysis_packed_enabled"]
+    assert not res_panels["avx2_analysis_packed_enabled"]
 
-    for res in (res_default, res_auto, res_sse2, res_panels):
+    for res in (res_default, res_auto, res_sse2, res_panels, res_packed):
         assert res["gmres_converged"]
         assert res["gmres_rel_residual"] <= 1e-10
         assert res["bicg_converged"]
@@ -122,7 +132,11 @@ def test_simd_dispatch_auto_vs_sse2_parity():
             np.asarray(res_auto[key], dtype=np.float64),
         ), f"unset default differed from OPENLBM_SIMD=auto on {key}"
 
-    for label, candidate in (("auto", res_auto), ("avx2-fma-panels", res_panels)):
+    for label, candidate in (
+        ("auto", res_auto),
+        ("avx2-fma-panels", res_panels),
+        ("avx2-fma-packed", res_packed),
+    ):
         for key, rtol in [
             ("gmres_T", 1e-9),
             ("gmres_u", 1e-9),
@@ -482,7 +496,7 @@ def test_cmake_portable_x86_64_compile_commands_and_elevated_cxxflags(tmp_path: 
                 )
 
     assert baseline_checked == 11, f"Expected 11 baseline TUs, checked {baseline_checked}"
-    assert avx2_checked == 5, f"Expected 5 AVX2 TUs, checked {avx2_checked}"
+    assert avx2_checked == 6, f"Expected 6 AVX2 TUs, checked {avx2_checked}"
 
     # Build libopenlbm.so under elevated CXXFLAGS and verify full-section ELF ISA isolation.
     subprocess.run(

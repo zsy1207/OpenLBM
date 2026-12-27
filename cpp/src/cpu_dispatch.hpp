@@ -37,12 +37,23 @@ bool use_avx2_fma() noexcept;
 // override hook. Disabled by default to preserve established checkpoint identity.
 bool use_avx2_fma_analysis_panels() noexcept;
 
+// Returns true when the opted-in AVX2+FMA exact-order packed forward Legendre
+// analysis kernels should be used. Requires use_avx2_fma() == true,
+// use_avx2_fma_analysis_panels() == false, AND either
+// OPENLBM_SIMD="avx2-fma-packed" (case-insensitive) or the internal testing
+// override hook. Disabled by default to preserve established checkpoint identity.
+bool use_avx2_fma_analysis_packed() noexcept;
+
 // Internal hook for unit tests to force the baseline SSE2 path on AVX2 hardware.
 void set_force_baseline_for_testing(bool force_baseline) noexcept;
 
 // Internal hook for unit tests to enable/disable the opted-in AVX2+FMA
 // horizontal-reduction analysis panels on AVX2 hardware.
 void set_avx2_fma_analysis_panels_for_testing(bool enable) noexcept;
+
+// Internal hook for unit tests to enable/disable the opted-in AVX2+FMA
+// exact-order packed analysis kernels on AVX2 hardware.
+void set_avx2_fma_analysis_packed_for_testing(bool enable) noexcept;
 
 } // namespace openlbm::detail
 
