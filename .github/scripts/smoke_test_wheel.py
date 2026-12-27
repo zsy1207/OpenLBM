@@ -315,6 +315,7 @@ def clean_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
             "PYTHONOPTIMIZE",
             "PYTHONUSERBASE",
             "OPENLBM_LIB",
+            "OPENLBM_SIMD",
             "LD_LIBRARY_PATH",
             "LD_PRELOAD",
             "VIRTUAL_ENV",
@@ -425,6 +426,18 @@ def verify_wheel(
                 io_cmd.extend(["--expected-version", expected_version])
             io_env = {**env, "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "1"}
             subprocess.run(io_cmd, cwd=tmp_dir, check=True, env=io_env)
+            # Check that the bare wheel did not install the optional AIM dependency.
+            aim_gate = Path(__file__).resolve().with_name("verify_installed_wheel_aim.py")
+            aim_cmd = ["-I", str(aim_gate), "--wheel", str(wheel)]
+            if expected_version is not None:
+                aim_cmd.extend(["--expected-version", expected_version])
+            aim_env = {**env, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+            subprocess.run(
+                [str(venv_python), *aim_cmd, "--mode", "default"],
+                cwd=tmp_dir,
+                check=True,
+                env=aim_env,
+            )
         if windows_repair_proof is not None:
             # Validation-only tooling, after the clean default-dependency and I/O checks.
             subprocess.run(
@@ -465,6 +478,45 @@ def verify_wheel(
             check=True,
             env=env,
         )
+
+        if check_delvewheel:
+            # Test the optional extra in a different clean venv, never by
+            # modifying the completed default-install environment. Raw sdist
+            # wheel smoke keeps its existing scope.
+            aim_venv = tmp_dir / "venv-aim"
+            subprocess.run([sys.executable, "-m", "venv", str(aim_venv)], check=True)
+            aim_bin = aim_venv / ("Scripts" if is_windows else "bin")
+            aim_python = aim_bin / ("python.exe" if is_windows else "python")
+            aim_env = dict(aim_env)
+            if is_windows:
+                windows_root = Path(os.environ["SystemRoot"])
+                aim_env["PATH"] = os.pathsep.join(
+                    map(str, (aim_bin, windows_root / "System32", windows_root))
+                )
+            subprocess.run(
+                [str(aim_python), "-m", "pip", "install", "--upgrade", "pip"],
+                cwd=tmp_dir,
+                check=True,
+                env=aim_env,
+            )
+            subprocess.run(
+                [str(aim_python), "-m", "pip", "install", "--only-binary=:all:", f"{wheel}[aim]"],
+                cwd=tmp_dir,
+                check=True,
+                env=aim_env,
+            )
+            subprocess.run(
+                [str(aim_python), "-m", "pip", "check"],
+                cwd=tmp_dir,
+                check=True,
+                env=aim_env,
+            )
+            subprocess.run(
+                [str(aim_python), *aim_cmd, "--mode", "aim"],
+                cwd=tmp_dir,
+                check=True,
+                env=aim_env,
+            )
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:

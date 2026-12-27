@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import importlib.util
+import subprocess
 import sys
 import zipfile
 from collections.abc import Mapping, Sequence
@@ -379,11 +380,61 @@ def test_verify_wheel_windows_repaired_and_sdist_paths(
     mod.verify_wheel(
         repaired_wheel_dir, label="Wheel", check_delvewheel=True, windows_repair_proof=proof
     )
-    assert len(recorded) == 13
+    assert len(recorded) == 19
     assert "--archive-only" in recorded[0][0]
     assert recorded[4][0][3] == "Wheel"
-    assert recorded[9][0][1] == "-I" and "--proof" in recorded[9][0]
-    assert "--openlbm-first" in recorded[10][0]
+    assert recorded[10][0][1] == "-I" and "--proof" in recorded[10][0]
+    assert "--openlbm-first" in recorded[11][0]
+    default_gate, default_kw = recorded[8]
+    aim_gate, aim_kw = recorded[18]
+    assert default_gate[-2:] == ["--mode", "default"]
+    assert aim_gate[-2:] == ["--mode", "aim"]
+    assert default_gate[1:-2] == aim_gate[1:-2]
+    assert default_gate[1] == "-I"
+    assert Path(default_gate[2]).name == "verify_installed_wheel_aim.py"
+    assert Path(default_gate[0]).parts[-3:] == ("venv", "Scripts", "python.exe")
+    assert Path(aim_gate[0]).parts[-3:] == ("venv-aim", "Scripts", "python.exe")
+    # New venv is separate; validation-only tooling/default checks stay isolated.
+    assert recorded[14][0][1:3] == ["-m", "venv"]
+    assert Path(recorded[14][0][3]).name == "venv-aim"
+    assert recorded[16][0][1:] == [
+        "-m",
+        "pip",
+        "install",
+        "--only-binary=:all:",
+        str(next(repaired_wheel_dir.glob("*.whl")).resolve()) + "[aim]",
+    ]
+    assert recorded[17][0][1:] == ["-m", "pip", "check"]
+    assert all("[aim]" not in arg for cmd, _ in recorded[:14] for arg in cmd)
+    assert default_kw["check"] is aim_kw["check"] is True
+    assert Path(default_kw["env"]["PATH"].split(mod.os.pathsep)[0]).parent.name == "venv"
+    assert Path(aim_kw["env"]["PATH"].split(mod.os.pathsep)[0]).parent.name == "venv-aim"
+
+
+def test_default_optional_dependency_gate_fails_closed_before_aim_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_smoke_module()
+    monkeypatch.setattr(sys, "platform", "linux")
+    wheel = _make_wheel(
+        tmp_path / "openlbm-0.1.0-py3-none-manylinux_2_28_x86_64.whl",
+        {"openlbm/__init__.py": b"", "openlbm/libopenlbm.so": b""},
+    )
+    # Archive validation is independent; here test the subprocess orchestration.
+    monkeypatch.setattr(mod, "check_wheel_contents", lambda *a, **kw: None)
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        if cmd[-2:] == ["--mode", "default"]:
+            assert kw["check"] is True
+            raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    with pytest.raises(subprocess.CalledProcessError):
+        mod.verify_wheel(tmp_path, check_delvewheel=True)
+    assert calls[-1][-4:] == ["--wheel", str(wheel.resolve()), "--mode", "default"]
+    assert not any("[aim]" in arg or "venv-aim" in arg for cmd in calls for arg in cmd)
 
 
 def test_ci_workflow_enables_delvewheel_check_only_for_cibuildwheel() -> None:
@@ -534,7 +585,7 @@ def test_verify_wheel_expected_version_and_windows_runtime_omp_env(
         expected_version="0.1.0",
         windows_repair_proof=proof,
     )
-    assert len(recorded) == 13
+    assert len(recorded) == 19
     smoke_env = recorded[4][1]["env"]
     assert isinstance(smoke_env, dict)
     assert smoke_env["OPENLBM_SMOKE_EXPECTED_VERSION"] == "0.1.0"
@@ -636,6 +687,7 @@ def test_clean_env_strips_inherited_smoke_context_and_python_optimization() -> N
             "openlbm_smoke_expected_lib_sha256": "old",
             "PYTHONOPTIMIZE": "1",
             "PythonHome": "/wrong",
+            "openlbm_simd": "avx2",
             "KEEP": "yes",
         }
     ) == {"KEEP": "yes"}
