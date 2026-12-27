@@ -11,16 +11,12 @@ import math
 import warnings
 from dataclasses import dataclass
 from numbers import Integral, Real
-from typing import TYPE_CHECKING, TypeVar
+from typing import TypeVar
 
 import numpy as np
+from numpy.typing import ArrayLike
 
-from .model import MAX_NLEV, MAX_TRUNCATION
-
-if TYPE_CHECKING:
-    from numpy.typing import ArrayLike
-
-    from .model import DryLBM, SolveInfo
+from .model import MAX_NLEV, MAX_TRUNCATION, DryLBM, SolveInfo
 
 __all__ = [
     "LegacyVerticalDiffusion",

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
+import inspect
+import typing
 import warnings
 
 import netCDF4
@@ -15,6 +18,7 @@ from openlbm.legacy_aim_steady import LegacyAIMSteadyDry, scalar_zonal_basic_sta
 from openlbm.legacy_history import LegacyTwoLevelTime
 from openlbm.legacy_time import LegacyVerticalDiffusion
 from openlbm.legacy_tintgr import (
+    LegacyDryDay,
     LegacyTintgrDry,
     historical_dry_gravity_split,
     historical_dry_rates,
@@ -106,6 +110,35 @@ def test_legacy_modules_define_public_only_all() -> None:
             assert hasattr(mod, symbol)
 
 
+def test_legacy_public_annotations_resolvable_at_runtime() -> None:
+    modules = (
+        "openlbm.legacy_aim",
+        "openlbm.legacy_aim_steady",
+        "openlbm.legacy_tintgr",
+        "openlbm.legacy_history",
+        "openlbm.legacy_time",
+    )
+    for mod_name in modules:
+        mod = importlib.import_module(mod_name)
+        for symbol in mod.__all__:
+            obj = getattr(mod, symbol)
+            if inspect.isclass(obj):
+                if dataclasses.is_dataclass(obj):
+                    hints = typing.get_type_hints(obj)
+                    assert hints
+                for attr_name, member in vars(obj).items():
+                    if attr_name.startswith("_") and attr_name != "__init__":
+                        continue
+                    if isinstance(member, property) and member.fget is not None:
+                        typing.get_type_hints(member.fget)
+                    elif isinstance(member, (classmethod, staticmethod)):
+                        typing.get_type_hints(member.__func__)
+                    elif callable(member):
+                        typing.get_type_hints(member)
+            elif callable(obj):
+                typing.get_type_hints(obj)
+
+
 def test_legacy_aim_grid_response_io_and_ps_alias(tmp_path) -> None:
     with _make_legacy_model() as model:
         aim = LegacyAIMDry(
@@ -118,6 +151,7 @@ def test_legacy_aim_grid_response_io_and_ps_alias(tmp_path) -> None:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             out = aim.grid_response(x)
+            assert isinstance(out, dict)
             assert list(out) == ["u", "v", "T", "ps"]
             assert len(out) == 4
             assert "ps" in out
@@ -140,6 +174,31 @@ def test_legacy_aim_grid_response_io_and_ps_alias(tmp_path) -> None:
         assert out.get("nonexistent", None) is None
         with pytest.raises(KeyError):
             _ = out["nonexistent"]
+
+        # Full dict compatibility: copy, assignment, update, pop, setdefault
+        copied = out.copy()
+        assert isinstance(copied, dict)
+        assert copied is not out
+        extra = np.zeros_like(ps_canonical)
+        copied["extra"] = extra
+        assert "extra" not in out
+        assert copied["extra"] is extra
+        copied.update({"extra2": extra})
+        assert copied.pop("extra2") is extra
+        new_ps = ps_canonical * 2.0
+        with pytest.warns(DeprecationWarning, match="ps"):
+            copied["ps_Pa"] = new_ps
+        assert copied["ps"] is new_ps
+        with pytest.warns(DeprecationWarning, match="ps"):
+            assert copied.setdefault("ps_Pa", extra) is new_ps
+        with pytest.warns(DeprecationWarning, match="ps"):
+            copied.update(ps_Pa=ps_canonical)
+        assert copied["ps"] is ps_canonical
+        with pytest.warns(DeprecationWarning, match="ps"):
+            popped = copied.pop("ps_Pa")
+        assert popped is ps_canonical
+        assert "ps" not in copied
+        assert copied.pop("ps_Pa", None) is None
 
         # Direct NetCDF4 export with CF metadata
         nc_path = tmp_path / "aim_response.nc"
@@ -183,10 +242,28 @@ def test_legacy_dry_day_ps_to_grid_dict_and_io(tmp_path) -> None:
         assert list(grid) == ["u", "v", "T", "ps"]
         assert not ps_canonical.flags.writeable
         assert grid["ps"] is ps_canonical
+        assert day.ps_Pa is ps_canonical
 
-        with pytest.warns(DeprecationWarning, match="ps"):
-            ps_alias = day.ps_Pa
-        assert ps_alias is ps_canonical
+        # Preserve existing dataclass contract: LegacyDryDay(ps_Pa=...), replace, asdict
+        rebuilt = LegacyDryDay(
+            day_index=day.day_index,
+            sample_count=day.sample_count,
+            duration_seconds=day.duration_seconds,
+            nominal_midpoint_seconds=day.nominal_midpoint_seconds,
+            u=day.u,
+            v=day.v,
+            T=day.T,
+            ps_Pa=day.ps_Pa,
+            terminal_history=day.terminal_history,
+        )
+        assert rebuilt.ps is day.ps_Pa
+        scaled_ps = day.ps_Pa * 2.0
+        replaced = dataclasses.replace(day, ps_Pa=scaled_ps)
+        assert replaced.ps is scaled_ps
+        assert replaced.ps_Pa is scaled_ps
+        day_dict = dataclasses.asdict(day)
+        assert "ps_Pa" in day_dict
+        np.testing.assert_array_equal(day_dict["ps_Pa"], ps_canonical)
 
         # Direct NetCDF4 export with CF metadata
         nc_path = tmp_path / "tintgr_day.nc"

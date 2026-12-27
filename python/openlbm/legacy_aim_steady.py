@@ -10,18 +10,16 @@ import math
 from dataclasses import dataclass
 from numbers import Integral, Real
 from threading import Lock
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from .legacy_aim import LegacyAIMDry
 from .legacy_history import _copy_f64, _readonly
 from .legacy_time import _UNSET, _resolve_alias, _UnsetType
 from .legacy_tintgr import _revision
 from .model import DryLBM
-
-if TYPE_CHECKING:
-    from numpy.typing import ArrayLike
 
 __all__ = [
     "LegacyAIMSteadyDry",

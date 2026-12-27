@@ -11,13 +11,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from numbers import Integral, Real
-from typing import TYPE_CHECKING
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from ._legacy_pinning import (
     _config as _config,
@@ -44,12 +43,7 @@ from .legacy_time import (
     _resolve_alias,
     _UnsetType,
 )
-from .model import MAX_TRUNCATION
-
-if TYPE_CHECKING:
-    from numpy.typing import ArrayLike
-
-    from .model import DryLBM
+from .model import MAX_TRUNCATION, DryLBM
 
 __all__ = [
     "LegacyDryCheckpoint",
@@ -240,22 +234,17 @@ class LegacyDryDay:
     u: np.ndarray
     v: np.ndarray
     T: np.ndarray
-    ps: np.ndarray
+    ps_Pa: np.ndarray
     terminal_history: LegacyTimeHistory
 
     @property
-    def ps_Pa(self) -> np.ndarray:
-        """Deprecated compatibility alias for :attr:`ps` (surface pressure anomaly in Pa)."""
-        warnings.warn(
-            "'LegacyDryDay.ps_Pa' is deprecated; use 'ps' instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.ps
+    def ps(self) -> np.ndarray:
+        """Canonical alias for :attr:`ps_Pa` (surface pressure anomaly in Pa)."""
+        return self.ps_Pa
 
     def to_grid_dict(self) -> dict[str, np.ndarray]:
         """Return canonical grid fields ``{'u', 'v', 'T', 'ps'}`` for OpenLBM I/O."""
-        return {"u": self.u, "v": self.v, "T": self.T, "ps": self.ps}
+        return {"u": self.u, "v": self.v, "T": self.T, "ps": self.ps_Pa}
 
 
 @dataclass(frozen=True, slots=True)

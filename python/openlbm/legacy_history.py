@@ -14,18 +14,14 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from numbers import Integral, Real
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from ._legacy_pressure import pressure_log_from_physical, pressure_physical_from_log
 from .legacy_time import _UNSET, _resolve_alias, _UnsetType
-from .model import MAX_NLEV, MAX_TRUNCATION
-
-if TYPE_CHECKING:
-    from numpy.typing import ArrayLike
-
-    from .model import DryLBM
+from .model import MAX_NLEV, MAX_TRUNCATION, DryLBM
 
 __all__ = [
     "LegacyDailySample",

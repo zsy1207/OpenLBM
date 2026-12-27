@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import math
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Mapping
 from numbers import Integral, Real
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from ._legacy_pinning import (
     pin_legacy_dry_model,
@@ -28,63 +29,94 @@ from .legacy_tintgr import (
     historical_dry_gravity_split,
     historical_dry_rates,
 )
-
-if TYPE_CHECKING:
-    from numpy.typing import ArrayLike
-
-    from .model import DryLBM
+from .model import DryLBM
 
 __all__ = [
     "LegacyAIMDry",
 ]
 
 
-class _LegacyGridResponse(Mapping[str, np.ndarray]):
-    """Canonical ``{'u', 'v', 'T', 'ps'}`` mapping with deprecated ``'ps_Pa'`` alias."""
+class _LegacyGridResponse(dict[str, np.ndarray]):
+    """Canonical ``{'u', 'v', 'T', 'ps'}`` dict with deprecated ``'ps_Pa'`` alias."""
 
-    __slots__ = ("_data",)
+    @staticmethod
+    def _warn_ps_pa(stacklevel: int = 3) -> None:
+        warnings.warn(
+            "'ps_Pa' is deprecated; use canonical key 'ps' instead.",
+            DeprecationWarning,
+            stacklevel=stacklevel,
+        )
 
-    def __init__(self, data: dict[str, np.ndarray]) -> None:
-        self._data = data
+    def _alias_active(self, key: object) -> bool:
+        return key == "ps_Pa" and not super().__contains__("ps_Pa") and super().__contains__("ps")
 
     def __getitem__(self, key: str) -> np.ndarray:
-        if key == "ps_Pa":
-            warnings.warn(
-                "'ps_Pa' is deprecated; use canonical key 'ps' instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            return self._data["ps"]
-        return self._data[key]
+        if self._alias_active(key):
+            self._warn_ps_pa()
+            return super().__getitem__("ps")
+        return super().__getitem__(key)
 
     def __contains__(self, key: object) -> bool:
-        if key == "ps_Pa":
-            warnings.warn(
-                "'ps_Pa' is deprecated; use canonical key 'ps' instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            return "ps" in self._data
-        return key in self._data
+        if self._alias_active(key):
+            self._warn_ps_pa()
+            return True
+        return super().__contains__(key)
 
     def get(self, key: str, default: Any = None) -> Any:
-        if key == "ps_Pa":
-            warnings.warn(
-                "'ps_Pa' is deprecated; use canonical key 'ps' instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            return self._data.get("ps", default)
-        return self._data.get(key, default)
+        if self._alias_active(key):
+            self._warn_ps_pa()
+            return super().__getitem__("ps")
+        return super().get(key, default)
 
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._data)
+    def __setitem__(self, key: str, value: np.ndarray) -> None:
+        if key == "ps_Pa" and not super().__contains__("ps_Pa"):
+            self._warn_ps_pa()
+            super().__setitem__("ps", value)
+            return
+        super().__setitem__(key, value)
 
-    def __len__(self) -> int:
-        return len(self._data)
+    def __delitem__(self, key: str) -> None:
+        if self._alias_active(key):
+            self._warn_ps_pa()
+            super().__delitem__("ps")
+            return
+        super().__delitem__(key)
 
-    def __repr__(self) -> str:
-        return repr(self._data)
+    def pop(self, key: str, *args: Any) -> Any:
+        if self._alias_active(key):
+            self._warn_ps_pa()
+            return super().pop("ps", *args)
+        return super().pop(key, *args)
+
+    def setdefault(self, key: str, default: Any = None) -> Any:
+        if key == "ps_Pa" and not super().__contains__("ps_Pa"):
+            self._warn_ps_pa()
+            return super().setdefault("ps", default)
+        return super().setdefault(key, default)
+
+    def update(self, other: Any = (), /, **kwargs: Any) -> None:
+        items: Iterable[tuple[Any, Any]]
+        if isinstance(other, Mapping):
+            items = other.items()
+        elif hasattr(other, "keys"):
+            items = ((k, other[k]) for k in other.keys())
+        else:
+            items = other
+        for k, v in items:
+            if k == "ps_Pa" and not super().__contains__("ps_Pa"):
+                self._warn_ps_pa()
+                super().__setitem__("ps", v)
+            else:
+                super().__setitem__(k, v)
+        for k, v in kwargs.items():
+            if k == "ps_Pa" and not super().__contains__("ps_Pa"):
+                self._warn_ps_pa()
+                super().__setitem__("ps", v)
+            else:
+                super().__setitem__(k, v)
+
+    def copy(self) -> _LegacyGridResponse:
+        return _LegacyGridResponse(super().copy())
 
 
 class LegacyAIMDry:
@@ -581,7 +613,7 @@ class LegacyAIMDry:
         x_spec: ArrayLike | _UnsetType = _UNSET,
         *,
         state_spec: ArrayLike | _UnsetType = _UNSET,
-    ) -> Mapping[str, np.ndarray]:
+    ) -> dict[str, np.ndarray]:
         """Diagnostic old-style dry fields with physical Pa, not linear Pa."""
         spec = _resolve_alias(x_spec, state_spec, canonical_name="x_spec", alias_name="state_spec")
         self._require_fixed()
