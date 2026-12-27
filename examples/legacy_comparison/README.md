@@ -166,3 +166,52 @@ python test_legacy_method.py --driver-dir .
 ```
 
 Synthetic tests check identity registration (local vs exact ledger), incorrect units/axes and checksum or source mismatches, archive escape/symlink rejection, declared rights, a tiny artificial GT3 record, clock and duration behavior, per-sample nonlinear pressure before averaging, weighted metric arithmetic and invalid weights/axes. The immutable `scientific-source-audit.json` records the earlier reviewed implementation as historical provenance. The new dry input/evidence guards and status notices supersede that archive’s eligibility; the existing metric definitions and historical sampling clock are unchanged. The current metric helper also appends reference and estimate centered RMS columns for the [optional stratified review](historical-dry-comparison.md#optional-stratified-numerical-review). These additions are not certified by the earlier immutable source audit. Narrow lint exceptions retain reviewed scientific syntax and explicit test assertions; controlled `git`/`findmnt` invocations use the prepared trusted environment without shell evaluation. These tests do not validate actual research datasets, run a model, install programs, or prove a scientific result.
+
+
+### Optional low-memory daily output (not the registered comparison)
+
+For an already configured `LegacyTintgrDry`, the example function in
+[`stream_tintgr_daily.py`](stream_tintgr_daily.py) writes the north-first
+`u`, `v`, `T`, and physical surface-pressure anomaly `ps_Pa` fields, plus
+coordinates and the actual sample counts, durations, and nominal midpoints.
+It does not change the default collector or require another dependency.
+Use the physical axes already verified for the model. The iterator does not
+carry coordinate labels; the writer checks their order and dimensions, not
+their provenance.
+
+```python
+# From this example directory, with stepper and its validated physical input d.
+from stream_tintgr_daily import write_daily_npz
+
+axes = {k: d[k] for k in ("sigma", "sigma_half", "lat_north_to_south", "lon", "gaussian_weights")}
+saved = write_daily_npz(stepper, total_days=3, axes=axes, destination="days-1-to-3.npz")
+# Resume from both spectral levels AND the previous physical pressure.
+# total_days is the absolute end day; the second archive contains only days 4–5.
+saved = write_daily_npz(stepper, total_days=5, axes=axes,
+                        destination="days-4-to-5.npz", resume=saved)
+```
+
+The return value is an in-memory two-level checkpoint; it is **not** stored in
+the NPZ. Retain it separately if restart across processes is needed. Archives
+contain ordinary uncompressed, C-order NumPy arrays and open with
+`np.load(path, allow_pickle=False)`. This example is storage, not an independent
+verification that an experiment matches the old model.
+
+**Storage tradeoff.** For D emitted days, K levels and a Y × X grid, the four
+float64 fields need about `8 * D * (3*K + 1) * Y * X` bytes. Allow roughly
+this much for the temporary per-field NPY files **and** this much for the final
+NPZ, plus headers and metadata. The primary-field RAM does not grow with D;
+three short clock arrays do. The archive pass rereads the temporary files.
+Use `scratch_dir=` to put the temporary member files on another filesystem;
+the complete archive is staged in the destination directory. Both directories
+must already exist. The writer checks currently reported free space for the
+logical uncompressed payload before integrating. That cannot guarantee that a quota or
+another writer will not exhaust the disk.
+
+An existing destination (including a symlink) is never replaced. The writer
+publishes a complete, closed archive using a same-directory hard link. This
+requires hard-link support and is not an fsync/crash-durability guarantee.
+Before publication, an error is raised and no partial destination is created.
+If cleanup itself fails, the log identifies the private temporary directory
+that may need manual removal. A cleanup failure after publication does not
+invalidate or erase the completed archive.
