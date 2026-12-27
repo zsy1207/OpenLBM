@@ -16,7 +16,28 @@ import numpy as np
 import pytest
 from conftest import run_rlimit_as_subprocess
 from openlbm import DryLBM, SolverType, TimeScheme
-from openlbm.core import find_library, get_lib
+from openlbm.core import OpenLBMSolveInfo, find_library, get_lib
+
+
+def _call_c_integrate_spec_invalid_dt(m: DryLBM, dt: float) -> str:
+    """Invoke C openlbm_integrate_spec directly with invalid dt to populate openlbm_last_error."""
+    null_dbl = ctypes.POINTER(ctypes.c_double)()
+    x_out = np.empty(m.state_size, dtype=np.float64)
+    c_info = OpenLBMSolveInfo()
+    rc = m._lib.openlbm_integrate_spec(
+        m._handle,
+        null_dbl,
+        null_dbl,
+        dt,
+        1,
+        int(TimeScheme.SEMI_IMPLICIT),
+        x_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        ctypes.byref(c_info),
+    )
+    assert rc != 0
+    err = m._lib.openlbm_last_error(m._handle).decode("utf-8")
+    assert "dt" in err and "> 0" in err
+    return err
 
 
 def _make_jet_u(model: DryLBM, amp: float = 25.0) -> np.ndarray:
@@ -133,8 +154,7 @@ def test_concurrent_error_state_isolation() -> None:
 
         def error_worker() -> None:
             for _ in range(30):
-                with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
-                    model.integrate_spec(dt=-10.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT)
+                _call_c_integrate_spec_invalid_dt(model, -10.0)
                 # Direct C API null-pointer error check on this thread
                 null_dbl = ctypes.POINTER(ctypes.c_double)()
                 rc = model._lib.openlbm_apply_operator(model._handle, null_dbl, null_dbl)
@@ -176,10 +196,7 @@ def test_per_handle_error_isolation_single_thread() -> None:
         assert last_err(model_b) == ""
 
         # Rejected integration on A must not leak to B
-        with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
-            model_a.integrate_spec(dt=-10.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT)
-
-        err_a = last_err(model_a)
+        err_a = _call_c_integrate_spec_invalid_dt(model_a, -10.0)
         assert "dt" in err_a
         assert last_err(model_b) == ""
 
@@ -598,8 +615,7 @@ def test_cross_thread_handle_destruction_and_worker_reuse() -> None:
             null_dbl = ctypes.POINTER(ctypes.c_double)()
             for idx, m in enumerate(handles):
                 if idx % 2 == 0:
-                    with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
-                        m.integrate_spec(dt=-10.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT)
+                    _call_c_integrate_spec_invalid_dt(m, -10.0)
                 else:
                     rc = m._lib.openlbm_apply_operator(m._handle, null_dbl, null_dbl)
                     assert rc != 0
@@ -624,8 +640,7 @@ def test_cross_thread_handle_destruction_and_worker_reuse() -> None:
 
             def reuse_worker() -> None:
                 assert last_err(fresh) == ""
-                with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
-                    fresh.integrate_spec(dt=-5.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT)
+                _call_c_integrate_spec_invalid_dt(fresh, -5.0)
                 assert "dt" in last_err(fresh)
                 y = fresh.apply_operator(x)
                 assert np.all(np.isfinite(y))
@@ -639,8 +654,7 @@ def test_cross_thread_handle_destruction_and_worker_reuse() -> None:
         x = rng.standard_normal(shared.state_size)
 
         def short_lived_error() -> None:
-            with pytest.raises(RuntimeError, match=r"dt\b.*> 0"):
-                shared.integrate_spec(dt=-1.0, nsteps=1, scheme=TimeScheme.SEMI_IMPLICIT)
+            _call_c_integrate_spec_invalid_dt(shared, -1.0)
             assert "dt" in last_err(shared)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as temp_pool:

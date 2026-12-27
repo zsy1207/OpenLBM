@@ -597,7 +597,7 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
                 max_iter=100,
                 solver=SolverType.GMRES,
             )
-        with pytest.raises(ValueError):
+        with pytest.raises(TypeError, match="tol"):
             model.solve_steady_spec(
                 f_spec,
                 tol="not-a-number",  # type: ignore[arg-type]
@@ -652,7 +652,7 @@ def test_drylbm_fallback_with_v01_library_without_ex_symbols(
                 max_iter=100,
                 solver=SolverType.GMRES,
             )
-        with pytest.raises(ValueError):
+        with pytest.raises(TypeError, match="tol"):
             model.solve_steady(
                 forcing_T=f_T,
                 tol="not-a-number",  # type: ignore[arg-type]

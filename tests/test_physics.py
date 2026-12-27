@@ -3260,11 +3260,11 @@ def test_shape_mismatch_names_offending_field() -> None:
 
 @pytest.mark.parametrize("bad_dt", [np.nan, np.inf, -np.inf])
 def test_integrate_rejects_nonfinite_dt(bad_dt: float) -> None:
-    """C++ integrate_time rejects NaN and Inf time steps."""
+    """DryLBM.integrate rejects NaN and Inf time steps with ValueError."""
     with DryLBM(truncation=10, nlev=5) as model:
         model.set_basic_state_rest()
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
-        with pytest.raises(RuntimeError, match=r"dt must be finite"):
+        with pytest.raises(ValueError, match=r"dt must be finite"):
             model.integrate(forcing_T=Q, dt=bad_dt, nsteps=2)
 
 
