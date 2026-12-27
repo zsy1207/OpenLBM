@@ -729,6 +729,141 @@ void test_float_basis_tile_kernel_parity() {
     }
 }
 
+void test_double_basis_tile_kernel_parity() {
+    using openlbm::detail::alloc_aligned_doubles;
+    using openlbm::detail::dispatch_dot_basis_tile_s;
+    using openlbm::detail::dispatch_update_basis_tile_s;
+    using openlbm::detail::kBasisTileSize;
+    using openlbm::detail::set_force_baseline_for_testing;
+    using openlbm::detail::SlabBasis;
+
+    const std::size_t lengths[] = {1, 7, 17, 64, 65, 512, 513, 1029};
+    const int col_counts[] = {1, 2, 3, 4, 5, 7, 11, 12, 16, 23};
+    constexpr int kMaxCols = 24;
+    constexpr int kMaxS = 4;
+
+    for (const std::size_t n : lengths) {
+        SlabBasis V(n, /*requested_slab_cols=*/4, kMaxCols);
+        for (int q = 0; q < kMaxCols; ++q) {
+            double* col = V.ensure_col(q);
+            for (std::size_t t = 0; t < n; ++t) {
+                col[t] =
+                    std::sin(0.11 * static_cast<double>(t + 1) + 0.47 * static_cast<double>(q + 1));
+            }
+        }
+
+        std::vector<std::vector<double>> W_init(kMaxS, std::vector<double>(n, 0.0));
+        for (int p = 0; p < kMaxS; ++p) {
+            for (std::size_t t = 0; t < n; ++t) {
+                W_init[static_cast<std::size_t>(p)][t] =
+                    std::cos(0.19 * static_cast<double>(t + 1) - 0.61 * static_cast<double>(p + 1));
+            }
+        }
+
+        using AlignedBuf = decltype(alloc_aligned_doubles(0));
+        AlignedBuf w_def_buf[kMaxS];
+        AlignedBuf w_base_buf[kMaxS];
+        double* w_def_ptr[kMaxS]{};
+        double* w_base_ptr[kMaxS]{};
+        for (int p = 0; p < kMaxS; ++p) {
+            w_def_buf[p] = alloc_aligned_doubles(n);
+            w_base_buf[p] = alloc_aligned_doubles(n);
+            w_def_ptr[p] = w_def_buf[p].get();
+            w_base_ptr[p] = w_base_buf[p].get();
+        }
+
+        const std::size_t nblk = (n + kBasisTileSize - 1) / kBasisTileSize;
+
+        for (const int count : col_counts) {
+            for (int s = 1; s <= kMaxS; ++s) {
+                const std::size_t ncols = static_cast<std::size_t>(count);
+                const std::size_t total_c = static_cast<std::size_t>(s) * ncols;
+
+                // 1. dot_basis_tile_s parity (AVX2 vs baseline vs scalar reference)
+                std::vector<double> C_ref(total_c, 0.0);
+                for (int p = 0; p < s; ++p) {
+                    const auto& wp = W_init[static_cast<std::size_t>(p)];
+                    for (int q = 0; q < count; ++q) {
+                        const double* vq = V.col(q);
+                        double acc = 0.0;
+                        for (std::size_t t = 0; t < n; ++t) {
+                            acc += vq[t] * wp[t];
+                        }
+                        C_ref[static_cast<std::size_t>(p) * ncols + static_cast<std::size_t>(q)] =
+                            acc;
+                    }
+                    std::copy(wp.begin(), wp.end(), w_def_ptr[p]);
+                    std::copy(wp.begin(), wp.end(), w_base_ptr[p]);
+                }
+
+                std::vector<double> C_def(total_c, 0.0);
+                std::vector<double> C_base(total_c, 0.0);
+                std::vector<double> tile_c(total_c, 0.0);
+
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_dot_basis_tile_s(V, count, w_def_ptr, s, b0, len, tile_c.data());
+                    for (std::size_t idx = 0; idx < total_c; ++idx) {
+                        C_def[idx] += tile_c[idx];
+                    }
+                }
+
+                set_force_baseline_for_testing(true);
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_dot_basis_tile_s(V, count, w_base_ptr, s, b0, len, tile_c.data());
+                    for (std::size_t idx = 0; idx < total_c; ++idx) {
+                        C_base[idx] += tile_c[idx];
+                    }
+                }
+                set_force_baseline_for_testing(false);
+
+                CHECK(rel_l2_diff(C_def, C_ref) < 1e-13);
+                CHECK(rel_l2_diff(C_base, C_ref) < 1e-13);
+                CHECK(rel_l2_diff(C_def, C_base) < 1e-13);
+
+                // 2. update_basis_tile_s parity (AVX2 vs baseline vs scalar reference)
+                std::vector<std::vector<double>> W_ref(static_cast<std::size_t>(s));
+                for (int p = 0; p < s; ++p) {
+                    W_ref[static_cast<std::size_t>(p)] = W_init[static_cast<std::size_t>(p)];
+                    for (int q = 0; q < count; ++q) {
+                        const double* vq = V.col(q);
+                        const double cpq = C_ref[static_cast<std::size_t>(p) * ncols +
+                                                 static_cast<std::size_t>(q)];
+                        for (std::size_t t = 0; t < n; ++t) {
+                            W_ref[static_cast<std::size_t>(p)][t] -= cpq * vq[t];
+                        }
+                    }
+                }
+
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_update_basis_tile_s(V, C_ref.data(), count, w_def_ptr, s, b0, len);
+                }
+
+                set_force_baseline_for_testing(true);
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_update_basis_tile_s(V, C_ref.data(), count, w_base_ptr, s, b0, len);
+                }
+                set_force_baseline_for_testing(false);
+
+                for (int p = 0; p < s; ++p) {
+                    const std::vector<double> out_def(w_def_ptr[p], w_def_ptr[p] + n);
+                    const std::vector<double> out_base(w_base_ptr[p], w_base_ptr[p] + n);
+                    CHECK(rel_l2_diff(out_def, W_ref[static_cast<std::size_t>(p)]) < 1e-13);
+                    CHECK(rel_l2_diff(out_base, W_ref[static_cast<std::size_t>(p)]) < 1e-13);
+                    CHECK(rel_l2_diff(out_def, out_base) < 1e-13);
+                }
+            }
+        }
+    }
+}
+
 void test_imex_schur_kernel_parity() {
     using namespace openlbm;
     using openlbm::detail::set_force_baseline_for_testing;
@@ -1142,6 +1277,7 @@ int main() {
 
     test_gcrodr_restart_tile_kernel_parity();
     test_float_basis_tile_kernel_parity();
+    test_double_basis_tile_kernel_parity();
     test_imex_schur_kernel_parity();
 
     // Exercise the opted-in AVX2+FMA horizontal-reduction analysis panels and verify
