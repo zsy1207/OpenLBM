@@ -740,15 +740,19 @@ def test_from_model_midway_failure_closes_internal_zonal_model(monkeypatch):
             orig_init(self, *args, **kwargs)
             created.append(self)
 
+        def fail_set_basic_state(self, *args, **kwargs):
+            raise RuntimeError("injected midway set_basic_state failure")
+
         monkeypatch.setattr(DryLBM, "__init__", tracked_init)
+        monkeypatch.setattr(DryLBM, "set_basic_state", fail_set_basic_state)
         aim_flags = dict(
             delta=2400,
             classic_omit_cross_ke=True,
             subtract_arithmetic_temperature_mean=True,
         )
-        # Failure during LegacyAIMSteadyDry.__init__ (tiny max_block_bytes).
-        with pytest.raises(ValueError, match="max_block_bytes"):
-            LegacyAIMSteadyDry.from_model(full_model, max_block_bytes=1, **aim_flags)
+        # Failure after cloning zonal DryLBM closes the internal handle cleanly.
+        with pytest.raises(RuntimeError, match="injected midway"):
+            LegacyAIMSteadyDry.from_model(full_model, **aim_flags)
         assert len(created) == 1
         assert created[0]._handle is None
         assert full_model._handle is not None
@@ -756,6 +760,65 @@ def test_from_model_midway_failure_closes_internal_zonal_model(monkeypatch):
         # Non-DryLBM argument rejected before creating any model.
         with pytest.raises(TypeError, match="DryLBM"):
             LegacyAIMSteadyDry.from_model("not_a_model", **aim_flags)  # type: ignore[arg-type]
+
+
+def test_from_model_budget_guard_rejects_before_mapping_or_allocation(monkeypatch):
+    import openlbm.legacy_aim_steady as aim_steady_mod
+
+    aim_flags = dict(
+        delta=2400,
+        classic_omit_cross_ke=True,
+        subtract_arithmetic_temperature_mean=True,
+    )
+
+    def forbidden(label):
+        def _fail(*args, **kwargs):
+            raise AssertionError(f"{label} must not run before max_block_bytes budget guard")
+
+        return _fail
+
+    # 1. Tiny 1-byte cap rejected before mapping, DryLBM clone, LegacyAIMDry, or array allocation.
+    with _pair(T=3, K=2) as (F, Z):
+        ref = LegacyAIMSteadyDry(F, Z)
+        full_model = F._model
+        with monkeypatch.context() as ctx:
+            ctx.setattr(aim_steady_mod, "scalar_zonal_basic_state", forbidden("mapper"))
+            ctx.setattr(DryLBM, "get_basic_state", forbidden("get_basic_state"))
+            ctx.setattr(DryLBM, "__init__", forbidden("DryLBM.__init__"))
+            ctx.setattr(LegacyAIMDry, "__init__", forbidden("LegacyAIMDry.__init__"))
+            ctx.setattr(np, "empty", forbidden("np.empty"))
+            ctx.setattr(np, "zeros", forbidden("np.zeros"))
+            ctx.setattr(np, "arange", forbidden("np.arange"))
+            with pytest.raises(ValueError) as exc_map:
+                LegacyAIMSteadyDry.from_model(full_model, max_block_bytes=1, **aim_flags)
+        msg_map = str(exc_map.value)
+        assert "max_block_bytes" in msg_map
+        assert str(ref._mapping_estimate) in msg_map
+        assert full_model._handle is not None
+
+    # 2. Factor-build cap (mapping passes, build fails) also rejected before mapping/allocation.
+    with _pair(T=5, K=3) as (F, Z):
+        ref = LegacyAIMSteadyDry(F, Z, degree_band=5)
+        assert ref._build_estimate > ref._mapping_estimate
+        cap = ref._mapping_estimate
+        full_model = F._model
+        with monkeypatch.context() as ctx:
+            ctx.setattr(aim_steady_mod, "scalar_zonal_basic_state", forbidden("mapper"))
+            ctx.setattr(DryLBM, "get_basic_state", forbidden("get_basic_state"))
+            ctx.setattr(DryLBM, "__init__", forbidden("DryLBM.__init__"))
+            ctx.setattr(LegacyAIMDry, "__init__", forbidden("LegacyAIMDry.__init__"))
+            ctx.setattr(np, "empty", forbidden("np.empty"))
+            ctx.setattr(np, "zeros", forbidden("np.zeros"))
+            ctx.setattr(np, "arange", forbidden("np.arange"))
+            with pytest.raises(ValueError) as exc_build:
+                LegacyAIMSteadyDry.from_model(
+                    full_model, degree_band=5, max_block_bytes=cap, **aim_flags
+                )
+        msg_build = str(exc_build.value)
+        assert "max_block_bytes" in msg_build
+        assert "degree_band=5" in msg_build
+        assert str(ref._build_estimate) in msg_build
+        assert full_model._handle is not None
 
 
 def test_memory_cap_errors_name_parameters_values_and_recovery():

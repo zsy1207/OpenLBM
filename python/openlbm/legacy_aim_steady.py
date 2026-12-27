@@ -119,6 +119,59 @@ def _same_vertical(a, b):
     return True
 
 
+def _block_dims_for_m(T: int, fields: int, band: int, m: int) -> tuple[int, int]:
+    n = fields * (T if m == 0 else T - m + 1)
+    return n, min(n - 1, (band + 1) * fields - 1)
+
+
+def _validate_block_budget(
+    *,
+    T: int,
+    K: int,
+    nlat: int,
+    nlon: int,
+    nm: int,
+    nstp: int,
+    degree_band: int,
+    preconditioner_shift: float,
+    max_block_bytes: int,
+    max_workspace_bytes: int,
+) -> tuple[int, float, int, int, int, int, int]:
+    if isinstance(nstp, (bool, np.bool_)) or not isinstance(nstp, Integral) or nstp != 1:
+        raise ValueError("experimental AIM steady solver supports only nstp=1")
+    fields = 3 * K + 1
+    N = fields * nm
+    q = fields * (nm - 1)
+    band = min(_positive_integer(degree_band, "degree_band"), T)
+    shift = _nonnegative_real(preconditioner_shift, "preconditioner_shift")
+    block_cap = _positive_integer(max_block_bytes, "max_block_bytes")
+    work_cap = _positive_integer(max_workspace_bytes, "max_workspace_bytes")
+
+    # Analytic estimates before building q-sized index metadata, mapping grids, or factors.
+    sizes = []
+    for m in range(T + 1):
+        n, b = _block_dims_for_m(T, fields, band, m)
+        # Conservative 64-bit pivot allowance, FP32/complex64 band storage.
+        sizes.append((3 * b + 1) * n * (4 if m == 0 else 8) + 8 * n)
+    metadata_estimate = 8 * q + 8 * fields
+    build_estimate = sum(sizes) + 2 * max(sizes) + 12 * N * 8 + metadata_estimate
+    grid_elements = fields * nlat * nlon
+    mapping_estimate = (4 * grid_elements + 4 * N) * 8 + metadata_estimate
+    if mapping_estimate > block_cap:
+        raise ValueError(
+            f"estimated AIM scalar mapping bytes ({mapping_estimate}) exceed "
+            f"max_block_bytes cap ({block_cap}); increase max_block_bytes "
+            f"(at least {mapping_estimate}) or use a smaller grid/truncation"
+        )
+    if build_estimate > block_cap:
+        raise ValueError(
+            f"estimated AIM banded factor-build bytes ({build_estimate}) exceed "
+            f"max_block_bytes cap ({block_cap}) for degree_band={band}; "
+            f"increase max_block_bytes (at least {build_estimate}) or reduce degree_band"
+        )
+    return band, shift, block_cap, work_cap, metadata_estimate, build_estimate, mapping_estimate
+
+
 @dataclass(frozen=True, slots=True)
 class LegacyAIMSteadyResult:
     """Independent final residuals; all packed states/residuals are detached and readonly.
@@ -196,60 +249,54 @@ class LegacyAIMSteadyDry:
     ) -> None:
         if not isinstance(full, LegacyAIMDry) or not isinstance(zonal, LegacyAIMDry):
             raise TypeError("require two LegacyAIMDry diagnostics")
-        if isinstance(nstp, (bool, np.bool_)) or not isinstance(nstp, Integral) or nstp != 1:
-            raise ValueError("experimental AIM steady solver supports only nstp=1")
         self._full, self._zonal = full, zonal
-        self._K, self._nm = int(full._K), int(full._nm)
-        self._T = int(full._dims[0])
+        full_diag: Any = full
+        zonal_diag: Any = zonal
+        self._K, self._nm = int(full_diag._K), int(full_diag._nm)
+        self._T = int(full_diag._dims[0])
         self._fields = 3 * self._K + 1
         self._N = self._fields * self._nm
         self._q = self._fields * (self._nm - 1)
-        self._band = min(_positive_integer(degree_band, "degree_band"), self._T)
-        self._shift = _nonnegative_real(preconditioner_shift, "preconditioner_shift")
-        self._block_cap = _positive_integer(max_block_bytes, "max_block_bytes")
-        self._work_cap = _positive_integer(max_workspace_bytes, "max_workspace_bytes")
-
-        # Analytic estimates before building q-sized index metadata or factors.
-        sizes = []
-        for m in range(self._T + 1):
-            n, b = self._dims_for_m(m)
-            # Conservative 64-bit pivot allowance, FP32/complex64 band storage.
-            sizes.append((3 * b + 1) * n * (4 if m == 0 else 8) + 8 * n)
-        self._metadata_estimate = 8 * self._q + 8 * self._fields
-        self._build_estimate = (
-            sum(sizes) + 2 * max(sizes) + 12 * self._N * 8 + self._metadata_estimate
+        band, shift, block_cap, work_cap, meta_est, build_est, map_est = _validate_block_budget(
+            T=self._T,
+            K=self._K,
+            nlat=int(full_diag._dims[2]),
+            nlon=int(full_diag._dims[3]),
+            nm=self._nm,
+            nstp=nstp,
+            degree_band=degree_band,
+            preconditioner_shift=preconditioner_shift,
+            max_block_bytes=max_block_bytes,
+            max_workspace_bytes=max_workspace_bytes,
         )
-        grid_elements = self._fields * int(full._dims[2]) * int(full._dims[3])
-        self._mapping_estimate = (4 * grid_elements + 4 * self._N) * 8 + self._metadata_estimate
-        if self._mapping_estimate > self._block_cap:
-            raise ValueError(
-                f"estimated AIM scalar mapping bytes ({self._mapping_estimate}) exceed "
-                f"max_block_bytes cap ({self._block_cap}); increase max_block_bytes "
-                f"(at least {self._mapping_estimate}) or use a smaller grid/truncation"
-            )
-        if self._build_estimate > self._block_cap:
-            raise ValueError(
-                f"estimated AIM banded factor-build bytes ({self._build_estimate}) exceed "
-                f"max_block_bytes cap ({self._block_cap}) for degree_band={self._band}; "
-                f"increase max_block_bytes (at least {self._build_estimate}) or reduce degree_band"
-            )
+        self._band = band
+        self._shift = shift
+        self._block_cap = block_cap
+        self._work_cap = work_cap
+        self._metadata_estimate = meta_est
+        self._build_estimate = build_est
+        self._mapping_estimate = map_est
 
         if not full.shares_fast_split(zonal):
             raise ValueError("full/zonal fast coefficient split must match exactly")
-        if not zonal._zonal:
+        if not zonal_diag._zonal:
             raise ValueError("require strictly zonal reference basic-state fields")
-        c1 = {k: v for k, v in full._cfg.items() if k != "transient_only"}
-        c2 = {k: v for k, v in zonal._cfg.items() if k != "transient_only"}
+        c1 = {k: v for k, v in full_diag._cfg.items() if k != "transient_only"}
+        c2 = {k: v for k, v in zonal_diag._cfg.items() if k != "transient_only"}
         if c1 != c2 or not _same_vertical(full, zonal):
             raise ValueError("full/zonal physical configuration and vertical post-step must match")
-        if (full._omit_ke, full._subtract_mean, full._allow_pressure_forcing) != (
-            zonal._omit_ke,
-            zonal._subtract_mean,
-            zonal._allow_pressure_forcing,
+        if (
+            full_diag._omit_ke,
+            full_diag._subtract_mean,
+            full_diag._allow_pressure_forcing,
+        ) != (
+            zonal_diag._omit_ke,
+            zonal_diag._subtract_mean,
+            zonal_diag._allow_pressure_forcing,
         ):
             raise ValueError("full/zonal compatibility options must match")
-        expected = scalar_zonal_basic_state(full._model)
-        actual = zonal._model.get_basic_state()
+        expected = scalar_zonal_basic_state(full_diag._model)
+        actual = zonal_diag._model.get_basic_state()
         if any(not np.array_equal(expected[k], actual[k]) for k in expected):
             raise ValueError("actual zonal base differs from the verified NEW scalar m=0 mapping")
         self._require_fixed()
@@ -257,7 +304,7 @@ class LegacyAIMSteadyDry:
         self._scale.setflags(write=False)
         indexes = []
         for m in range(self._T + 1):
-            modes = np.flatnonzero(zonal._order == m)
+            modes = np.flatnonzero(zonal_diag._order == m)
             real = modes[1:] if m == 0 else modes[::2]
             imag = None if m == 0 else modes[1::2]
             rows = np.arange(self._fields, dtype=np.int64)[None, :] * (self._nm - 1)
@@ -319,6 +366,20 @@ class LegacyAIMSteadyDry:
         """
         if not isinstance(model, DryLBM):
             raise TypeError("require an actual DryLBM model")
+        # Metadata-first budget check before mapping full grids, allocating
+        # LegacyAIMDry factors, or cloning a zonal DryLBM instance.
+        _validate_block_budget(
+            T=int(model.truncation),
+            K=int(model.nlev),
+            nlat=int(model.nlat),
+            nlon=int(model.nlon),
+            nm=int(model.nmodes),
+            nstp=nstp,
+            degree_band=degree_band,
+            preconditioner_shift=preconditioner_shift,
+            max_block_bytes=max_block_bytes,
+            max_workspace_bytes=max_workspace_bytes,
+        )
         aim_options = dict(
             delta=delta,
             classic_omit_cross_ke=classic_omit_cross_ke,
@@ -432,8 +493,7 @@ class LegacyAIMSteadyDry:
         self.close()
 
     def _dims_for_m(self, m):
-        n = self._fields * (self._T if m == 0 else self._T - m + 1)
-        return n, min(n - 1, (self._band + 1) * self._fields - 1)
+        return _block_dims_for_m(self._T, self._fields, self._band, m)
 
     def _require_fixed(self):
         self._full._require_fixed()
