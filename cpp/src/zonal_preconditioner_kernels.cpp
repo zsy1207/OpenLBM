@@ -314,8 +314,23 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
     const int Ns = (m <= ctx.n_schur) ? ctx.n_schur - m + 1 : 0;
     const int dim = B * Ns;
     const std::size_t lds = usz(split_ld(dim));
+    struct ScopedDenseBuffer {
+        const detail::ZonalBuildScratchView& sc;
+        double* ptr = nullptr;
+        void release() noexcept {
+            if (ptr != nullptr) {
+                sc.release_dense(sc.dense_pool, ptr);
+                ptr = nullptr;
+            }
+        }
+        ~ScopedDenseBuffer() { release(); }
+    };
+    const std::size_t dense_elems = (Ns > 0) ? split_size(dim, dim) : 0;
+    ScopedDenseBuffer dense_guard{sc, (Ns > 0) ? sc.acquire_dense(sc.dense_pool, dense_elems)
+                                               : nullptr};
+    double* dense = dense_guard.ptr;
     if (Ns > 0) {
-        std::fill_n(sc.dense, split_size(dim, dim), 0.0);
+        std::fill_n(dense, dense_elems, 0.0);
         for (int l = 0; l < K; ++l) {
             for (int k = 0; k < K; ++k) {
                 for (int q = 0; q < K; ++q) {
@@ -324,7 +339,7 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
                 }
             }
             for (int j = 0; j < Ns; ++j) {
-                double* col = sc.dense + 2 * (usz(l) * usz(Ns) + usz(j)) * lds;
+                double* col = dense + 2 * (usz(l) * usz(Ns) + usz(j)) * lds;
                 for (int c = 0; c < 2; ++c) {
                     const std::size_t src = 2 * usz(j) * ld + usz(c) * ld;
                     double* part = col + usz(c) * lds;
@@ -349,7 +364,7 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
             }
         }
         for (int j = 0; j < Ns; ++j) {
-            double* re = sc.dense + 2 * (usz(K) * usz(Ns) + usz(j)) * lds;
+            double* re = dense + 2 * (usz(K) * usz(Ns) + usz(j)) * lds;
             double* im = re + lds;
             for (int k = 0; k < K; ++k) {
                 re[usz(k) * usz(Ns) + usz(j)] = -lap[j] * ctx.grid.pressure_r(k) * ctx.T0[usz(k)];
@@ -419,9 +434,8 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
                 const std::size_t col = usz(c % B) * usz(Ns) + usz(n_prev + 2 * (c / B) - m);
                 for (int r = 0; r < prev_dim; ++r) {
                     const std::size_t row = usz(r % B) * usz(Ns) + usz(n_prev + 2 * (r / B) - m);
-                    sc.dense[2 * col * lds + row] -= sc.blk_tmp[2 * usz(c) * ldp + usz(r)];
-                    sc.dense[(2 * col + 1) * lds + row] -=
-                        sc.blk_tmp[(2 * usz(c) + 1) * ldp + usz(r)];
+                    dense[2 * col * lds + row] -= sc.blk_tmp[2 * usz(c) * ldp + usz(r)];
+                    dense[(2 * col + 1) * lds + row] -= sc.blk_tmp[(2 * usz(c) + 1) * ldp + usz(r)];
                 }
             }
         }
@@ -433,7 +447,7 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
     std::fill_n(sc.row_scale, usz(dim), 0.0);
     std::fill_n(sc.col_scale, usz(dim), 0.0);
     for (std::size_t j = 0; j < usz(dim); ++j) {
-        const double* re = sc.dense + 2 * j * lds;
+        const double* re = dense + 2 * j * lds;
         const double* im = re + lds;
         for (std::size_t i = 0; i < usz(dim); ++i) {
             sc.row_scale[i] = std::max(sc.row_scale[i], std::max(std::abs(re[i]), std::abs(im[i])));
@@ -444,7 +458,7 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
     }
     float* lu = ctx.schur_lu + ctx.schur_offset[usz(m)];
     for (std::size_t j = 0; j < usz(dim); ++j) {
-        const double* re = sc.dense + 2 * j * lds;
+        const double* re = dense + 2 * j * lds;
         const double* im = re + lds;
         double peak = 0.0;
         for (std::size_t i = 0; i < usz(dim); ++i) {
@@ -462,6 +476,9 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
             dst[lds + i] = 0.0f;
         }
     }
+    // Release the transient FP64 dense scratch back to the pool before LU factorization.
+    dense_guard.release();
+    dense = nullptr;
     const std::size_t scale_off = ctx.scale_offset[usz(m)];
     for (std::size_t i = 0; i < usz(dim); ++i) {
         ctx.schur_row[scale_off + i] = static_cast<float>(sc.row_scale[i]);

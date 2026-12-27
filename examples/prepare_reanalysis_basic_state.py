@@ -21,11 +21,11 @@ from pathlib import Path
 
 import xarray as xr
 from openlbm import DryLBM
+from openlbm import reanalysis as _reanalysis
 from openlbm.reanalysis import (
     GRAVITY,
     RD_DRY,
     _normalize_lat_lon_grid,
-    _prepare_basic_state_with_diagnostics,
     interpolate_hybrid_to_sigma,
     interpolate_pressure_to_sigma,
     make_synthetic_reanalysis_dataset,
@@ -72,26 +72,32 @@ def prepare_basic_state(
     v10_var: str | None = None,
 ) -> dict[str, object]:
     """Run the preparation pipeline via :mod:`openlbm.reanalysis` and print diagnostics."""
-    _, diagnostics = _prepare_basic_state_with_diagnostics(
-        u_source=ds_u,
-        v_source=ds_v,
-        t_source=ds_t,
-        ps_source=ds_ps,
-        surface_source=ds_sfc,
-        truncation=truncation,
-        nlev=nlev,
-        vertical_scheme=vertical_scheme,
-        use_surface_anchors=use_surface_anchors,
-        output_path=output_path,
-        time_index=time_index,
-        u_var=u_var,
-        v_var=v_var,
-        t_var=t_var,
-        ps_var=ps_var,
-        t2m_var=t2m_var,
-        u10_var=u10_var,
-        v10_var=v10_var,
-    )
+    try:
+        _, diagnostics = _reanalysis.prepare_basic_state(
+            u_source=ds_u,
+            v_source=ds_v,
+            t_source=ds_t,
+            ps_source=ds_ps,
+            surface_source=ds_sfc,
+            truncation=truncation,
+            nlev=nlev,
+            vertical_scheme=vertical_scheme,
+            use_surface_anchors=use_surface_anchors,
+            output_path=output_path,
+            time_index=time_index,
+            u_var=u_var,
+            v_var=v_var,
+            t_var=t_var,
+            ps_var=ps_var,
+            t2m_var=t2m_var,
+            u10_var=u10_var,
+            v10_var=v10_var,
+            return_diagnostics=True,
+        )
+    except ValueError as exc:
+        if not use_surface_anchors and "use_surface_anchors=True" in str(exc):
+            raise ValueError(f"{exc} (CLI: pass --use-surface-anchors)") from exc
+        raise
     src_shape = diagnostics["src_shape"]
     dst_shape = diagnostics["dst_shape"]
     target_sigma = diagnostics["target_sigma"]

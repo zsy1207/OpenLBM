@@ -8,6 +8,7 @@
 #include "openlbm/grid.hpp"
 #include "openlbm/spectral.hpp"
 #include "openlbm/state.hpp"
+#include "zonal_dense_scratch_pool.hpp"
 
 namespace openlbm::detail {
 
@@ -117,47 +118,7 @@ private:
     ZonalPreconditioner(CutoffStageTag, const Grid& grid,
                         std::shared_ptr<const LevelTables> level_tables, int schur_cutoff);
 
-    // Uninitialized buffer for large tables written in parallel by build_wavenumber().
-    // Avoids single-threaded zero-fill, enables OpenMP parallel first-touch, and maps large
-    // allocations directly via anonymous mmap on POSIX so releasing them returns pages to the OS
-    // immediately rather than pinning holes in the glibc brk heap.
-    struct UninitFloatBuffer {
-        using value_type = float;
-        float* ptr = nullptr;
-        std::size_t count = 0;
-
-        UninitFloatBuffer() = default;
-        ~UninitFloatBuffer() { reset(); }
-        UninitFloatBuffer(const UninitFloatBuffer&) = delete;
-        UninitFloatBuffer& operator=(const UninitFloatBuffer&) = delete;
-        UninitFloatBuffer(UninitFloatBuffer&& other) noexcept : ptr(other.ptr), count(other.count) {
-            other.ptr = nullptr;
-            other.count = 0;
-        }
-        UninitFloatBuffer& operator=(UninitFloatBuffer&& other) noexcept {
-            if (this != &other) {
-                reset();
-                ptr = other.ptr;
-                count = other.count;
-                other.ptr = nullptr;
-                other.count = 0;
-            }
-            return *this;
-        }
-
-        void allocate(std::size_t n);
-        void reset() noexcept;
-        void swap(UninitFloatBuffer& other) noexcept {
-            std::swap(ptr, other.ptr);
-            std::swap(count, other.count);
-        }
-        float* data() noexcept { return ptr; }
-        const float* data() const noexcept { return ptr; }
-        float& operator[](std::size_t i) noexcept { return ptr[i]; }
-        const float& operator[](std::size_t i) const noexcept { return ptr[i]; }
-        std::size_t size() const noexcept { return count; }
-        std::size_t capacity() const noexcept { return count; }
-    };
+    using UninitFloatBuffer = UninitBuffer<float>;
 
     void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in) const;
     template <typename Visit>
@@ -165,12 +126,13 @@ private:
     static void layout_cutoff_mat_into(int T, int B, int n_schur, std::size_t schur_floats,
                                        std::vector<int>& tail_offset, std::vector<TailBlock>& tail,
                                        UninitFloatBuffer& cutoff_mat);
-    static void init_build_scratch(std::vector<BuildScratch>& scratch, int K, int B, int T,
-                                   int n_schur);
+    static void init_build_scratch(std::vector<BuildScratch>& scratch, DenseScratchPool& dense_pool,
+                                   int K, int B, int T, int n_schur);
     void run_build_loop(const BuildInput& in, SpectralTransform::TeamScratchLease& lease,
-                        std::vector<BuildScratch>& scratch, LevelTables* writable_levels) noexcept;
+                        std::vector<BuildScratch>& scratch, DenseScratchPool& dense_pool,
+                        LevelTables* writable_levels) noexcept;
     void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc,
-                          LevelTables* writable_levels) noexcept;
+                          DenseScratchPool& dense_pool, LevelTables* writable_levels) noexcept;
 
     const Grid& grid_;
     int K_ = 0;
