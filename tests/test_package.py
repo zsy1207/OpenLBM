@@ -1491,8 +1491,8 @@ def test_cli_convert_warns_on_grib2_dropped_attrs(tmp_io_dir) -> None:
     assert proc_plain.stderr == ""
 
 
-def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
-    """Verify CLI prints concise error by default, full traceback with --debug, and does not mask TypeError."""
+def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch, capsys) -> None:
+    """Verify CLI prints concise errors by default, full tracebacks with --debug, and handles Ctrl+C."""
     import subprocess
 
     from conftest import make_gill_heating, resolve_openlbm_cli
@@ -1548,13 +1548,29 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch) -> None:
     assert "openlbm: error:" in proc_missing.stderr
     assert "Traceback" not in proc_missing.stderr
 
-    # Unexpected internal bugs (e.g. TypeError) are NOT swallowed by the error boundary
+    # TypeError is caught cleanly by default (exit code 1) and re-raised under --debug
     def _boom(_args):
         raise TypeError("internal bug")
 
     monkeypatch.setattr(cli_mod, "_run_command", _boom)
+    assert cli_mod.main(["info"]) == 1
+    captured = capsys.readouterr()
+    assert "openlbm: error: internal bug" in captured.err
+    assert "Traceback" not in captured.err
     with pytest.raises(TypeError, match="internal bug"):
-        cli_mod.main(["info"])
+        cli_mod.main(["--debug", "info"])
+
+    # KeyboardInterrupt prints a concise message and exits 130 by default, re-raises under --debug
+    def _interrupt(_args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_mod, "_run_command", _interrupt)
+    assert cli_mod.main(["info"]) == 130
+    captured = capsys.readouterr()
+    assert "openlbm: interrupted" in captured.err
+    assert "Traceback" not in captured.err
+    with pytest.raises(KeyboardInterrupt):
+        cli_mod.main(["--debug", "info"])
 
 
 @pytest.mark.parametrize(
@@ -2277,7 +2293,7 @@ def test_cli_vertical_scheme_precond_pi_damping_and_summary(tmp_io_dir: Path) ->
         data_pi_ov["fields"]["ps"], ref_solve["simmons_burridge"]["ps"], rtol=1e-8, atol=1e-12
     )
 
-    # 4. `--precond-max-bytes` and `--pi-damping` on both `solve` and `integrate`
+    # 4. `--precond-max-bytes` is scoped to `solve`; `--pi-damping` works on both `solve` and `integrate`
     out_solve_ctrl = tmp_io_dir / "solve_controls.nc"
     proc_sc = subprocess.run(
         [
@@ -2313,6 +2329,48 @@ def test_cli_vertical_scheme_precond_pi_damping_and_summary(tmp_io_dir: Path) ->
         float(np.max(np.abs(data_sc["fields"]["ps"] - ref_solve["simmons_burridge"]["ps"]))) > 1e-6
     )
 
+    # `openlbm integrate` rejects `--precond-max-bytes` with argparse exit code 2
+    proc_int_precond = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(tmp_io_dir / "int_precond_rejected.nc"),
+            "--precond-max-bytes",
+            "1048576",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_int_precond.returncode == 2, (
+        f"Expected argparse exit code 2 for integrate --precond-max-bytes, got "
+        f"{proc_int_precond.returncode}: {proc_int_precond.stderr}"
+    )
+
+    proc_int_help = subprocess.run(
+        [*cli, "integrate", "--help"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_int_help.returncode == 0
+    assert "--precond-max-bytes" not in proc_int_help.stdout
+    for expected_flag in (
+        "--hdiff-order",
+        "--hdiff-efold-sec",
+        "--include-initial",
+        "--no-include-initial",
+        "--time-origin",
+    ):
+        assert expected_flag in proc_int_help.stdout
+
     out_int_ctrl = tmp_io_dir / "int_controls.nc"
     proc_ic = subprocess.run(
         [
@@ -2332,8 +2390,6 @@ def test_cli_vertical_scheme_precond_pi_damping_and_summary(tmp_io_dir: Path) ->
             "4",
             "--scheme",
             "semi_implicit",
-            "--precond-max-bytes",
-            "1048576",
             "--pi-damping",
             "1e-4",
         ],
@@ -2399,6 +2455,8 @@ def test_cli_convert_grib_warning_mentions_cli_flags(tmp_io_dir: Path) -> None:
     assert proc.returncode == 0, f"convert failed: {proc.stderr}\n{proc.stdout}"
     assert "--vertical-scheme" in proc.stderr
     assert "--hdiff-momentum-mode" in proc.stderr
+    assert "--hdiff-order" in proc.stderr
+    assert "--hdiff-efold-sec" in proc.stderr
 
 
 def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
@@ -2683,3 +2741,360 @@ def test_no_shutil_which_openlbm_in_tests() -> None:
         "Use resolve_openlbm_cli() from conftest instead of shutil.which('openlbm'): "
         + ", ".join(offenders)
     )
+
+
+def test_cli_integrate_instantiates_transient_only_model(tmp_io_dir: Path, monkeypatch) -> None:
+    """`openlbm integrate` constructs DryLBM with transient_only=True while `solve` does not."""
+    from conftest import make_gill_heating
+    from openlbm import cli as cli_mod
+    from openlbm.io import write_netcdf
+
+    with DryLBM(truncation=3, nlev=5) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_transient_only.nc"
+        write_netcdf(
+            forcing_nc,
+            {"forcing_T": Q},
+            sigma=model.sigma,
+            sigma_half=model.sigma_half,
+            lat=model.lat,
+            lon=model.lon,
+        )
+        bs_nc = tmp_io_dir / "bs_transient_only.nc"
+        model.to_netcdf(bs_nc)
+
+    observed: list[bool] = []
+    real_open_model = cli_mod._open_model
+
+    def _spy_open_model(*args, **kwargs):
+        model_obj = real_open_model(*args, **kwargs)
+        observed.append(bool(model_obj._transient_only))
+        return model_obj
+
+    monkeypatch.setattr(cli_mod, "_open_model", _spy_open_model)
+
+    rc_int = cli_mod.main(
+        [
+            "integrate",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(tmp_io_dir / "int_out.nc"),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "2",
+        ]
+    )
+    assert rc_int == 0
+    assert observed[-1] is True
+
+    rc_int_bs = cli_mod.main(
+        [
+            "integrate",
+            "--basic-state",
+            str(bs_nc),
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(tmp_io_dir / "int_bs_out.nc"),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "2",
+        ]
+    )
+    assert rc_int_bs == 0
+    assert observed[-1] is True
+
+    rc_solve = cli_mod.main(
+        [
+            "solve",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(tmp_io_dir / "solve_out.nc"),
+            "--max-iter",
+            "50",
+        ]
+    )
+    assert rc_solve == 0
+    assert observed[-1] is False
+
+
+def test_cli_hdiff_order_and_efold_sec_solve_and_integrate(tmp_io_dir: Path) -> None:
+    """`--hdiff-order` and `--hdiff-efold-sec` match Python DryLBM runs and validate inputs."""
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = resolve_openlbm_cli()
+
+    with DryLBM(truncation=3, nlev=5, hdiff_order=4, hdiff_efold_sec=43200.0) as ref_m:
+        Q = make_gill_heating(ref_m.lat, ref_m.lon, ref_m.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_hdiff.nc"
+        write_netcdf(
+            forcing_nc,
+            {"forcing_T": Q},
+            sigma=ref_m.sigma,
+            sigma_half=ref_m.sigma_half,
+            lat=ref_m.lat,
+            lon=ref_m.lon,
+        )
+        ref_solve = ref_m.solve_steady(forcing_T=Q, tol=1e-10, max_iter=200)
+        ref_int = ref_m.integrate(forcing_T=Q, dt=1800.0, nsteps=4, scheme="semi_implicit")
+
+    with DryLBM(truncation=3, nlev=5, hdiff_efold_sec=0.0) as ref_disabled:
+        ref_int_disabled = ref_disabled.integrate(
+            forcing_T=Q, dt=1800.0, nsteps=4, scheme="semi_implicit"
+        )
+
+    out_solve = tmp_io_dir / "solve_hdiff.nc"
+    proc_solve = subprocess.run(
+        [
+            *cli,
+            "solve",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_solve),
+            "--tol",
+            "1e-10",
+            "--max-iter",
+            "200",
+            "--hdiff-order",
+            "4",
+            "--hdiff-efold-sec",
+            "43200",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_solve.returncode == 0, (
+        f"solve hdiff failed: {proc_solve.stderr}\n{proc_solve.stdout}"
+    )
+    data_solve = read_netcdf(out_solve)
+    assert int(data_solve["attrs"]["hdiff_order"]) == 4
+    assert float(data_solve["attrs"]["hdiff_efold_sec"]) == pytest.approx(43200.0)
+    np.testing.assert_allclose(data_solve["fields"]["T"], ref_solve["T"], rtol=1e-8, atol=1e-12)
+
+    out_int = tmp_io_dir / "int_hdiff.nc"
+    proc_int = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_int),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "4",
+            "--hdiff-order",
+            "4",
+            "--hdiff-efold-sec",
+            "43200",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_int.returncode == 0, f"integrate hdiff failed: {proc_int.stderr}\n{proc_int.stdout}"
+    data_int = read_netcdf(out_int)
+    assert int(data_int["attrs"]["hdiff_order"]) == 4
+    assert float(data_int["attrs"]["hdiff_efold_sec"]) == pytest.approx(43200.0)
+    np.testing.assert_allclose(data_int["fields"]["T"], ref_int["T"], rtol=1e-10, atol=1e-12)
+
+    # <= 0 disables hyper-diffusion
+    out_int_off = tmp_io_dir / "int_hdiff_off.nc"
+    proc_off = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(out_int_off),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "4",
+            "--hdiff-efold-sec",
+            "0",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_off.returncode == 0, (
+        f"integrate hdiff=0 failed: {proc_off.stderr}\n{proc_off.stdout}"
+    )
+    data_off = read_netcdf(out_int_off)
+    assert float(data_off["attrs"]["hdiff_efold_sec"]) == pytest.approx(0.0)
+    np.testing.assert_allclose(
+        data_off["fields"]["T"], ref_int_disabled["T"], rtol=1e-10, atol=1e-12
+    )
+
+    # Invalid values rejected by argparse (exit code 2)
+    for bad_flag, bad_val in (
+        ("--hdiff-order", "-1"),
+        ("--hdiff-efold-sec", "nan"),
+        ("--hdiff-efold-sec", "inf"),
+        ("--hdiff-efold-sec", "-inf"),
+    ):
+        proc_bad = subprocess.run(
+            [
+                *cli,
+                "integrate",
+                "-T",
+                "3",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(tmp_io_dir / "bad_hdiff.nc"),
+                f"{bad_flag}={bad_val}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_bad.returncode == 2, (
+            f"Expected exit code 2 for {bad_flag}={bad_val}, got {proc_bad.returncode}: "
+            f"{proc_bad.stderr}"
+        )
+
+
+def test_cli_integrate_no_include_initial_and_time_origin(tmp_io_dir: Path) -> None:
+    """`--no-include-initial` and `--time-origin` match DryLBM and reject GRIB2 --time-origin."""
+    import netCDF4
+    from conftest import make_gill_heating, resolve_openlbm_cli
+    from openlbm.io import read_netcdf, write_netcdf
+
+    cli = resolve_openlbm_cli()
+    origin = "2000-01-01 00:00:00"
+
+    with DryLBM(truncation=3, nlev=5, transient_only=True) as ref_m:
+        Q = make_gill_heating(ref_m.lat, ref_m.lon, ref_m.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_traj.nc"
+        write_netcdf(
+            forcing_nc,
+            {"forcing_T": Q},
+            sigma=ref_m.sigma,
+            sigma_half=ref_m.sigma_half,
+            lat=ref_m.lat,
+            lon=ref_m.lon,
+        )
+        ref_traj = ref_m.integrate(
+            forcing_T=Q,
+            dt=1800.0,
+            nsteps=6,
+            scheme="semi_implicit",
+            output_interval=2,
+            include_initial=False,
+        )
+        ref_nc = tmp_io_dir / "ref_traj.nc"
+        ref_m.to_netcdf(ref_nc, ref_traj, time_origin=origin)
+
+    cli_nc = tmp_io_dir / "cli_traj.nc"
+    proc = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(cli_nc),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "6",
+            "--output-interval",
+            "2",
+            "--no-include-initial",
+            "--time-origin",
+            origin,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"integrate trajectory failed: {proc.stderr}\n{proc.stdout}"
+
+    cli_data = read_netcdf(cli_nc)
+    ref_data = read_netcdf(ref_nc)
+    np.testing.assert_allclose(cli_data["time"], [3600.0, 7200.0, 10800.0])
+    np.testing.assert_allclose(cli_data["time"], ref_data["time"])
+    np.testing.assert_allclose(
+        cli_data["fields"]["T"], ref_data["fields"]["T"], rtol=1e-12, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        cli_data["fields"]["ps"], ref_data["fields"]["ps"], rtol=1e-12, atol=1e-13
+    )
+
+    with netCDF4.Dataset(str(cli_nc), "r") as ds:
+        tvar = ds.variables["time"]
+        assert tvar.getncattr("units") == f"seconds since {origin}"
+        assert tvar.getncattr("standard_name") == "time"
+        assert tvar.getncattr("axis") == "T"
+
+    # --time-origin with GRIB2 output is rejected cleanly with exit code 1
+    grib_out = tmp_io_dir / "rejected.grib2"
+    proc_grib = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "3",
+            "-L",
+            "5",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(grib_out),
+            "--dt",
+            "1800",
+            "--nsteps",
+            "2",
+            "--output-interval",
+            "2",
+            "--time-origin",
+            origin,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_grib.returncode == 1, (
+        f"Expected exit code 1 for GRIB2 --time-origin, got {proc_grib.returncode}: "
+        f"{proc_grib.stderr}"
+    )
+    assert "openlbm: error:" in proc_grib.stderr
+    assert "--time-origin" in proc_grib.stderr
+    assert not grib_out.exists()

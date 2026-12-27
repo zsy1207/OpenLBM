@@ -125,13 +125,22 @@ If integration produces a non-finite state, residual, or output field, `openlbm 
 
 ### Development-Source CLI Options (`main`)
 
-When installed from a local development checkout (`python -m pip install -e '.[dev]'`), `openlbm solve` and `openlbm integrate` additionally accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode historical_shifted`, `--precond-max-bytes`, and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary (these flags are not yet in the published `v0.2.0` wheel):
+When installed from a local development checkout (`python -m pip install -e '.[dev]'`), `openlbm solve` and `openlbm integrate` additionally accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode historical_shifted`, `--hdiff-order`, `--hdiff-efold-sec` (`<= 0` disables), and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary (these flags are not yet in the published `v0.2.0` wheel). Steady-state preconditioner budgeting via `--precond-max-bytes` applies only to `openlbm solve`. `openlbm integrate` constructs a `transient_only=True` model and additionally supports multi-step trajectory output and restarts via `--output-interval`, `--initial-state`, `--time-index`, `--include-initial` / `--no-include-initial`, and `--time-origin` (NetCDF4 output only):
 
 ```bash
-# Development source (main) only — override vertical physics, preconditioner memory budget, or pi damping
+# Development source (main) only — override vertical physics, hyper-diffusion, preconditioner budget, or pi damping
 openlbm solve --basic-state basic_state.nc --forcing forcing.nc --output response.nc \
   --vertical-scheme simmons_burridge --hdiff-momentum-mode shifted \
-  --precond-max-bytes 268435456 --pi-damping 1e-6
+  --hdiff-order 2 --hdiff-efold-sec 86400 --precond-max-bytes 268435456 --pi-damping 1e-6
+
+# Record a multi-step NetCDF4 trajectory (excluding t=0) with CF-1.8 time origin and explicit hyper-diffusion
+openlbm integrate --basic-state basic_state.nc --forcing forcing.nc --output trajectory.nc \
+  --dt 1800 --nsteps 16 --output-interval 4 --no-include-initial \
+  --time-origin "2000-01-01 00:00:00" --hdiff-order 2 --hdiff-efold-sec 86400
+
+# Restart a free-decay integration from a saved trajectory snapshot
+openlbm integrate --basic-state basic_state.nc --initial-state trajectory.nc --time-index -1 \
+  --output restart.nc --dt 1800 --nsteps 8
 ```
 
 ### Residual Norms, Migration & Stored Metadata
