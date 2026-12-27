@@ -1237,3 +1237,163 @@ def test_cmake_native_arch_unroll_jam_scoped_to_gnu_x86_64(tmp_path: Path):
     ]
     assert len(arm64_solver) == 1
     assert "-mcpu=native" in arm64_solver[0]
+
+
+_ZONAL_CUTOFF_WORKER = r"""
+import json
+import numpy as np
+import openlbm
+
+def make_model(num_threads: int = 4):
+    model = openlbm.DryLBM(truncation=21, nlev=5, num_threads=num_threads)
+    lat = np.deg2rad(model.lat)
+    lon = np.deg2rad(model.lon)
+    sigma = model.sigma
+    nlev, nlat, nlon = len(sigma), len(lat), len(lon)
+    u = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    v = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    T = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    ps = np.full((nlat, nlon), 100000.0, dtype=np.float64)
+    for k, s in enumerate(sigma):
+        vert = np.sin(np.pi * s)
+        for j, phi in enumerate(lat):
+            u[k, j, :] = 25.0 * vert * (np.sin(2.0 * phi) ** 2)
+            T[k, j, :] = 260.0 - 15.0 * (np.sin(phi) ** 2)
+    model.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+    forcing = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    for k, s in enumerate(sigma):
+        vert = np.sin(np.pi * s)
+        for j, phi in enumerate(lat):
+            lat_part = np.exp(-((phi / np.deg2rad(15.0)) ** 2))
+            for i, lam in enumerate(lon):
+                lon_part = np.exp(-(((lam - np.pi) / np.deg2rad(30.0)) ** 2))
+                forcing[k, j, i] = 1e-5 * vert * lat_part * lon_part
+    return model, forcing
+
+model, forcing = make_model(num_threads=4)
+# Exercise full cutoff (n_schur = T), low-budget cutoff change (finish_cutoff_change),
+# and restore back to full cutoff on 4 threads.
+model._check(model._core.set_precond_max_bytes(model._handle, 64 << 20))
+r_full = model.solve_steady(
+    forcing_T=forcing, solver="gmres", tol=1e-10, max_iter=200, restart=40,
+)
+model._check(model._core.set_precond_max_bytes(model._handle, 2 << 20))
+r_low = model.solve_steady(
+    forcing_T=forcing, solver="gmres", tol=1e-10, max_iter=200, restart=40,
+)
+model._check(model._core.set_precond_max_bytes(model._handle, 64 << 20))
+r_restored = model.solve_steady(
+    forcing_T=forcing, solver="gmres", tol=1e-10, max_iter=200, restart=40,
+)
+out = {
+    "full_converged": bool(r_full["info"].converged),
+    "low_converged": bool(r_low["info"].converged),
+    "restored_converged": bool(r_restored["info"].converged),
+    "full_T": r_full["T"].ravel().tolist(),
+    "low_T": r_low["T"].ravel().tolist(),
+    "restored_T": r_restored["T"].ravel().tolist(),
+}
+print(json.dumps(out))
+"""
+
+
+def test_zonal_build_parity_and_cutoff_transitions():
+    """Multi-threaded ZonalPreconditioner builds and cutoff transitions must agree across ISAs."""
+
+    def _run(simd: str, schur_cutoff: str | None = None) -> dict:
+        env = os.environ.copy()
+        env["OPENLBM_SIMD"] = simd
+        if schur_cutoff is None:
+            env.pop("OPENLBM_SCHUR_CUTOFF", None)
+        else:
+            env["OPENLBM_SCHUR_CUTOFF"] = schur_cutoff
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{_PYTHON_DIR}{os.pathsep}{existing}" if existing else _PYTHON_DIR
+        proc = subprocess.run(
+            [sys.executable, "-c", _ZONAL_CUTOFF_WORKER],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    # Exercise both default (n_schur = T) with cutoff transitions and n_schur = 0 (zero pool slots).
+    for cutoff_env in (None, "0", "1", "21"):
+        res_auto = _run("auto", cutoff_env)
+        res_sse2 = _run("sse2", cutoff_env)
+        for key in ("full_converged", "low_converged", "restored_converged"):
+            assert res_auto[key], f"auto failed to converge for cutoff={cutoff_env} ({key})"
+            assert res_sse2[key], f"sse2 failed to converge for cutoff={cutoff_env} ({key})"
+        for key in ("full_T", "low_T", "restored_T"):
+            a = np.asarray(res_auto[key], dtype=np.float64)
+            b = np.asarray(res_sse2[key], dtype=np.float64)
+            rel_l2 = float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
+            assert rel_l2 < 1e-9, (
+                f"cutoff={cutoff_env} {key} auto vs sse2 rel_l2={rel_l2:.3e} >= 1e-9"
+            )
+        # Restoring back to full budget must match initial full-budget solve tightly.
+        a_init = np.asarray(res_auto["full_T"], dtype=np.float64)
+        a_rest = np.asarray(res_auto["restored_T"], dtype=np.float64)
+        rel_rest = float(np.linalg.norm(a_init - a_rest) / max(np.linalg.norm(a_init), 1e-30))
+        assert rel_rest < 1e-10, f"cutoff={cutoff_env} restored solve drifted: {rel_rest:.3e}"
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Linux /proc/self/status VmHWM/VmRSS transient RSS check",
+)
+def test_zonal_build_pooled_dense_scratch_bounds_transient_rss():
+    """Pooled mmap-backed FP64 dense scratch must keep multi-threaded transient RSS spike bounded."""
+    worker = r"""
+import json
+import numpy as np
+import openlbm
+
+def proc_status_mib():
+    out = {}
+    with open("/proc/self/status", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith(("VmHWM:", "VmRSS:")):
+                k, v = line.split(":", 1)
+                out[k] = int(v.strip().split()[0]) / 1024.0
+    return out
+
+model = openlbm.DryLBM(truncation=42, nlev=20, num_threads=4)
+lat = np.deg2rad(model.lat)
+sigma = model.sigma
+nlev, nlat, nlon = len(sigma), len(lat), len(model.lon)
+u = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+v = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+T = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+ps = np.full((nlat, nlon), 100000.0, dtype=np.float64)
+for k, s in enumerate(sigma):
+    vert = np.sin(np.pi * s)
+    for j, phi in enumerate(lat):
+        u[k, j, :] = 25.0 * vert * (np.sin(2.0 * phi) ** 2)
+        T[k, j, :] = 260.0 - 15.0 * (np.sin(phi) ** 2)
+model.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+forcing = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+forcing[nlev // 2, nlat // 2, 0] = 1e-6
+model.solve_steady(forcing_T=forcing, solver="gmres", tol=1e-2, max_iter=1, restart=1)
+st = proc_status_mib()
+print(json.dumps({"spike_mib": st["VmHWM"] - st["VmRSS"]}))
+"""
+    env = os.environ.copy()
+    env.pop("OPENLBM_SCHUR_CUTOFF", None)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{_PYTHON_DIR}{os.pathsep}{existing}" if existing else _PYTHON_DIR
+    proc = subprocess.run(
+        [sys.executable, "-c", worker],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    # Pre-pooling 4-thread T42L20 spiked by +46.4 MiB (4 * 12 MiB FP64 dense buffers);
+    # with the 2-slot mmap-backed pool released before LU, transient spike stays ~23 MiB.
+    assert data["spike_mib"] < 36.0, (
+        f"Expected bounded transient RSS spike (< 36 MiB) on 4-thread T42L20 build, "
+        f"got {data['spike_mib']:.1f} MiB"
+    )
