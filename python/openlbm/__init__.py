@@ -14,7 +14,6 @@ from .core import (
     TimeScheme,
     VerticalScheme,
 )
-from .model import DryLBM, SolveInfo
 
 if TYPE_CHECKING:
     from . import reanalysis
@@ -27,6 +26,7 @@ if TYPE_CHECKING:
         write_grib,
         write_netcdf,
     )
+    from .model import DryLBM, SolveInfo
     from .reanalysis import (
         interpolate_hybrid_to_sigma,
         interpolate_pressure_to_sigma,
@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 __version__ = "0.2.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "DryLBM": (".model", "DryLBM"),
+    "SolveInfo": (".model", "SolveInfo"),
     "read_netcdf": (".io", "read_netcdf"),
     "write_netcdf": (".io", "write_netcdf"),
     "read_grib": (".io", "read_grib"),
