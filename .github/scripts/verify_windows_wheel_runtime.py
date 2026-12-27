@@ -856,8 +856,72 @@ def verify_live_schur_cutoff(openlbm, np):
             os.environ.pop(key, None)
             require(footprint() == full, "deleting cutoff did not restore default")
             os.environ[key] = "  +0"
-            require(footprint() == small, "restoring live cutoff did not reduce memory")
+            require(footprint() == small, "restoring live cutoff did not restore reduced memory")
             print("Verified live Windows process cutoff after DLL load:", small, full)
+    finally:
+        if original is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = original
+
+
+def verify_live_schur_precision(openlbm, np):
+    """OPENLBM_SCHUR_PRECISION must toggle compact FP16 vs legacy FP32 live on the Windows wheel."""
+    import os
+
+    key = "OPENLBM_SCHUR_PRECISION"
+    original = os.environ.get(key)
+    try:
+        os.environ.pop(key, None)
+        with openlbm.DryLBM(truncation=21, nlev=5, num_threads=1) as model:
+            shape = (model.nlev, model.nlat, model.nlon)
+            u = np.broadcast_to(12.0 * np.cos(np.radians(model.lat))[None, :, None], shape).copy()
+            q = np.zeros(shape)
+            q[0] = 1e-6 * np.cos(np.radians(model.lat[:, None]))
+
+            def warm_and_solve():
+                model.set_basic_state(u=u)
+                result = model.solve_steady(forcing_T=q, tol=1e-8, max_iter=100)
+                require(
+                    result["info"].converged
+                    and result["info"].rel_residual < 1e-8
+                    and np.isfinite(result["T"]).all(),
+                    f"steady solve failed under {key}={os.environ.get(key)!r}",
+                )
+                return model.memory_bytes, result["T"]
+
+            fp16_mem, fp16_t = warm_and_solve()
+            os.environ[key] = "fp32"
+            fp32_mem, fp32_t = warm_and_solve()
+            require(
+                fp16_mem < fp32_mem,
+                f"expected compact FP16 Schur LU memory < FP32: {fp16_mem} >= {fp32_mem}",
+            )
+            rel_diff = float(np.linalg.norm(fp16_t - fp32_t) / np.linalg.norm(fp32_t))
+            require(
+                rel_diff < 1e-6,
+                f"FP16 vs FP32 steady solution mismatch on Windows wheel: {rel_diff}",
+            )
+            for value in ("", "bogus", "\uff13\uff12"):
+                os.environ[key] = value
+                mem, _ = warm_and_solve()
+                require(
+                    mem == fp16_mem,
+                    f"invalid/non-ASCII {key}={value!r} changed precision: {mem} != {fp16_mem}",
+                )
+            os.environ[key] = "FP32"
+            mem_upper, _ = warm_and_solve()
+            require(
+                mem_upper == fp32_mem,
+                f"uppercase {key}=FP32 did not restore FP32 memory: {mem_upper} != {fp32_mem}",
+            )
+            os.environ.pop(key, None)
+            mem_default, _ = warm_and_solve()
+            require(
+                mem_default == fp16_mem,
+                f"unsetting {key} did not restore FP16 default: {mem_default} != {fp16_mem}",
+            )
+            print("Verified live Windows Schur precision toggle:", fp16_mem, fp32_mem, rel_diff)
     finally:
         if original is None:
             os.environ.pop(key, None)
@@ -1083,6 +1147,7 @@ def verify_installed(proof, *, openlbm_first=False):
         )
     verify_boundary_ownership(openlbm, np)
     verify_live_schur_cutoff(openlbm, np)
+    verify_live_schur_precision(openlbm, np)
     verify_live_transient_policy(openlbm, np)
     print("Windows C ABI-only static CRT and exact original OpenMP IAT verified on", sys.version)
 

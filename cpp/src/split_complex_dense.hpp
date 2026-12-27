@@ -26,11 +26,21 @@
 #include "openlbm/portability.hpp"
 
 #if !defined(OPENLBM_PORTABLE_BASELINE_TU) && defined(__AVX2__) &&                                 \
-    (defined(__F16C__) || defined(_MSC_VER))
+    (defined(__F16C__) || defined(_MSC_VER)) &&                                                    \
+    (!defined(OPENLBM_ENABLE_AVX2_DISPATCH) || defined(OPENLBM_ZONAL_F16C_TU))
 #include <immintrin.h>
 #define OPENLBM_DETAIL_HAS_AVX2_F16C 1
 #else
 #define OPENLBM_DETAIL_HAS_AVX2_F16C 0
+#endif
+
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH) && !defined(OPENLBM_ZONAL_F16C_TU) &&                    \
+    OPENLBM_DETAIL_HAS_AVX2_F16C
+#error "Optional F16C intrinsics must remain confined to OPENLBM_ZONAL_F16C_TU"
+#endif
+
+#if defined(OPENLBM_ZONAL_F16C_TU) && !OPENLBM_DETAIL_HAS_AVX2_F16C
+#error "OPENLBM_ZONAL_F16C_TU requires AVX2+F16C code generation"
 #endif
 
 namespace openlbm::detail {

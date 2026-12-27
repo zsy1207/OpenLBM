@@ -171,7 +171,10 @@ if(_openlbm_enable_avx2_dispatch)
             COMPILE_OPTIONS "/clang:-fno-lto"
         )
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
-            COMPILE_OPTIONS "/arch:AVX2;/clang:-fno-lto"
+            COMPILE_OPTIONS "/arch:AVX2;/clang:-mno-f16c;/clang:-fno-lto"
+        )
+        set_property(SOURCE cpp/src/zonal_preconditioner_f16c_avx2.cpp APPEND PROPERTY
+            COMPILE_OPTIONS "/clang:-mf16c"
         )
     elseif(MSVC)
         set_source_files_properties(${_openlbm_baseline_sources} PROPERTIES
@@ -183,12 +186,13 @@ if(_openlbm_enable_avx2_dispatch)
     else()
         # Explicitly prevent baseline TUs from inheriting elevated SIMD flags
         # (e.g., via environment CXXFLAGS) while restricting AVX2+FMA strictly
-        # to the runtime-dispatched *_avx2.cpp translation units.
+        # to the runtime-dispatched *_avx2.cpp translation units and F16C
+        # strictly to zonal_preconditioner_f16c_avx2.cpp.
         set_source_files_properties(${_openlbm_baseline_sources} PROPERTIES
             COMPILE_OPTIONS "-mno-sse3;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c"
         )
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
-            COMPILE_OPTIONS "-mavx2;-mfma;-fno-lto"
+            COMPILE_OPTIONS "-mavx2;-mfma;-mno-f16c;-fno-lto"
         )
         set_property(SOURCE cpp/src/zonal_preconditioner_f16c_avx2.cpp APPEND PROPERTY
             COMPILE_OPTIONS "-mf16c"

@@ -159,6 +159,7 @@ def test_simd_dispatch_auto_vs_sse2_parity():
 _AVX2_SECTION_NAME = ".text.openlbm.avx2"
 _YMM_RE = re.compile(r"\bymm\d+\b")
 _FMA_RE = re.compile(r"^vf(?:n)?m(?:add|sub)\d*(?:pd|ps|sd|ss)$")
+_F16C_MNEMONICS = frozenset({"vcvtph2ps", "vcvtps2ph"})
 _PACKED_PD_FMA_RE = re.compile(r"^vf(?:n)?madd\d*pd$")
 _SCALAR_231SD_FMA_RE = re.compile(r"^vf(?:n)?madd231sd$")
 _JUMP_TARGET_RE = re.compile(r"^j[a-z]+\s+([0-9a-f]+)\b")
@@ -406,6 +407,34 @@ def _audit_elf_isa_isolation(
             assert sum(c[0] for c in matches) > 0, f"Expected YMM instructions in avx2::{kernel}"
             assert sum(c[1] for c in matches) > 0, f"Expected FMA instructions in avx2::{kernel}"
 
+        # Ordinary AVX2 zonal-preconditioner symbols must remain F16C-free while the
+        # separately capability-gated *_f16c entrypoints exist and .text.openlbm.avx2
+        # contains F16C conversions (inlined or in TU-local FP16 helpers).
+        for kernel in ("zonal_preconditioner_apply", "zonal_preconditioner_build_wavenumber"):
+            plain_syms = [fn for fn in avx2_kernel_insns if kernel in fn and "_f16c" not in fn]
+            f16c_syms = [fn for fn in avx2_kernel_insns if f"{kernel}_f16c" in fn]
+            assert plain_syms, f"Missing plain AVX2 symbol for {kernel} in {lib_path}"
+            assert f16c_syms, f"Missing F16C AVX2 symbol for {kernel}_f16c in {lib_path}"
+            plain_f16c = [
+                (fn, insn)
+                for fn in plain_syms
+                for _, insn in avx2_kernel_insns[fn]
+                if insn.split()[0] in _F16C_MNEMONICS
+            ]
+            assert not plain_f16c, (
+                f"Ordinary AVX2 symbol leaked F16C instructions in {lib_path}: {plain_f16c[:5]}"
+            )
+        avx2_f16c_mnems = {
+            insn.split()[0]
+            for insns in avx2_kernel_insns.values()
+            for _, insn in insns
+            if insn.split()[0] in _F16C_MNEMONICS
+        }
+        assert avx2_f16c_mnems == _F16C_MNEMONICS, (
+            f"Expected {_F16C_MNEMONICS} in {_AVX2_SECTION_NAME} of {lib_path}, "
+            f"got {avx2_f16c_mnems}"
+        )
+
         # Guard against GCC -floop-unroll-and-jam breaking inner-loop AVX2 vectorization
         # in basis tile kernels (falling back to scalar vfnmadd231sd / vfmadd231sd loops).
         avx2_sym_bounds = {name: (start, end) for start, end, name in avx2_syms_for_stats}
@@ -483,6 +512,25 @@ def test_x86_64_disassembly_isa_isolation(tmp_path: Path):
         assert stripped_counts == loaded_counts
 
 
+def _audit_elf_object_f16c(obj_path: Path, objdump: str) -> dict[str, int]:
+    """Disassemble an ELF .o object and count decoded instructions and F16C conversions."""
+    disasm = subprocess.check_output([objdump, "-d", str(obj_path)], text=True)
+    total = 0
+    f16c_counts = {mnem: 0 for mnem in _F16C_MNEMONICS}
+    for line in disasm.splitlines():
+        m = _INSN_RE.match(line)
+        if not m:
+            continue
+        insn = m.group(2).strip()
+        if not insn:
+            continue
+        total += 1
+        mnem = insn.split()[0]
+        if mnem in f16c_counts:
+            f16c_counts[mnem] += 1
+    return {"total": total, **f16c_counts}
+
+
 @pytest.mark.skipif(
     sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"),
     reason="Linux x86-64 compile_commands and elevated-CXXFLAGS ISA isolation checks",
@@ -500,7 +548,7 @@ def test_cmake_portable_x86_64_compile_commands_and_elevated_cxxflags(tmp_path: 
 
     build_dir = tmp_path / "elevated-v3-build"
     env = os.environ.copy()
-    env["CXXFLAGS"] = "-march=x86-64-v3 -mavx2 -mfma"
+    env["CXXFLAGS"] = "-march=x86-64-v3 -mavx2 -mfma -mf16c"
     subprocess.run(
         [
             cmake,
@@ -534,19 +582,22 @@ def test_cmake_portable_x86_64_compile_commands_and_elevated_cxxflags(tmp_path: 
             f"Expected final -march=x86-64 for {src_name}, got {march_flags}"
         )
         march_idx = max(i for i, t in enumerate(tokens) if t == "-march=x86-64")
+        tail = tokens[march_idx + 1 :]
         if src_name.endswith("_avx2.cpp"):
             avx2_checked += 1
-            for flag in ("-mavx2", "-mfma", "-fno-lto"):
-                assert flag in tokens[march_idx + 1 :], (
-                    f"Expected {flag} after -march=x86-64 for {src_name}: {tokens}"
-                )
+            for flag in ("-mavx2", "-mfma", "-mno-f16c", "-fno-lto"):
+                assert flag in tail, f"Expected {flag} after -march=x86-64 for {src_name}: {tokens}"
             if src_name == "zonal_preconditioner_f16c_avx2.cpp":
-                assert "-mf16c" in tokens[march_idx + 1 :], (
-                    f"Expected -mf16c for {src_name}: {tokens}"
+                assert "-mf16c" in tail, f"Expected -mf16c for {src_name}: {tokens}"
+                assert tail.index("-mf16c") > tail.index("-mno-f16c"), (
+                    f"Expected -mf16c after -mno-f16c for {src_name}: {tokens}"
+                )
+            else:
+                assert "-mf16c" not in tail, (
+                    f"Unexpected -mf16c in ordinary AVX2 TU {src_name}: {tokens}"
                 )
         else:
             baseline_checked += 1
-            tail = tokens[march_idx + 1 :]
             for flag in ("-mno-sse3", "-mno-avx", "-mno-avx2", "-mno-fma", "-mno-f16c"):
                 assert flag in tail, f"Expected {flag} after -march=x86-64 for {src_name}: {tokens}"
             for forbidden in ("-mavx", "-mavx2", "-mfma", "-mf16c", "-march=native"):
@@ -557,12 +608,39 @@ def test_cmake_portable_x86_64_compile_commands_and_elevated_cxxflags(tmp_path: 
     assert baseline_checked == 11, f"Expected 11 baseline TUs, checked {baseline_checked}"
     assert avx2_checked == 7, f"Expected 7 AVX2 TUs, checked {avx2_checked}"
 
-    # Build libopenlbm.so under elevated CXXFLAGS and verify full-section ELF ISA isolation.
+    # Build libopenlbm.so under elevated CXXFLAGS and verify full-section ELF ISA isolation
+    # plus object-level F16C confinement.
     subprocess.run(
         [cmake, "--build", str(build_dir), "--target", "openlbm", "--parallel"],
         env=env,
         check=True,
     )
+    obj_root = build_dir / "CMakeFiles" / "openlbm.dir"
+    all_objs = sorted(obj_root.rglob("*.o"))
+    avx2_objs = [p for p in all_objs if "_avx2" in p.name]
+    baseline_objs = [p for p in all_objs if "_avx2" not in p.name]
+    assert len(baseline_objs) == 11, f"Expected 11 baseline ELF objects, found {baseline_objs}"
+    assert len(avx2_objs) == 7, f"Expected 7 AVX2 ELF objects, found {avx2_objs}"
+
+    checked_plain_zonal = False
+    checked_f16c_zonal = False
+    for obj_path in baseline_objs + avx2_objs:
+        counts = _audit_elf_object_f16c(obj_path, objdump)
+        assert counts["total"] > 0, f"Expected decoded instructions in {obj_path}"
+        if "zonal_preconditioner_f16c_avx2" in obj_path.name:
+            checked_f16c_zonal = True
+            assert counts["vcvtph2ps"] > 0 and counts["vcvtps2ph"] > 0, (
+                f"Expected F16C conversions in {obj_path.name}, got {counts}"
+            )
+        else:
+            if "zonal_preconditioner_kernels_avx2" in obj_path.name:
+                checked_plain_zonal = True
+            assert counts["vcvtph2ps"] == 0 and counts["vcvtps2ph"] == 0, (
+                f"Unexpected F16C instructions in {obj_path.name}: {counts}"
+            )
+    assert checked_plain_zonal, "Missing zonal_preconditioner_kernels_avx2 ELF object"
+    assert checked_f16c_zonal, "Missing zonal_preconditioner_f16c_avx2 ELF object"
+
     built_lib = build_dir / "libopenlbm.so"
     assert built_lib.is_file(), f"Missing built library {built_lib}"
     _audit_elf_isa_isolation(built_lib, objdump, readelf, nm)
@@ -1005,8 +1083,8 @@ def _require_windows_pe_audit_deps() -> None:
         pytest.skip(msg)
 
 
-def _coff_exec_section_sizes(obj_path: Path) -> dict[str, int]:
-    """Return {section_name: total_raw_bytes} for executable COFF sections in a .obj file."""
+def _coff_exec_sections(obj_path: Path) -> list[tuple[str, bytes]]:
+    """Return [(section_name, raw_bytes), ...] for executable COFF sections in a .obj file."""
     import struct
 
     data = obj_path.read_bytes()
@@ -1015,10 +1093,10 @@ def _coff_exec_section_sizes(obj_path: Path) -> dict[str, int]:
     machine, nsec, _, sym_off, nsyms, opt_hdr_sz, _ = struct.unpack_from("<HHIIIHH", data, 0)
     assert machine == 0x8664, f"Expected AMD64 COFF object for {obj_path}, got 0x{machine:x}"
     strtab_off = sym_off + nsyms * 18 if sym_off and nsyms else 0
-    sizes: dict[str, int] = {}
+    sections: list[tuple[str, bytes]] = []
     sec_off = 20 + opt_hdr_sz
     for i in range(nsec):
-        raw_name, _vsz, _vaddr, rsz, _rptr, _, _, _, _, chars = struct.unpack_from(
+        raw_name, _vsz, _vaddr, rsz, rptr, _, _, _, _, chars = struct.unpack_from(
             "<8sIIIIIIHHI", data, sec_off + i * 40
         )
         if not (chars & 0x20000000):
@@ -1028,8 +1106,91 @@ def _coff_exec_section_sizes(obj_path: Path) -> dict[str, int]:
             idx = int(name[1:])
             end = data.find(b"\x00", strtab_off + idx)
             name = data[strtab_off + idx : end].decode("ascii", errors="replace")
-        sizes[name] = sizes.get(name, 0) + rsz
+        raw = data[rptr : rptr + rsz] if rsz > 0 and rptr > 0 else b""
+        assert len(raw) == rsz, f"Truncated executable section {name} in {obj_path}"
+        sections.append((name, raw))
+    return sections
+
+
+def _coff_exec_section_sizes(obj_path: Path) -> dict[str, int]:
+    """Return {section_name: total_raw_bytes} for executable COFF sections in a .obj file."""
+    sizes: dict[str, int] = {}
+    for name, raw in _coff_exec_sections(obj_path):
+        sizes[name] = sizes.get(name, 0) + len(raw)
     return sizes
+
+
+def _audit_coff_object_f16c(obj_path: Path) -> dict[str, int]:
+    """Disassemble 100% of executable bytes in an AMD64 COFF .obj and count F16C instructions."""
+    from capstone import CS_ARCH_X86, CS_MODE_64, Cs
+
+    md = Cs(CS_ARCH_X86, CS_MODE_64)
+    total = 0
+    exec_bytes = 0
+    f16c_counts = {mnem: 0 for mnem in _F16C_MNEMONICS}
+    for sec_name, raw in _coff_exec_sections(obj_path):
+        if not raw:
+            continue
+        exec_bytes += len(raw)
+        decoded = 0
+        for insn in md.disasm(raw, 0):
+            assert insn.address == decoded, (
+                f"Non-contiguous decode in {obj_path.name} ({sec_name}): "
+                f"expected 0x{decoded:x}, got 0x{insn.address:x}"
+            )
+            decoded += insn.size
+            total += 1
+            mnem = insn.mnemonic.lower()
+            if mnem in f16c_counts:
+                f16c_counts[mnem] += 1
+        assert decoded == len(raw), (
+            f"Incomplete disassembly in {obj_path.name} ({sec_name}): "
+            f"decoded {decoded}/{len(raw)} bytes"
+        )
+    return {"total": total, "exec_bytes": exec_bytes, **f16c_counts}
+
+
+def test_coff_object_f16c_audit_unit(tmp_path: Path):
+    """COFF object auditor extracts executable sections and distinguishes plain AVX2 vs F16C."""
+    import struct
+
+    def _write_coff(path: Path, sec_name: bytes, code: bytes) -> None:
+        header = struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 0, 0)
+        sec_hdr = struct.pack(
+            "<8sIIIIIIHHI",
+            sec_name.ljust(8, b"\x00")[:8],
+            0,
+            0,
+            len(code),
+            20 + 40,
+            0,
+            0,
+            0,
+            0,
+            0x60000020,
+        )
+        path.write_bytes(header + sec_hdr + code)
+
+    # Plain AVX2: vaddps ymm0, ymm1, ymm2; ret
+    plain_code = bytes.fromhex("c5f458c2c3")
+    # F16C: vcvtph2ps ymm0, xmm1; vcvtps2ph xmm1, ymm0, 0; ret
+    f16c_code = bytes.fromhex("c4e27d13c1c4e37d1dc100c3")
+    plain_obj = tmp_path / "plain_avx2.obj"
+    f16c_obj = tmp_path / "f16c_avx2.obj"
+    _write_coff(plain_obj, b".lbmavx2", plain_code)
+    _write_coff(f16c_obj, b".lbmavx2", f16c_code)
+
+    assert _coff_exec_section_sizes(plain_obj) == {".lbmavx2": len(plain_code)}
+    assert _coff_exec_sections(f16c_obj) == [(".lbmavx2", f16c_code)]
+
+    if importlib.util.find_spec("capstone") is not None:
+        plain_counts = _audit_coff_object_f16c(plain_obj)
+        assert plain_counts["total"] == 2
+        assert plain_counts["vcvtph2ps"] == 0 and plain_counts["vcvtps2ph"] == 0
+
+        f16c_counts = _audit_coff_object_f16c(f16c_obj)
+        assert f16c_counts["total"] == 3
+        assert f16c_counts["vcvtph2ps"] == 1 and f16c_counts["vcvtps2ph"] == 1
 
 
 @pytest.mark.skipif(
@@ -1125,11 +1286,19 @@ def test_windows_cmake_portable_x86_64_elevated_cxxflags(tmp_path: Path):
     assert built_dll is not None, f"Missing built openlbm.dll in {candidates}"
 
     # Verify all 7 AVX2 COFF object files emit executable bytes strictly in .lbmavx2
-    # (zero executable bytes leaked into .text/.text$*).
+    # (zero executable bytes leaked into .text/.text$*) and confine F16C strictly to
+    # zonal_preconditioner_f16c_avx2 (zero F16C in ordinary AVX2 or baseline objects).
     avx2_objs = sorted(build_dir.rglob("*_avx2.cpp.obj"))
     if not avx2_objs:
         avx2_objs = sorted(build_dir.rglob("*_avx2.obj"))
     assert len(avx2_objs) == 7, f"Expected 7 AVX2 COFF objects, found {avx2_objs}"
+    obj_dir = avx2_objs[0].parent
+    avx2_set = set(avx2_objs)
+    baseline_objs = [p for p in sorted(obj_dir.glob("*.obj")) if p not in avx2_set]
+    assert len(baseline_objs) == 11, f"Expected 11 baseline COFF objects, found {baseline_objs}"
+
+    checked_plain_zonal = False
+    checked_f16c_zonal = False
     for obj_path in avx2_objs:
         sec_sizes = _coff_exec_section_sizes(obj_path)
         avx2_bytes = sum(
@@ -1146,6 +1315,28 @@ def test_windows_cmake_portable_x86_64_elevated_cxxflags(tmp_path: Path):
         assert not non_avx2_bytes, (
             f"AVX2 object {obj_path.name} emitted executable bytes outside .lbmavx2: "
             f"{non_avx2_bytes}"
+        )
+        counts = _audit_coff_object_f16c(obj_path)
+        assert counts["total"] > 0, f"Expected decoded instructions in {obj_path}"
+        if "zonal_preconditioner_f16c_avx2" in obj_path.name:
+            checked_f16c_zonal = True
+            assert counts["vcvtph2ps"] > 0 and counts["vcvtps2ph"] > 0, (
+                f"Expected F16C conversions in {obj_path.name}, got {counts}"
+            )
+        else:
+            if "zonal_preconditioner_kernels_avx2" in obj_path.name:
+                checked_plain_zonal = True
+            assert counts["vcvtph2ps"] == 0 and counts["vcvtps2ph"] == 0, (
+                f"Ordinary AVX2 COFF object {obj_path.name} leaked F16C instructions: {counts}"
+            )
+    assert checked_plain_zonal, "Missing zonal_preconditioner_kernels_avx2 COFF object"
+    assert checked_f16c_zonal, "Missing zonal_preconditioner_f16c_avx2 COFF object"
+
+    for obj_path in baseline_objs:
+        counts = _audit_coff_object_f16c(obj_path)
+        assert counts["total"] > 0, f"Expected decoded instructions in {obj_path}"
+        assert counts["vcvtph2ps"] == 0 and counts["vcvtps2ph"] == 0, (
+            f"Baseline COFF object {obj_path.name} leaked F16C instructions: {counts}"
         )
 
     # Standalone -DSKBUILD=OFF builds use dynamic CRT (/MD), where MSVC still
