@@ -20,6 +20,7 @@ struct Config {
     std::vector<double> sigma;
     std::vector<double> sigma_half;
     VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge;
+    GridSizingMode grid_sizing_mode = GridSizingMode::Smooth;
 
     double radius = 6.371e6;
     double omega = 7.292115e-5;

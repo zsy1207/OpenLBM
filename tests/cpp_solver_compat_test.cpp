@@ -282,6 +282,88 @@ int main() {
                             &info_ex);
     CHECK(info_ex.converged == 1);
 
+    // Blocked s-step FP64 orthogonalization regression (N >= 16384, flexible = true):
+    // T21L20 has state_size = (3 * 20 + 1) * (21 + 1)^2 = 29,524 >= kArnoldiBlockMinN.
+    {
+        Config blk_cfg = Config::make_default(21, 20);
+        blk_cfg.pi_damping = 1e-6;
+        Grid bg = Grid::create(blk_cfg.truncation, blk_cfg.nlat, blk_cfg.nlon, blk_cfg.nlev,
+                               blk_cfg.sigma.data(), blk_cfg.radius, blk_cfg.omega, blk_cfg.gravity,
+                               blk_cfg.r_gas, blk_cfg.cp, blk_cfg.p_ref);
+        SpectralTransform bspec(bg);
+        BasicState bbs;
+        bbs.allocate(bg);
+        bbs.is_rest = false;
+        bbs.T0 = default_temperature_profile(bg.sigma);
+        bbs.ps0 = bg.p_ref;
+        const int bK = bg.nlev;
+        const int bnlat = bg.nlat;
+        const int bnlon = bg.nlon;
+        for (int k = 0; k < bK; ++k) {
+            const double vert =
+                std::sin(3.14159265358979323846 * bg.sigma[static_cast<std::size_t>(k)]);
+            for (int j = 0; j < bnlat; ++j) {
+                const double phi = bg.lat_rad[static_cast<std::size_t>(j)];
+                const double s2 = std::sin(2.0 * phi);
+                for (int i = 0; i < bnlon; ++i) {
+                    const std::size_t idx = static_cast<std::size_t>((k * bnlat + j) * bnlon + i);
+                    bbs.u[idx] = 20.0 * vert * (s2 * s2);
+                    bbs.v[idx] = 0.0;
+                    bbs.T[idx] =
+                        bbs.T0[static_cast<std::size_t>(k)] - 12.0 * std::sin(phi) * std::sin(phi);
+                    bbs.T_anom[idx] = bbs.T[idx] - bbs.T0[static_cast<std::size_t>(k)];
+                    bbs.vor[idx] = 0.0;
+                    bbs.abs_vor[idx] = bg.coriolis[static_cast<std::size_t>(j)];
+                    bbs.div[idx] = 0.0;
+                }
+            }
+        }
+        for (int j = 0; j < bnlat; ++j) {
+            for (int i = 0; i < bnlon; ++i) {
+                const std::size_t idx = static_cast<std::size_t>(j * bnlon + i);
+                bbs.ps[idx] = bbs.ps0;
+                bbs.pi[idx] = 0.0;
+            }
+        }
+
+        LinearOperator bop(bg, bspec, blk_cfg);
+        bop.set_basic_state(bbs);
+
+        const std::size_t bN = static_cast<std::size_t>(bg.state_size);
+        CHECK(bN >= 16384);
+        std::vector<double> rhs(bN, 0.0);
+        const std::size_t bnmodes = static_cast<std::size_t>(bg.nmodes);
+        for (int k = 0; k < bK; ++k) {
+            const std::size_t t_off = static_cast<std::size_t>(bg.temp_offset(k));
+            for (std::size_t m = 1; m < std::min<std::size_t>(bnmodes, 25); ++m) {
+                rhs[t_off + m] = 1e-5 * std::sin(static_cast<double>((k + 1) * (m + 1))) /
+                                 static_cast<double>(m + 1);
+            }
+        }
+
+        std::vector<double> x_fp64(bN, 0.0);
+        std::vector<double> x_lowmem(bN, 0.0);
+        OpenLBMSolveInfoEx info_fp64{};
+        OpenLBMSolveInfoEx info_lowmem{};
+        openlbm::solve_gmres_ex(bg, bop, rhs.data(), x_fp64.data(), 1e-9, 300, 40, &info_fp64);
+        openlbm::solve_gmres_lowmem_ex(bg, bop, rhs.data(), x_lowmem.data(), 1e-9, 300, 40,
+                                       &info_lowmem);
+        CHECK(info_fp64.converged == 1);
+        CHECK(info_fp64.rel_residual <= 1e-9);
+        CHECK(info_fp64.iterations > 8); // exercised blocked s=4 path
+        CHECK(info_lowmem.converged == 1);
+
+        double diff_sq = 0.0;
+        double ref_sq = 0.0;
+        for (std::size_t i = 0; i < bN; ++i) {
+            const double d = x_fp64[i] - x_lowmem[i];
+            diff_sq += d * d;
+            ref_sq += x_lowmem[i] * x_lowmem[i];
+        }
+        CHECK(ref_sq > 0.0);
+        CHECK(std::sqrt(diff_sq / ref_sq) < 1e-7);
+    }
+
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed\n";
         return 1;

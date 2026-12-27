@@ -23,6 +23,7 @@ static_assert(kBasisTileSize % kRecycleSubTileSize == 0 && kRecycleSubTileSize %
 constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
 constexpr std::size_t kMaxLowMemKrylovBytes = 256ULL << 20;
 constexpr int kArnoldiBlockSize = 4;
+constexpr std::size_t kArnoldiBlockMinN = 16384;
 constexpr std::size_t kMaxGcroDrKrylovBytes = 128ULL << 20;
 constexpr int kMaxGcroDrRecycleCols = 36;
 
@@ -66,24 +67,51 @@ inline std::size_t gmres_aug_bytes(std::size_t n, std::size_t k_aug) noexcept {
 // - V basis: m cache-line-aligned double columns
 // - Z basis (when flexible): m cache-line-aligned float columns stored in FloatSlabBasis
 // - LGMRES augmentation: k_aug retained (Z_aug, W_aug) double vector pairs
+// - Blocked FP64 scratch (when flexible && n >= kArnoldiBlockMinN):
+//   (2 * kArnoldiBlockSize - 1) cache-line-aligned double vectors
+//   (w_blk_buf[1..s-1] + q_blk_buf[0..s-1])
 // - Upper-Hessenberg H: sum_{j=0}^{m-1} (j + 2) = m * (m + 3) / 2 doubles
 // - BasisOrthogonalizer::gram_: sum_{j=0}^{m-1} j = m * (m - 1) / 2 doubles
-// - BasisOrthogonalizer::partial_: 2 * max(64, 2 * m) * nblk doubles
+// - BasisOrthogonalizer::partial_:
+//   - unblocked: 2 * max(64, 2 * m) * nblk doubles
+//   - blocked (flexible && n >= kArnoldiBlockMinN):
+//     max(256, 2 * kArnoldiBlockSize * m) * nblk doubles +
+//     corr_/block_C (2 * kArnoldiBlockSize * m doubles) +
+//     tile_sq0_/tile_sq_/tile_dot_ ((2 * kArnoldiBlockSize + 1) * nblk doubles)
 inline std::size_t gmres_krylov_bytes(std::size_t n, std::size_t m, bool flexible,
                                       std::size_t k_aug = 0) noexcept {
     const std::size_t aug_bytes = gmres_aug_bytes(n, k_aug);
-    if (m == 0) return aug_bytes;
-
+    const bool use_blocked = flexible && (n >= kArnoldiBlockMinN);
     const std::size_t v_col_bytes =
         saturating_mul(saturating_align_up(n, kAlignDoubles), sizeof(double));
+    const std::size_t nblk = (n == 0) ? 0 : (1 + (n - 1) / kBasisTileSize);
+
+    std::size_t fixed_retained = aug_bytes;
+    if (use_blocked) {
+        constexpr std::size_t kBlockS = static_cast<std::size_t>(kArnoldiBlockSize);
+        const std::size_t blk_scratch_bytes = saturating_mul(2 * kBlockS - 1, v_col_bytes);
+        const std::size_t tile_bytes =
+            saturating_mul(saturating_mul(2 * kBlockS + 1, nblk), sizeof(double));
+        fixed_retained = saturating_add(saturating_add(aug_bytes, blk_scratch_bytes), tile_bytes);
+    }
+    if (m == 0) return fixed_retained;
+
     const std::size_t z_col_bytes =
         flexible ? saturating_mul(saturating_align_up(n, kAlignFloats), sizeof(float)) : 0;
     const std::size_t vz_bytes = saturating_mul(saturating_add(v_col_bytes, z_col_bytes), m);
 
-    const std::size_t nblk = (n == 0) ? 0 : (1 + (n - 1) / kBasisTileSize);
-    const std::size_t partial_cols = std::max<std::size_t>(64, saturating_mul(2, m));
-    const std::size_t partial_doubles = saturating_mul(saturating_mul(2, partial_cols), nblk);
-    const std::size_t partial_bytes = saturating_mul(partial_doubles, sizeof(double));
+    std::size_t partial_bytes = 0;
+    std::size_t block_coeff_bytes = 0;
+    if (use_blocked) {
+        constexpr std::size_t kBlockS = static_cast<std::size_t>(kArnoldiBlockSize);
+        const std::size_t partial_cols = std::max<std::size_t>(256, saturating_mul(2 * kBlockS, m));
+        partial_bytes = saturating_mul(saturating_mul(partial_cols, nblk), sizeof(double));
+        block_coeff_bytes = saturating_mul(saturating_mul(2 * kBlockS, m), sizeof(double));
+    } else {
+        const std::size_t partial_cols = std::max<std::size_t>(64, saturating_mul(2, m));
+        const std::size_t partial_doubles = saturating_mul(saturating_mul(2, partial_cols), nblk);
+        partial_bytes = saturating_mul(partial_doubles, sizeof(double));
+    }
 
     const std::size_t h_doubles = (m % 2 == 0) ? saturating_mul(m / 2, saturating_add(m, 3))
                                                : saturating_mul(m, saturating_add(m / 2, 2));
@@ -93,8 +121,8 @@ inline std::size_t gmres_krylov_bytes(std::size_t n, std::size_t m, bool flexibl
         (m % 2 == 0) ? saturating_mul(m / 2, m - 1) : saturating_mul(m, (m - 1) / 2);
     const std::size_t gram_bytes = saturating_mul(gram_doubles, sizeof(double));
 
-    return saturating_add(saturating_add(saturating_add(vz_bytes, aug_bytes), partial_bytes),
-                          saturating_add(h_bytes, gram_bytes));
+    return saturating_add(saturating_add(saturating_add(vz_bytes, fixed_retained), partial_bytes),
+                          saturating_add(h_bytes, saturating_add(gram_bytes, block_coeff_bytes)));
 }
 
 // Upper bound on total low-memory GMRES Krylov allocations (bytes) for state size n,

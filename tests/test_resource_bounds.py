@@ -2860,3 +2860,296 @@ with DryLBM(truncation=42, nlev=20, num_threads=4) as model:
     assert proc.returncode == 0, (
         f"Warm-budget alternation VmHWM test failed:\nstderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
     )
+
+
+def test_integrate_trajectory_rejects_over_budget_before_allocation() -> None:
+    """Over-budget multi-step trajectories raise ValueError in O(1) before any allocation."""
+    with DryLBM(truncation=21, nlev=20, num_threads=1) as model:
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        progress_events: list[dict[str, object]] = []
+
+        with (
+            mock.patch.object(
+                model, "_initial_state_to_spec", side_effect=AssertionError("must not run")
+            ),
+            mock.patch.object(
+                model, "state_grid_to_spec", side_effect=AssertionError("must not run")
+            ),
+        ):
+            # 2,000,001 snapshots on T21L20 (~610 GiB) must raise ValueError, not MemoryError
+            with pytest.raises(ValueError, match="exceeding max_bytes"):
+                model.integrate(
+                    forcing_T=forcing_T,
+                    nsteps=2_000_000,
+                    output_interval=1,
+                    progress=progress_events.append,
+                )
+
+            # INT32_MAX steps with output_interval=1 must fail in O(1) without building a list
+            with pytest.raises(ValueError, match="exceeding max_bytes"):
+                model.integrate(
+                    forcing_T=forcing_T,
+                    nsteps=2_147_483_647,
+                    output_interval=1,
+                    progress=progress_events.append,
+                )
+
+        assert progress_events == []
+
+
+def test_integrate_trajectory_max_bytes_boundary_and_edge_cases() -> None:
+    """Verify exact trajectory byte accounting, max_bytes=None opt-out, and edge cases."""
+    with DryLBM(truncation=7, nlev=5, num_threads=1) as model:
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T[2, model.nlat // 2, 0] = 1e-5
+        per_snap_bytes = (((5 * model.nlev + 1) * model.nlat * model.nlon) + 1) * 8
+
+        # Uneven final chunk: nsteps=10, output_interval=4 -> chunks 4, 4, 2 (nchunks=3, ntime=4)
+        exact_bytes_incl = 4 * per_snap_bytes
+        with pytest.raises(ValueError, match="exceeding max_bytes"):
+            model.integrate(
+                forcing_T=forcing_T,
+                dt=1800.0,
+                nsteps=10,
+                output_interval=4,
+                include_initial=True,
+                max_bytes=exact_bytes_incl - 1,
+            )
+
+        res_exact = model.integrate(
+            forcing_T=forcing_T,
+            dt=1800.0,
+            nsteps=10,
+            output_interval=4,
+            include_initial=True,
+            max_bytes=exact_bytes_incl,
+        )
+        res_unbounded = model.integrate(
+            forcing_T=forcing_T,
+            dt=1800.0,
+            nsteps=10,
+            output_interval=4,
+            include_initial=True,
+            max_bytes=None,
+        )
+        assert res_exact["u"].shape == (4, model.nlev, model.nlat, model.nlon)
+        np.testing.assert_array_equal(res_exact["time"], np.array([0.0, 7200.0, 14400.0, 18000.0]))
+        for key in ("u", "v", "vor", "div", "T", "ps", "time"):
+            np.testing.assert_array_equal(res_exact[key], res_unbounded[key])
+        actual_nbytes = sum(
+            res_exact[k].nbytes for k in ("u", "v", "vor", "div", "T", "ps", "time")
+        )
+        assert actual_nbytes == exact_bytes_incl
+
+        # include_initial=False -> ntime=3
+        exact_bytes_excl = 3 * per_snap_bytes
+        with pytest.raises(ValueError, match="exceeding max_bytes"):
+            model.integrate(
+                forcing_T=forcing_T,
+                dt=1800.0,
+                nsteps=10,
+                output_interval=4,
+                include_initial=False,
+                max_bytes=exact_bytes_excl - 1,
+            )
+        res_excl = model.integrate(
+            forcing_T=forcing_T,
+            dt=1800.0,
+            nsteps=10,
+            output_interval=4,
+            include_initial=False,
+            max_bytes=exact_bytes_excl,
+        )
+        assert res_excl["u"].shape == (3, model.nlev, model.nlat, model.nlon)
+        np.testing.assert_array_equal(res_excl["time"], np.array([7200.0, 14400.0, 18000.0]))
+
+        # nsteps=0 edge cases
+        with pytest.raises(ValueError, match="exceeding max_bytes"):
+            model.integrate(
+                forcing_T=forcing_T,
+                dt=1800.0,
+                nsteps=0,
+                output_interval=4,
+                include_initial=True,
+                max_bytes=per_snap_bytes - 1,
+            )
+        res_zero = model.integrate(
+            forcing_T=forcing_T,
+            dt=1800.0,
+            nsteps=0,
+            output_interval=4,
+            include_initial=True,
+            max_bytes=per_snap_bytes,
+        )
+        assert res_zero["u"].shape == (1, model.nlev, model.nlat, model.nlon)
+        np.testing.assert_array_equal(res_zero["time"], np.array([0.0]))
+
+        with pytest.raises(ValueError, match="nsteps must be >= 1"):
+            model.integrate(
+                forcing_T=forcing_T,
+                dt=1800.0,
+                nsteps=0,
+                output_interval=4,
+                include_initial=False,
+            )
+
+        # Single-snapshot mode (output_interval=None) is unaffected by trajectory max_bytes
+        res_single = model.integrate(
+            forcing_T=forcing_T,
+            dt=1800.0,
+            nsteps=2,
+            output_interval=None,
+            max_bytes=1,
+        )
+        assert res_single["u"].shape == (model.nlev, model.nlat, model.nlon)
+
+        # Invalid max_bytes values are rejected
+        for bad_limit in (0, -1, True, False, 1.5, "100"):
+            with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+                model.integrate(
+                    forcing_T=forcing_T,
+                    dt=1800.0,
+                    nsteps=2,
+                    output_interval=1,
+                    max_bytes=bad_limit,  # type: ignore[arg-type]
+                )
+
+
+def test_cli_integrate_trajectory_memory_budget(tmp_path: Path) -> None:
+    """CLI `openlbm integrate` rejects over-budget trajectories cleanly and supports --max-bytes."""
+    cli = resolve_openlbm_cli()
+
+    # 1) T21L20 proof check: nsteps=2_000_000, output_interval=1 exits 1 without MemoryError
+    forcing_t21 = tmp_path / "forcing_t21l20.nc"
+    with DryLBM(truncation=21, nlev=20, num_threads=1) as m21:
+        q21 = np.zeros((m21.nlev, m21.nlat, m21.nlon), dtype=np.float64)
+        write_netcdf(forcing_t21, {"forcing_T": q21}, sigma=m21.sigma, lat=m21.lat, lon=m21.lon)
+
+    out_big = tmp_path / "out_big.nc"
+    proc_big = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "21",
+            "-L",
+            "20",
+            "-j",
+            "1",
+            "--forcing",
+            str(forcing_t21),
+            "--nsteps",
+            "2000000",
+            "--output-interval",
+            "1",
+            "--output",
+            str(out_big),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_big.returncode == 1
+    assert "openlbm: error:" in proc_big.stderr
+    assert "max_bytes" in proc_big.stderr
+    assert "MemoryError" not in proc_big.stderr
+    assert "Traceback" not in proc_big.stderr
+    assert not out_big.exists()
+
+    # 2) T7L5 --max-bytes override: too small fails, exact succeeds, invalid <= 0 fails
+    forcing_t7 = tmp_path / "forcing_t7l5.nc"
+    with DryLBM(truncation=7, nlev=5, num_threads=1) as m7:
+        q7 = np.zeros((m7.nlev, m7.nlat, m7.nlon), dtype=np.float64)
+        q7[2, m7.nlat // 2, 0] = 1e-5
+        write_netcdf(forcing_t7, {"forcing_T": q7}, sigma=m7.sigma, lat=m7.lat, lon=m7.lon)
+        per_snap_bytes = (((5 * m7.nlev + 1) * m7.nlat * m7.nlon) + 1) * 8
+
+    # nsteps=4, output_interval=2, include_initial=True -> 3 snapshots
+    exact_bytes = 3 * per_snap_bytes
+    out_small_fail = tmp_path / "out_small_fail.nc"
+    proc_too_small = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "7",
+            "-L",
+            "5",
+            "-j",
+            "1",
+            "--forcing",
+            str(forcing_t7),
+            "--nsteps",
+            "4",
+            "--output-interval",
+            "2",
+            "--max-bytes",
+            str(exact_bytes - 1),
+            "--output",
+            str(out_small_fail),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_too_small.returncode == 1
+    assert "openlbm: error:" in proc_too_small.stderr
+    assert "max_bytes" in proc_too_small.stderr
+    assert not out_small_fail.exists()
+
+    out_ok = tmp_path / "out_ok.nc"
+    proc_ok = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "7",
+            "-L",
+            "5",
+            "-j",
+            "1",
+            "--forcing",
+            str(forcing_t7),
+            "--nsteps",
+            "4",
+            "--output-interval",
+            "2",
+            "--max-bytes",
+            str(exact_bytes),
+            "--output",
+            str(out_ok),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, f"stderr:\n{proc_ok.stderr}\nstdout:\n{proc_ok.stdout}"
+    assert out_ok.exists()
+
+    for bad_flag in ("0", "-1"):
+        proc_bad = subprocess.run(
+            [
+                *cli,
+                "integrate",
+                "-T",
+                "7",
+                "-L",
+                "5",
+                "-j",
+                "1",
+                "--forcing",
+                str(forcing_t7),
+                "--nsteps",
+                "2",
+                "--max-bytes",
+                bad_flag,
+                "--output",
+                str(tmp_path / f"out_bad_{bad_flag}.nc"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_bad.returncode == 1
+        assert "openlbm: error:" in proc_bad.stderr
+        assert "max_bytes" in proc_bad.stderr

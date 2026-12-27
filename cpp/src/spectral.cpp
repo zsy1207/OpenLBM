@@ -60,7 +60,8 @@ inline SpectralTransform::ThreadScratch* get_bound_scratch(const SpectralTransfo
 
 SpectralTransform::SpectralTransform(const SpectralTransform& other)
     : grid_(other.grid_), T_(other.T_), nlat_(other.nlat_), nh_(other.nh_), nlon_(other.nlon_),
-      num_threads_(other.num_threads_), stage_tw_re_(other.stage_tw_re_),
+      num_threads_(other.num_threads_), is_pow2_nlon_(other.is_pow2_nlon_),
+      fft_stages_(other.fft_stages_), stage_tw_re_(other.stage_tw_re_),
       stage_tw_im_(other.stage_tw_im_), even_offset_(other.even_offset_),
       odd_offset_(other.odd_offset_), even_count_(other.even_count_), odd_count_(other.odd_count_),
       P_even_(other.P_even_), P_odd_(other.P_odd_), H_even_(other.H_even_), H_odd_(other.H_odd_),
@@ -69,7 +70,8 @@ SpectralTransform::SpectralTransform(const SpectralTransform& other)
 
 SpectralTransform::SpectralTransform(SpectralTransform&& other) noexcept
     : grid_(other.grid_), T_(other.T_), nlat_(other.nlat_), nh_(other.nh_), nlon_(other.nlon_),
-      num_threads_(other.num_threads_), stage_tw_re_(std::move(other.stage_tw_re_)),
+      num_threads_(other.num_threads_), is_pow2_nlon_(other.is_pow2_nlon_),
+      fft_stages_(std::move(other.fft_stages_)), stage_tw_re_(std::move(other.stage_tw_re_)),
       stage_tw_im_(std::move(other.stage_tw_im_)), even_offset_(std::move(other.even_offset_)),
       odd_offset_(std::move(other.odd_offset_)), even_count_(std::move(other.even_count_)),
       odd_count_(std::move(other.odd_count_)), P_even_(std::move(other.P_even_)),
@@ -293,56 +295,122 @@ SpectralTransform::ScopedWorkerScratch::~ScopedWorkerScratch() noexcept {
 SpectralTransform::SpectralTransform(const Grid& grid, int num_threads)
     : grid_(grid), T_(grid.T), nlat_(grid.nlat), nh_(grid.nlat / 2), nlon_(grid.nlon),
       num_threads_(num_threads > 0 ? detail::omp_capped_team_size(num_threads) : 0) {
+    if (nlat_ < 2 || (nlat_ % 2) != 0) {
+        throw std::invalid_argument("nlat must be even and >= 2");
+    }
+    if (nlon_ < 4) {
+        throw std::invalid_argument("nlon must be 5-smooth (2^a * 3^b * 5^c) and >= 4");
+    }
     const auto nlon_u = static_cast<unsigned int>(nlon_);
-    if (nlon_ < 4 || nlon_u == 0U || (nlon_u & (nlon_u - 1U)) != 0U) {
-        throw std::invalid_argument("nlon must be a power of 2 >= 4");
-    }
+    is_pow2_nlon_ = (nlon_u & (nlon_u - 1U)) == 0U;
 
-    // Stage-packed unit-stride twiddle tables for Stockham mixed radix-4 / radix-2 FFT.
-    // Stage s=1 (radix-4) is twiddle-free (all twiddles are 1).
-    // Each subsequent radix-4 stage s >= 4 (4*s <= nlon) packs 3*s twiddles contiguously:
-    //   [W_{4s}^k, W_{4s}^{2k}, W_{4s}^{3k}] for k = 0..s-1.
-    // For odd log2(nlon), a final radix-2 stage (s = nlon/2) appends s twiddles W_N^k.
-    std::size_t total_tw = 0;
-    int s_tw = 4;
-    while (s_tw * 4 <= nlon_) {
-        total_tw += static_cast<std::size_t>(3 * s_tw);
-        s_tw *= 4;
-    }
-    if (s_tw < nlon_) {
-        total_tw += static_cast<std::size_t>(s_tw);
-    }
-    stage_tw_re_.resize(total_tw);
-    stage_tw_im_.resize(total_tw);
-
-    std::size_t tw_pos = 0;
-    int s = 4;
-    while (s * 4 <= nlon_) {
-        const double inv_4s = -2.0 * std::numbers::pi / static_cast<double>(4 * s);
-        for (int k = 0; k < s; ++k) {
-            const double ang1 = inv_4s * static_cast<double>(k);
-            const double ang2 = inv_4s * static_cast<double>(2 * k);
-            const double ang3 = inv_4s * static_cast<double>(3 * k);
-            stage_tw_re_[tw_pos] = std::cos(ang1);
-            stage_tw_im_[tw_pos] = std::sin(ang1);
-            ++tw_pos;
-            stage_tw_re_[tw_pos] = std::cos(ang2);
-            stage_tw_im_[tw_pos] = std::sin(ang2);
-            ++tw_pos;
-            stage_tw_re_[tw_pos] = std::cos(ang3);
-            stage_tw_im_[tw_pos] = std::sin(ang3);
-            ++tw_pos;
+    if (is_pow2_nlon_) {
+        // Stage-packed unit-stride twiddle tables for Stockham mixed radix-4 / radix-2 FFT.
+        // Stage s=1 (radix-4) is twiddle-free (all twiddles are 1).
+        // Each subsequent radix-4 stage s >= 4 (4*s <= nlon) packs 3*s twiddles contiguously:
+        //   [W_{4s}^k, W_{4s}^{2k}, W_{4s}^{3k}] for k = 0..s-1.
+        // For odd log2(nlon), a final radix-2 stage (s = nlon/2) appends s twiddles W_N^k.
+        std::size_t total_tw = 0;
+        int s_tw = 4;
+        while (s_tw * 4 <= nlon_) {
+            total_tw += static_cast<std::size_t>(3 * s_tw);
+            s_tw *= 4;
         }
-        s *= 4;
-    }
-    if (s < nlon_) {
-        // Final radix-2 stage with s = nlon / 2
-        const double inv_n = -2.0 * std::numbers::pi / static_cast<double>(nlon_);
-        for (int k = 0; k < s; ++k) {
-            const double ang = inv_n * static_cast<double>(k);
-            stage_tw_re_[tw_pos] = std::cos(ang);
-            stage_tw_im_[tw_pos] = std::sin(ang);
-            ++tw_pos;
+        if (s_tw < nlon_) {
+            total_tw += static_cast<std::size_t>(s_tw);
+        }
+        stage_tw_re_.resize(total_tw);
+        stage_tw_im_.resize(total_tw);
+
+        fft_stages_.push_back(FftStage{4, 1, nlon_ / 4, 0});
+        std::size_t tw_pos = 0;
+        int s = 4;
+        while (s * 4 <= nlon_) {
+            fft_stages_.push_back(FftStage{4, s, nlon_ / (4 * s), tw_pos});
+            const double inv_4s = -2.0 * std::numbers::pi / static_cast<double>(4 * s);
+            for (int k = 0; k < s; ++k) {
+                const double ang1 = inv_4s * static_cast<double>(k);
+                const double ang2 = inv_4s * static_cast<double>(2 * k);
+                const double ang3 = inv_4s * static_cast<double>(3 * k);
+                stage_tw_re_[tw_pos] = std::cos(ang1);
+                stage_tw_im_[tw_pos] = std::sin(ang1);
+                ++tw_pos;
+                stage_tw_re_[tw_pos] = std::cos(ang2);
+                stage_tw_im_[tw_pos] = std::sin(ang2);
+                ++tw_pos;
+                stage_tw_re_[tw_pos] = std::cos(ang3);
+                stage_tw_im_[tw_pos] = std::sin(ang3);
+                ++tw_pos;
+            }
+            s *= 4;
+        }
+        if (s < nlon_) {
+            // Final radix-2 stage with s = nlon / 2
+            fft_stages_.push_back(FftStage{2, s, 1, tw_pos});
+            const double inv_n = -2.0 * std::numbers::pi / static_cast<double>(nlon_);
+            for (int k = 0; k < s; ++k) {
+                const double ang = inv_n * static_cast<double>(k);
+                stage_tw_re_[tw_pos] = std::cos(ang);
+                stage_tw_im_[tw_pos] = std::sin(ang);
+                ++tw_pos;
+            }
+        }
+    } else {
+        // Factor 5-smooth nlon into radix-5, radix-3, radix-4, and radix-2 Stockham stages.
+        // Placing radix-5 and radix-3 first makes higher-radix stage 0 twiddle-free when present
+        // and leaves radix-4/radix-2 for the largest-s stages.
+        int rem = nlon_;
+        std::vector<int> radices;
+        while ((rem % 5) == 0) {
+            radices.push_back(5);
+            rem /= 5;
+        }
+        while ((rem % 3) == 0) {
+            radices.push_back(3);
+            rem /= 3;
+        }
+        while ((rem % 4) == 0) {
+            radices.push_back(4);
+            rem /= 4;
+        }
+        while ((rem % 2) == 0) {
+            radices.push_back(2);
+            rem /= 2;
+        }
+        if (rem != 1) {
+            throw std::invalid_argument("nlon must be 5-smooth (2^a * 3^b * 5^c) and >= 4");
+        }
+
+        std::size_t total_tw = 0;
+        int s = 1;
+        fft_stages_.reserve(radices.size());
+        for (int r : radices) {
+            const int q = nlon_ / (r * s);
+            const std::size_t tw_off = total_tw;
+            fft_stages_.push_back(FftStage{r, s, q, tw_off});
+            if (s > 1) {
+                total_tw += static_cast<std::size_t>(r - 1) * static_cast<std::size_t>(s);
+            }
+            s *= r;
+        }
+
+        stage_tw_re_.resize(total_tw);
+        stage_tw_im_.resize(total_tw);
+        for (const FftStage& st : fft_stages_) {
+            if (st.s <= 1) {
+                continue;
+            }
+            const int r = st.radix;
+            const double inv_rs = -2.0 * std::numbers::pi / static_cast<double>(r * st.s);
+            std::size_t tw_pos = st.tw_offset;
+            for (int k = 0; k < st.s; ++k) {
+                for (int u = 1; u < r; ++u) {
+                    const double ang = inv_rs * static_cast<double>(u * k);
+                    stage_tw_re_[tw_pos] = std::cos(ang);
+                    stage_tw_im_[tw_pos] = std::sin(ang);
+                    ++tw_pos;
+                }
+            }
         }
     }
 
@@ -452,7 +520,8 @@ SpectralTransform::SpectralTransform(const Grid& grid, int num_threads)
 namespace {
 
 inline detail::SpectralKernelContext
-make_kernel_ctx(const Grid& grid, int T, int nlat, int nh, int nlon,
+make_kernel_ctx(const Grid& grid, int T, int nlat, int nh, int nlon, bool is_pow2_nlon,
+                const std::vector<SpectralTransform::FftStage>& fft_stages,
                 const std::vector<double>& stage_tw_re, const std::vector<double>& stage_tw_im,
                 const std::vector<int>& even_offset, const std::vector<int>& odd_offset,
                 const std::vector<int>& even_count, const std::vector<int>& odd_count,
@@ -466,6 +535,9 @@ make_kernel_ctx(const Grid& grid, int T, int nlat, int nh, int nlon,
         nh,
         nlon,
         grid.nmodes,
+        is_pow2_nlon,
+        fft_stages.data(),
+        static_cast<int>(fft_stages.size()),
         stage_tw_re.data(),
         stage_tw_im.data(),
         even_offset.data(),
@@ -485,9 +557,9 @@ make_kernel_ctx(const Grid& grid, int T, int nlat, int nh, int nlon,
 }
 
 #define OPENLBM_SPECTRAL_CTX()                                                                     \
-    make_kernel_ctx(grid_, T_, nlat_, nh_, nlon_, stage_tw_re_, stage_tw_im_, even_offset_,        \
-                    odd_offset_, even_count_, odd_count_, P_even_, P_odd_, H_even_, H_odd_,        \
-                    w_half_nh_, w_vec_nh_, inv_a_cos_nh_)
+    make_kernel_ctx(grid_, T_, nlat_, nh_, nlon_, is_pow2_nlon_, fft_stages_, stage_tw_re_,        \
+                    stage_tw_im_, even_offset_, odd_offset_, even_count_, odd_count_, P_even_,     \
+                    P_odd_, H_even_, H_odd_, w_half_nh_, w_vec_nh_, inv_a_cos_nh_)
 
 } // namespace
 
@@ -784,11 +856,11 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
     auto vbytes = [](const auto& v) {
         return v.capacity() * sizeof(typename std::decay_t<decltype(v)>::value_type);
     };
-    std::size_t bytes = sizeof(*this) + vbytes(stage_tw_re_) + vbytes(stage_tw_im_) +
-                        vbytes(even_offset_) + vbytes(odd_offset_) + vbytes(even_count_) +
-                        vbytes(odd_count_) + vbytes(P_even_) + vbytes(P_odd_) + vbytes(H_even_) +
-                        vbytes(H_odd_) + vbytes(w_half_nh_) + vbytes(w_vec_nh_) +
-                        vbytes(inv_a_cos_nh_);
+    std::size_t bytes = sizeof(*this) + vbytes(fft_stages_) + vbytes(stage_tw_re_) +
+                        vbytes(stage_tw_im_) + vbytes(even_offset_) + vbytes(odd_offset_) +
+                        vbytes(even_count_) + vbytes(odd_count_) + vbytes(P_even_) +
+                        vbytes(P_odd_) + vbytes(H_even_) + vbytes(H_odd_) + vbytes(w_half_nh_) +
+                        vbytes(w_vec_nh_) + vbytes(inv_a_cos_nh_);
     try {
         std::lock_guard<std::mutex> lock(scratch_mutex_);
         bytes += vbytes(free_scratch_) + vbytes(owned_scratch_);
