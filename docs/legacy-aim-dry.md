@@ -87,8 +87,8 @@ aim = LegacyAIMDry(
     div_tau_days=1000,
     temperature_tau_days=1000,
 )
-x = aim.project(x_spec=x_spec)
-f = aim.project(x_spec=f_spec)
+x = aim.project(x_spec)
+f = aim.project(f_spec)
 projected_full_stage_residual_spec = aim.apply_operator(x_spec=x) + aim.modify_forcing(f_spec=f)
 physical_residual_spec = model.apply_operator(x) + f
 response = aim.grid_response(x_spec=x)  # canonical keys {'u', 'v', 'T', 'ps'} (Pa)

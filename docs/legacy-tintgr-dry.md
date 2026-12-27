@@ -110,7 +110,7 @@ with DryLBM(
 
 *(Post-`0.2.0`, `main`)*: `dt`, `f_spec`, and `history` are the canonical parameter
 names (`delta` and `state` remain accepted as backward-compatible aliases emitting
-`DeprecationWarning`). `LegacyDailyMean` exposes canonical `.ps` (and `.to_grid_dict()`
+`DeprecationWarning`). `LegacyDryDay` exposes canonical `.ps` (and `.to_grid_dict()`
 returning `{'u', 'v', 'T', 'ps'}`) alongside `.ps_Pa`; across the legacy AIM
 grid-response mappings (`LegacyAIMDry.grid_response`), `'ps'` is canonical and
 `'ps_Pa'` is deprecated.
