@@ -74,6 +74,19 @@ enum OpenLBMHdiffMomentumMode {
 };
 
 /**
+ * Automatic Gaussian grid sizing convention when nlat == 0 or nlon == 0.
+ *
+ * - OPENLBM_GRID_SIZING_SMOOTH (0, full-V2 default): selects the smallest even
+ *   5-smooth nlon (2^a * 3^b * 5^c, minimum 8) >= 3*T + 1 and the smallest even
+ *   nlat >= ceil((3*T + 1) / 2), preserving quadratic dealiasing while eliminating
+ *   power-of-two oversampling at truncations such as T31, T63, T106, and T127.
+ * - OPENLBM_GRID_SIZING_LEGACY_POW2 (1): preserves legacy power-of-two nlon and
+ *   nlat = nlon / 2 defaults (used by v0.1 openlbm_create() and older <=168-byte
+ *   OpenLBMConfigV2 prefixes).
+ */
+enum OpenLBMGridSizingMode { OPENLBM_GRID_SIZING_SMOOTH = 0, OPENLBM_GRID_SIZING_LEGACY_POW2 = 1 };
+
+/**
  * v0.1 model configuration passed to openlbm_create().
  * Kept binary-compatible with v0.1 (128 bytes on LP64 / x86-64).
  * Always initialize via openlbm_default_config() first so defaults are populated.
@@ -130,8 +143,8 @@ typedef struct OpenLBMConfigV2 {
         struct_size; /* Caller's sizeof(OpenLBMConfigV2); must be >= OPENLBM_CONFIG_V2_MIN_SIZE */
     uint32_t abi_version; /* Must be OPENLBM_CONFIG_V2_ABI_VERSION (2) */
     int truncation;       /* Triangular truncation T (e.g., 21 for T21, 42 for T42) */
-    int nlat;             /* Gaussian latitudes (0 = auto: 32 for T21, 64 for T42) */
-    int nlon;             /* Longitudes, power of 2 (0 = auto: 64 for T21, 128 for T42) */
+    int nlat;             /* Gaussian latitudes (0 = auto; even >= T + 1) */
+    int nlon;             /* Longitudes, 5-smooth 2^a*3^b*5^c (0 = auto; >= 4 and >= 2*T + 2) */
     int nlev;             /* Number of vertical sigma levels (e.g., 20) */
     const double* sigma;  /* Optional length-nlev sigma levels in (0,1); NULL = default */
 
@@ -176,16 +189,21 @@ typedef struct OpenLBMConfigV2 {
     int hdiff_momentum_mode; /* OpenLBMHdiffMomentumMode: 0 = SHIFTED (new full-V2 default), 1 =
                                 LEGACY (v0.1 unshifted; default when field is absent in older V2
                                 prefixes), 2 = HISTORICAL_SHIFTED */
+    int _reserved_grid_sizing_pad; /* Reserved padding past 168-byte V2 prefix (zero) */
+    int grid_sizing_mode;          /* OpenLBMGridSizingMode: 0 = SMOOTH (new full-V2 default), 1 =
+                                      LEGACY_POW2 (default when field is absent in older <=168-byte V2
+                                      prefixes and in v0.1 openlbm_create()) */
 } OpenLBMConfigV2;
 
 /**
  * Minimum valid struct_size for OpenLBMConfigV2 (base fields up through num_threads).
  * Callers built against older or newer append-only V2 headers pass sizeof(*cfg);
  * omitted trailing fields preserve older-client compatibility defaults (notably
- * OPENLBM_HDIFF_MOMENTUM_LEGACY when hdiff_momentum_mode is absent), while full
- * 168-byte configs initialized via openlbm_default_config_v2() default to
- * OPENLBM_HDIFF_MOMENTUM_SHIFTED. Unknown non-zero trailing bytes beyond
- * sizeof(OpenLBMConfigV2) are rejected.
+ * OPENLBM_HDIFF_MOMENTUM_LEGACY when hdiff_momentum_mode is absent, and
+ * OPENLBM_GRID_SIZING_LEGACY_POW2 when grid_sizing_mode is absent), while full
+ * 176-byte configs initialized via openlbm_default_config_v2() default to
+ * OPENLBM_HDIFF_MOMENTUM_SHIFTED and OPENLBM_GRID_SIZING_SMOOTH. Unknown non-zero
+ * trailing bytes beyond sizeof(OpenLBMConfigV2) are rejected.
  */
 #define OPENLBM_CONFIG_V2_MIN_SIZE (offsetof(OpenLBMConfigV2, num_threads) + sizeof(int))
 
@@ -485,6 +503,15 @@ OPENLBM_C_API int openlbm_get_num_threads(const OpenLBMHandle* handle);
  * from older 160-byte #34 V2 libraries).
  */
 OPENLBM_C_API int openlbm_get_hdiff_momentum_mode(const OpenLBMHandle* handle);
+
+/**
+ * Return the active automatic grid sizing mode for this handle
+ * (0 = SMOOTH, 1 = LEGACY_POW2), or -1 if handle is NULL.
+ * Exporting this symbol also advertises native support for
+ * OpenLBMConfigV2.grid_sizing_mode (distinguishing 176-byte V2 libraries
+ * from older 168-byte V2 libraries).
+ */
+OPENLBM_C_API int openlbm_get_grid_sizing_mode(const OpenLBMHandle* handle);
 
 /** Copy active damping profiles [s^-1] of length nlev (any pointer may be NULL). */
 OPENLBM_C_API int openlbm_get_damping_profiles(const OpenLBMHandle* handle, double* rayleigh_vor,

@@ -7525,3 +7525,922 @@ def test_cli_convert_time_coord_consistency_and_ambiguity_rejection(tmp_io_dir: 
         v_ps[:] = ps_data
 
     assert cli_main(["convert", str(in_ambig), str(tmp_io_dir / "ambig_out.nc")]) != 0
+
+
+def test_write_netcdf_default_time1_chunking_and_lossless_roundtrip(tmp_io_dir: Path) -> None:
+    """Default trajectory writes use time-1 chunks, zlib=4, shuffle=True, and lossless float64."""
+    netCDF4 = pytest.importorskip("netCDF4")
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=7, nlev=5) as model:
+        rng = np.random.default_rng(2026)
+        ntime = 6
+        shape_4d = (ntime, model.nlev, model.nlat, model.nlon)
+        shape_3d = (ntime, model.nlat, model.nlon)
+        fields = {
+            "vor": rng.normal(0.0, 1e-5, size=shape_4d),
+            "div": rng.normal(0.0, 1e-6, size=shape_4d),
+            "T": rng.normal(0.0, 2.0, size=shape_4d),
+            "ps": rng.normal(0.0, 100.0, size=shape_3d),
+        }
+        time_coord = np.arange(ntime, dtype=np.float64) * 3600.0
+        dp = model.get_damping_profiles()
+        out_nc = tmp_io_dir / "traj_default.nc"
+
+        write_netcdf(
+            out_nc,
+            fields,
+            sigma=model.sigma,
+            sigma_half=model.sigma_half,
+            lat=model.lat,
+            lon=model.lon,
+            time=time_coord,
+            damping_profiles=dp,
+        )
+
+        with netCDF4.Dataset(str(out_nc), "r") as ds:
+            for name in ("vor", "div", "T"):
+                v = ds.variables[name]
+                assert v.chunking() == [1, model.nlev, model.nlat, model.nlon]
+                filt = v.filters()
+                assert filt["zlib"] is True
+                assert filt["complevel"] == 4
+                assert filt["shuffle"] is True
+
+            v_ps = ds.variables["ps"]
+            assert v_ps.chunking() == [1, model.nlat, model.nlon]
+            ps_filt = v_ps.filters()
+            assert ps_filt["zlib"] is True
+            assert ps_filt["complevel"] == 4
+            assert ps_filt["shuffle"] is True
+
+            for pname in dp:
+                pv = ds.variables[pname]
+                pfilt = pv.filters()
+                assert pfilt["zlib"] is True
+                assert pfilt["complevel"] == 4
+                assert pfilt["shuffle"] is True
+
+            for cname in ("time", "sigma", "sigma_half", "lat", "lon"):
+                cv = ds.variables[cname]
+                assert cv.chunking() == "contiguous"
+                assert cv.filters()["zlib"] is False
+
+        # Bit-exact lossless float64 round-trip via read_netcdf
+        loaded = read_netcdf(out_nc)
+        for name, expected in fields.items():
+            assert loaded["fields"][name].dtype == np.float64
+            assert np.array_equal(loaded["fields"][name], expected)
+
+        # Bit-exact single-step round-trip via DryLBM.read_state
+        state = model.read_state(out_nc, time_index=4)
+        for name in ("vor", "div", "T", "ps"):
+            assert state[name].dtype == np.float64
+            assert np.array_equal(state[name], fields[name][4])
+
+
+def test_write_netcdf_uncompressed_and_custom_compression_and_chunking(tmp_io_dir: Path) -> None:
+    """Verify zlib=False contiguous output, custom complevel/shuffle, and explicit chunksizes."""
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    rng = np.random.default_rng(777)
+    ntime, nlev, nlat, nlon = 6, 4, 8, 16
+    sigma = np.linspace(0.1, 0.9, nlev)
+    lat = np.linspace(-78.75, 78.75, nlat)
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon)
+    time_coord = np.arange(ntime, dtype=np.float64) * 1800.0
+    dp = {"rayleigh_vor": np.full(nlev, 1e-6, dtype=np.float64)}
+    fields = {
+        "T": rng.normal(250.0, 5.0, size=(ntime, nlev, nlat, nlon)),
+        "ps": rng.normal(1e5, 500.0, size=(ntime, nlat, nlon)),
+    }
+
+    # 1. zlib=False with chunksizes=None -> contiguous uncompressed variables & damping profiles
+    p_uncomp = tmp_io_dir / "uncomp.nc"
+    write_netcdf(
+        p_uncomp,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        time=time_coord,
+        damping_profiles=dp,
+        zlib=False,
+    )
+    with netCDF4.Dataset(str(p_uncomp), "r") as ds:
+        for name in ("T", "ps", "rayleigh_vor"):
+            v = ds.variables[name]
+            assert v.chunking() == "contiguous"
+            filt = v.filters()
+            assert filt["zlib"] is False
+            assert filt["shuffle"] is False
+            assert filt["complevel"] == 0
+    rt = read_netcdf(p_uncomp)
+    assert np.array_equal(rt["fields"]["T"], fields["T"])
+    assert np.array_equal(rt["fields"]["ps"], fields["ps"])
+
+    # 2. zlib=False with explicit per-variable chunksizes -> chunked uncompressed
+    p_uncomp_chunked = tmp_io_dir / "uncomp_chunked.nc"
+    write_netcdf(
+        p_uncomp_chunked,
+        fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        time=time_coord,
+        zlib=False,
+        chunksizes={"T": (2, nlev, nlat, nlon)},
+    )
+    with netCDF4.Dataset(str(p_uncomp_chunked), "r") as ds:
+        assert ds.variables["T"].chunking() == [2, nlev, nlat, nlon]
+        assert ds.variables["T"].filters()["zlib"] is False
+        assert ds.variables["ps"].chunking() == "contiguous"
+        assert ds.variables["ps"].filters()["zlib"] is False
+
+    # 3. Custom complevel, shuffle=False, and per-variable mapping chunksizes + static fields
+    p_custom = tmp_io_dir / "custom.nc"
+    mixed_fields = {
+        "T": fields["T"],
+        "ps": fields["ps"],
+        "u": rng.normal(0.0, 10.0, size=(nlev, nlat, nlon)),
+        "orog": rng.normal(0.0, 100.0, size=(nlat, nlon)),
+    }
+    write_netcdf(
+        p_custom,
+        mixed_fields,
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        time=time_coord,
+        var_dims={
+            "T": ("time", "sigma", "lat", "lon"),
+            "ps": ("time", "lat", "lon"),
+            "u": ("sigma", "lat", "lon"),
+            "orog": ("lat", "lon"),
+        },
+        damping_profiles=dp,
+        zlib=True,
+        complevel=1,
+        shuffle=False,
+        chunksizes={"T": (3, 2, nlat, nlon), "ps": None, "rayleigh_vor": (2,)},
+    )
+    with netCDF4.Dataset(str(p_custom), "r") as ds:
+        v_t = ds.variables["T"]
+        assert v_t.chunking() == [3, 2, nlat, nlon]
+        assert v_t.filters()["zlib"] is True
+        assert v_t.filters()["complevel"] == 1
+        assert v_t.filters()["shuffle"] is False
+
+        # ps had explicit None -> falls back to default time-1 chunking
+        assert ds.variables["ps"].chunking() == [1, nlat, nlon]
+        # damping profile got explicit chunksize and custom compression
+        v_dp = ds.variables["rayleigh_vor"]
+        assert v_dp.chunking() == [2]
+        assert v_dp.filters()["zlib"] is True
+        assert v_dp.filters()["complevel"] == 1
+        assert v_dp.filters()["shuffle"] is False
+        # static 3D/2D fields succeed with HDF5 defaults (no time-1 synthesis)
+        assert ds.variables["u"].filters()["zlib"] is True
+        assert ds.variables["orog"].filters()["zlib"] is True
+
+    # 4. Global sequence chunksizes on homogeneous 4D fields + complevel=0
+    p_seq = tmp_io_dir / "seq_chunks.nc"
+    write_netcdf(
+        p_seq,
+        {"T": fields["T"]},
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        time=time_coord,
+        zlib=True,
+        complevel=0,
+        shuffle=True,
+        chunksizes=(2, 2, 4, 8),
+    )
+    with netCDF4.Dataset(str(p_seq), "r") as ds:
+        assert ds.variables["T"].chunking() == [2, 2, 4, 8]
+        assert ds.variables["T"].filters()["complevel"] == 0
+
+
+def test_write_netcdf_compression_and_chunking_validation_errors(tmp_io_dir: Path) -> None:
+    """Invalid compression or chunking arguments fail fast before writing output."""
+    from openlbm.io import _default_field_chunksizes
+
+    fields, sigma, lat, lon = _sample_fields(nlev=3, nlat=4, nlon=8)
+    time_coord = np.array([0.0, 3600.0, 7200.0], dtype=np.float64)
+    traj_fields = {
+        "T": np.broadcast_to(fields["T"], (3, 3, 4, 8)).copy(),
+        "ps": np.broadcast_to(fields["ps"], (3, 4, 8)).copy(),
+    }
+    out_nc = tmp_io_dir / "should_not_exist.nc"
+
+    # Non-bool zlib / shuffle
+    with pytest.raises(TypeError, match="zlib must be a bool"):
+        write_netcdf(out_nc, traj_fields, sigma=sigma, lat=lat, lon=lon, time=time_coord, zlib=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="shuffle must be a bool"):
+        write_netcdf(
+            out_nc,
+            traj_fields,
+            sigma=sigma,
+            lat=lat,
+            lon=lon,
+            time=time_coord,
+            shuffle="no",  # type: ignore[arg-type]
+        )
+
+    # bool, float, or out-of-range complevel
+    for bad_cl in (True, False, 1.5, "4"):
+        with pytest.raises(TypeError, match="complevel must be an integer"):
+            write_netcdf(
+                out_nc,
+                traj_fields,
+                sigma=sigma,
+                lat=lat,
+                lon=lon,
+                time=time_coord,
+                complevel=bad_cl,  # type: ignore[arg-type]
+            )
+    for oob_cl in (-1, 10):
+        with pytest.raises(ValueError, match="complevel must be between 0 and 9"):
+            write_netcdf(
+                out_nc,
+                traj_fields,
+                sigma=sigma,
+                lat=lat,
+                lon=lon,
+                time=time_coord,
+                complevel=oob_cl,
+            )
+
+    # Invalid chunksizes types and values
+    for bad_chunks in (10, "123", {1: (1, 3, 4, 8)}, {"T": "1234"}):
+        with pytest.raises(TypeError, match="chunksizes"):
+            write_netcdf(
+                out_nc,
+                traj_fields,
+                sigma=sigma,
+                lat=lat,
+                lon=lon,
+                time=time_coord,
+                chunksizes=bad_chunks,  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValueError, match="Unknown variable 'missing'"):
+        write_netcdf(
+            out_nc,
+            traj_fields,
+            sigma=sigma,
+            lat=lat,
+            lon=lon,
+            time=time_coord,
+            chunksizes={"missing": (1, 3, 4, 8)},
+        )
+    with pytest.raises(ValueError, match="must have length 4"):
+        write_netcdf(
+            out_nc,
+            traj_fields,
+            sigma=sigma,
+            lat=lat,
+            lon=lon,
+            time=time_coord,
+            chunksizes={"T": (1, 4, 8)},
+        )
+    with pytest.raises(ValueError, match="must be positive"):
+        write_netcdf(
+            out_nc,
+            traj_fields,
+            sigma=sigma,
+            lat=lat,
+            lon=lon,
+            time=time_coord,
+            chunksizes={"T": (0, 3, 4, 8)},
+        )
+    with pytest.raises(ValueError, match="must be positive"):
+        write_netcdf(
+            out_nc,
+            traj_fields,
+            sigma=sigma,
+            lat=lat,
+            lon=lon,
+            time=time_coord,
+            chunksizes={"T": (-1, 3, 4, 8)},
+        )
+    with pytest.raises(TypeError, match="must be an integer"):
+        write_netcdf(
+            out_nc,
+            traj_fields,
+            sigma=sigma,
+            lat=lat,
+            lon=lon,
+            time=time_coord,
+            chunksizes={"T": (True, 3, 4, 8)},
+        )
+    with pytest.raises(ValueError, match="exceeds dimension length"):
+        write_netcdf(
+            out_nc,
+            traj_fields,
+            sigma=sigma,
+            lat=lat,
+            lon=lon,
+            time=time_coord,
+            chunksizes={"T": (4, 3, 4, 8)},
+        )
+    assert not out_nc.exists()
+
+    # Edge cases for default chunk synthesis: 0-length time or static 2D/3D skip time-1 chunking
+    assert (
+        _default_field_chunksizes(("time", "sigma", "lat", "lon"), (0, 3, 4, 8), zlib=True) is None
+    )
+    assert _default_field_chunksizes(("sigma", "lat", "lon"), (3, 4, 8), zlib=True) is None
+    assert _default_field_chunksizes(("lat", "lon"), (4, 8), zlib=True) is None
+    assert (
+        _default_field_chunksizes(("time", "sigma", "lat", "lon"), (3, 3, 4, 8), zlib=False) is None
+    )
+    assert _default_field_chunksizes(("time", "sigma", "lat", "lon"), (3, 3, 4, 8), zlib=True) == (
+        1,
+        3,
+        4,
+        8,
+    )
+
+
+def test_write_netcdf_float32_multi_field_peak_memory_does_not_retain_all_conversions(
+    tmp_io_dir: Path,
+) -> None:
+    """Writing multiple float32 fields converts and writes each field without retaining all copies."""
+    import gc
+    import tracemalloc
+
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    # 5 float32 fields, each 4.0 MiB when promoted to float64 (20.0 MiB if all 5 retained at once).
+    shape = (8, 16, 64, 64)
+    single_f64_bytes = int(np.prod(shape)) * np.dtype(np.float64).itemsize
+    fields = {f"field_{idx}": np.full(shape, float(idx + 1), dtype=np.float32) for idx in range(5)}
+    sigma = np.linspace(0.95, 0.05, shape[1], dtype=np.float64)
+    time_coord = np.arange(shape[0], dtype=np.float64) * 3600.0
+    out_nc = tmp_io_dir / "multi_f32_peak_mem.nc"
+
+    gc.collect()
+    tracemalloc.start()
+    try:
+        write_netcdf(out_nc, fields, sigma=sigma, time=time_coord)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 3 * single_f64_bytes, (
+        f"write_netcdf peak traced memory {peak_bytes / (1024**2):.2f} MiB exceeded "
+        f"3x single float64 field size ({3 * single_f64_bytes / (1024**2):.2f} MiB)"
+    )
+
+    with netCDF4.Dataset(str(out_nc), "r") as ds:
+        for idx in range(5):
+            var = ds.variables[f"field_{idx}"]
+            assert var.shape == shape
+            assert var.dtype == np.float64
+            assert float(var[0, 0, 0, 0]) == float(idx + 1)
+
+
+def test_write_netcdf_large_spatial_shape_bounds_default_chunks_for_netcdf4(
+    tmp_io_dir: Path,
+) -> None:
+    """Large spatial shapes keep time=1 chunking while staying within NetCDF4's 4 GiB chunk cap."""
+    import math
+
+    netCDF4 = pytest.importorskip("netCDF4")
+    from openlbm.io import (
+        _NETCDF4_MAX_CHUNK_BYTES,
+        _default_field_chunksizes,
+        _resolve_netcdf_chunksizes,
+    )
+
+    cases = [
+        ("T", ("time", "sigma", "lat", "lon"), (2, 100, 2048, 4096)),
+        ("U", ("time", "sigma", "lat", "lon"), (2, 1, 16384, 32768)),
+        ("ps", ("time", "lat", "lon"), (5, 32768, 32768)),
+    ]
+
+    for idx, (var_name, dims, shape) in enumerate(cases):
+        default_chunks = _default_field_chunksizes(dims, shape, zlib=True)
+        assert default_chunks is not None
+        assert len(default_chunks) == len(shape)
+        assert default_chunks[0] == 1
+        assert all(1 <= c <= s for c, s in zip(default_chunks, shape, strict=True))
+        assert math.prod(default_chunks) * 8 <= _NETCDF4_MAX_CHUNK_BYTES
+
+        field_chunks, _ = _resolve_netcdf_chunksizes(None, [(var_name, dims, shape)], {}, zlib=True)
+        assert field_chunks[var_name] == default_chunks
+
+        # Verify NetCDF4/HDF5 accepts the synthesized chunks when creating variable metadata.
+        meta_nc = tmp_io_dir / f"large_meta_{idx}.nc"
+        with netCDF4.Dataset(str(meta_nc), "w", format="NETCDF4") as ds:
+            for dname, dlen in zip(dims, shape, strict=True):
+                ds.createDimension(dname, dlen)
+            var = ds.createVariable(
+                var_name,
+                "f8",
+                dims,
+                zlib=True,
+                complevel=4,
+                shuffle=True,
+                chunksizes=default_chunks,
+            )
+            assert var.chunking() == list(default_chunks)
+            assert var.chunking()[0] == 1
+
+    # Explicit chunksizes exceeding NetCDF4's 4 GiB chunk byte limit fail fast with ValueError.
+    with pytest.raises(ValueError, match="maximum chunk size"):
+        _resolve_netcdf_chunksizes(
+            {"T": (1, 100, 2048, 4096)},
+            [("T", ("time", "sigma", "lat", "lon"), (2, 100, 2048, 4096))],
+            {},
+            zlib=True,
+        )
+
+
+def test_drylbm_to_netcdf_forwards_compression_and_chunking(tmp_io_dir: Path) -> None:
+    """DryLBM.to_netcdf forwards zlib, complevel, shuffle, and chunksizes while keeping metadata."""
+    netCDF4 = pytest.importorskip("netCDF4")
+    from openlbm import DryLBM
+
+    with DryLBM(truncation=7, nlev=5) as model:
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T[2, model.nlat // 2, model.nlon // 2] = 1e-5
+        traj = model.integrate(forcing_T=forcing_T, dt=1800.0, nsteps=3, output_interval=1)
+
+        p_uncomp = tmp_io_dir / "model_uncomp.nc"
+        model.to_netcdf(p_uncomp, traj, zlib=False)
+        with netCDF4.Dataset(str(p_uncomp), "r") as ds:
+            assert ds.variables["T"].chunking() == "contiguous"
+            assert ds.variables["T"].filters()["zlib"] is False
+            assert ds.variables["ps"].chunking() == "contiguous"
+            assert ds.variables["rayleigh_vor"].filters()["zlib"] is False
+            assert ds.getncattr("vertical_scheme") == model.vertical_scheme.name.lower()
+
+        p_custom = tmp_io_dir / "model_custom.nc"
+        model.to_netcdf(
+            p_custom,
+            traj,
+            zlib=True,
+            complevel=2,
+            shuffle=False,
+            chunksizes={"T": (2, model.nlev, model.nlat, model.nlon)},
+        )
+        with netCDF4.Dataset(str(p_custom), "r") as ds:
+            assert ds.variables["T"].chunking() == [2, model.nlev, model.nlat, model.nlon]
+            assert ds.variables["T"].filters()["zlib"] is True
+            assert ds.variables["T"].filters()["complevel"] == 2
+            assert ds.variables["T"].filters()["shuffle"] is False
+            assert ds.variables["ps"].chunking() == [1, model.nlat, model.nlon]
+            assert ds.variables["rayleigh_vor"].filters()["complevel"] == 2
+            assert ds.variables["rayleigh_vor"].filters()["shuffle"] is False
+
+        snap = model.read_state(p_custom, time_index=2)
+        assert np.array_equal(snap["T"], traj["T"][2])
+        assert np.array_equal(snap["ps"], traj["ps"][2])
+
+
+def test_cli_netcdf_compression_flags_and_grib2_rejection(
+    tmp_io_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI solve, integrate, and convert forward NetCDF compression flags and reject them on GRIB2."""
+    netCDF4 = pytest.importorskip("netCDF4")
+    from openlbm import DryLBM
+    from openlbm.cli import _write_any, _write_model_output
+    from openlbm.cli import main as cli_main
+
+    with DryLBM(truncation=7, nlev=5) as model:
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T[2, model.nlat // 2, model.nlon // 2] = 1e-5
+        forcing_nc = tmp_io_dir / "forcing_cli.nc"
+        write_netcdf(
+            forcing_nc,
+            {"forcing_T": forcing_T},
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+        )
+
+        # 1. solve with --no-zlib
+        solve_nc = tmp_io_dir / "solve_uncomp.nc"
+        rc = cli_main(
+            [
+                "solve",
+                "-T",
+                "7",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(solve_nc),
+                "--no-zlib",
+            ]
+        )
+        assert rc == 0
+        with netCDF4.Dataset(str(solve_nc), "r") as ds:
+            assert ds.variables["T"].chunking() == "contiguous"
+            assert ds.variables["T"].filters()["zlib"] is False
+            assert ds.variables["rayleigh_vor"].filters()["zlib"] is False
+
+        # 2. integrate with --complevel 2 --no-shuffle (trajectory -> time-1 chunks)
+        int_nc = tmp_io_dir / "int_custom.nc"
+        rc = cli_main(
+            [
+                "integrate",
+                "-T",
+                "7",
+                "-L",
+                "5",
+                "--forcing",
+                str(forcing_nc),
+                "--output",
+                str(int_nc),
+                "--dt",
+                "1800",
+                "--nsteps",
+                "2",
+                "--output-interval",
+                "1",
+                "--complevel",
+                "2",
+                "--no-shuffle",
+            ]
+        )
+        assert rc == 0
+        with netCDF4.Dataset(str(int_nc), "r") as ds:
+            assert ds.variables["T"].chunking() == [1, model.nlev, model.nlat, model.nlon]
+            assert ds.variables["T"].filters()["zlib"] is True
+            assert ds.variables["T"].filters()["complevel"] == 2
+            assert ds.variables["T"].filters()["shuffle"] is False
+            assert ds.variables["ps"].chunking() == [1, model.nlat, model.nlon]
+
+        # 3. convert with --no-zlib and with --complevel 6 --no-shuffle
+        conv_uncomp = tmp_io_dir / "conv_uncomp.nc"
+        assert cli_main(["convert", str(int_nc), str(conv_uncomp), "--no-zlib"]) == 0
+        with netCDF4.Dataset(str(conv_uncomp), "r") as ds:
+            assert ds.variables["T"].chunking() == "contiguous"
+            assert ds.variables["T"].filters()["zlib"] is False
+
+        conv_custom = tmp_io_dir / "conv_custom.nc"
+        assert (
+            cli_main(["convert", str(int_nc), str(conv_custom), "--complevel", "6", "--no-shuffle"])
+            == 0
+        )
+        with netCDF4.Dataset(str(conv_custom), "r") as ds:
+            assert ds.variables["T"].chunking() == [1, model.nlev, model.nlat, model.nlon]
+            assert ds.variables["T"].filters()["complevel"] == 6
+            assert ds.variables["T"].filters()["shuffle"] is False
+
+        # 4. Non-default NetCDF compression flags rejected on GRIB2 paths
+        grib_out = tmp_io_dir / "rejected.grib2"
+        for flag_args in (["--no-zlib"], ["--complevel", "2"], ["--no-shuffle"]):
+            assert (
+                cli_main(
+                    [
+                        "solve",
+                        "-T",
+                        "7",
+                        "-L",
+                        "5",
+                        "--forcing",
+                        str(forcing_nc),
+                        "--output",
+                        str(grib_out),
+                        *flag_args,
+                    ]
+                )
+                == 1
+            )
+            assert (
+                "GRIB2 output does not support NetCDF4 compression options"
+                in capsys.readouterr().err
+            )
+
+            assert (
+                cli_main(
+                    [
+                        "integrate",
+                        "-T",
+                        "7",
+                        "-L",
+                        "5",
+                        "--forcing",
+                        str(forcing_nc),
+                        "--output",
+                        str(grib_out),
+                        "--nsteps",
+                        "1",
+                        *flag_args,
+                    ]
+                )
+                == 1
+            )
+            assert (
+                "GRIB2 output does not support NetCDF4 compression options"
+                in capsys.readouterr().err
+            )
+
+            assert cli_main(["convert", str(solve_nc), str(grib_out), *flag_args]) == 1
+            assert (
+                "GRIB2 output does not support NetCDF4 compression options"
+                in capsys.readouterr().err
+            )
+
+        # Direct helper calls raise ValueError on GRIB2 paths
+        data = read_netcdf(solve_nc)
+        with pytest.raises(ValueError, match="GRIB2 output does not support NetCDF4 compression"):
+            _write_any(grib_out, data, zlib=False)
+        with pytest.raises(ValueError, match="GRIB2 output does not support NetCDF4 compression"):
+            _write_model_output(model, grib_out, data["fields"], complevel=1)
+        with pytest.raises(ValueError, match="GRIB2 output does not support NetCDF4 compression"):
+            _write_model_output(model, grib_out, data["fields"], shuffle=False)
+        assert not grib_out.exists()
+
+
+def test_from_xarray_rejects_compressed_s1_time_and_valid_time_without_materializing(
+    tmp_io_dir: Path,
+) -> None:
+    """File-backed non-numeric time coords with S1/VLType/CompoundType/uninspectable backends fail closed."""
+    import tracemalloc
+
+    import netCDF4
+
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    payload_bytes = 8 * 2 * 1024 * 1024  # 16 MiB uncompressed
+
+    # 1. Compressed NetCDF4 S1 UTF-8 character array on lazy primary 'time'
+    primary_s1_path = tmp_io_dir / "compressed_s1_primary_time.nc"
+    with netCDF4.Dataset(str(primary_s1_path), "w", format="NETCDF4") as nc:
+        nc.createDimension("step", 8)
+        nc.createDimension("strlen", 2 * 1024 * 1024)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+        v_t = nc.createVariable("time", "S1", ("step", "strlen"), zlib=True, complevel=9)
+        v_t._Encoding = "utf-8"
+        v_t[:, :] = b"A"
+        v_ps = nc.createVariable("ps", "f8", ("step", "lat", "lon"))
+        v_ps.coordinates = "time"
+        v_ps[:] = 1.0
+
+    with xr.open_dataset(primary_s1_path) as ds:
+        assert not ds.coords["time"].variable._in_memory
+        assert ds.coords["time"].dtype == np.dtype("O")
+        tracemalloc.start()
+        try:
+            with pytest.raises(ValueError, match="time"):
+                from_xarray(ds, max_bytes=65536)
+            _, peak_primary = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak_primary < payload_bytes // 16, (
+            f"from_xarray materialized primary S1 time: peak={peak_primary} bytes"
+        )
+
+    # 2. Compressed NetCDF4 S1 UTF-8 character array on lazy auxiliary 'valid_time'
+    aux_s1_path = tmp_io_dir / "compressed_s1_aux_valid_time.nc"
+    with netCDF4.Dataset(str(aux_s1_path), "w", format="NETCDF4") as nc:
+        nc.createDimension("time", 8)
+        nc.createDimension("strlen", 2 * 1024 * 1024)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+        v_t = nc.createVariable("valid_time", "S1", ("time", "strlen"), zlib=True, complevel=9)
+        v_t._Encoding = "utf-8"
+        v_t.standard_name = "time"
+        v_t.setncattr("datatype", "float64")  # spoofed user attr must not bypass backend check
+        v_t[:, :] = b"A"
+        v_ps = nc.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = 1.0
+
+    with xr.open_dataset(aux_s1_path) as ds:
+        assert not ds["valid_time"].variable._in_memory
+        assert ds["valid_time"].dtype == np.dtype("O")
+        tracemalloc.start()
+        try:
+            with pytest.raises(ValueError, match="valid_time"):
+                from_xarray(ds, max_bytes=65536)
+            _, peak_aux = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak_aux < payload_bytes // 16, (
+            f"from_xarray materialized auxiliary S1 valid_time: peak={peak_aux} bytes"
+        )
+
+    # 3. NetCDF4 vlen string, VLType, and CompoundType on lazy auxiliary valid_time
+    from openlbm.io import _validate_time_coord_backend_dtype
+
+    vlen_str_path = tmp_io_dir / "vlen_str_valid_time.nc"
+    with netCDF4.Dataset(str(vlen_str_path), "w", format="NETCDF4") as nc:
+        nc.createDimension("time", 2)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+        v_t = nc.createVariable("valid_time", str, ("time",))
+        v_t.standard_name = "time"
+        v_t[0] = "2000-01-01"
+        v_t[1] = "2000-01-02"
+        v_ps = nc.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = 1.0
+    with netCDF4.Dataset(str(vlen_str_path), "r") as nc:
+        with pytest.raises(ValueError, match="valid_time"):
+            _validate_time_coord_backend_dtype(nc.variables["valid_time"], name="valid_time")
+
+    cmp_path = tmp_io_dir / "compound_valid_time.nc"
+    with netCDF4.Dataset(str(cmp_path), "w", format="NETCDF4") as nc:
+        nc.createDimension("time", 2)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+        cmp_t = nc.createCompoundType(np.dtype([("a", "f8"), ("buf", "S1024")]), "wide_cmp")
+        v_t = nc.createVariable("valid_time", cmp_t, ("time",))
+        v_t.standard_name = "time"
+        v_ps = nc.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = 1.0
+    with xr.open_dataset(cmp_path) as ds:
+        with pytest.raises(ValueError, match="valid_time"):
+            _validate_time_coord_backend_dtype(ds["valid_time"], name="valid_time")
+
+    vl_path = tmp_io_dir / "vltype_valid_time.nc"
+    with netCDF4.Dataset(str(vl_path), "w", format="NETCDF4") as nc:
+        nc.createDimension("time", 2)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+        vl_t = nc.createVLType(np.int32, "vl_i4")
+        v_t = nc.createVariable("valid_time", vl_t, ("time",), zlib=True)
+        v_t.standard_name = "time"
+        v_t[0] = np.zeros(500_000, dtype=np.int32)
+        v_t[1] = np.zeros(500_000, dtype=np.int32)
+        v_ps = nc.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = 1.0
+    with xr.open_dataset(vl_path) as ds:
+        with pytest.raises(ValueError, match="valid_time"):
+            _validate_time_coord_backend_dtype(ds["valid_time"], name="valid_time")
+        tracemalloc.start()
+        try:
+            out_vl = from_xarray(ds, max_bytes=65536)
+            _, peak_vl = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert out_vl["time_coords"]["valid_time"]["kind"] == "non_numeric"
+        assert out_vl["time_coords"]["valid_time"]["values"] is None
+        assert peak_vl < 1_000_000, f"from_xarray materialized VLType valid_time: peak={peak_vl}"
+
+    # 4. Scipy NetCDF3 S1 ('c') UTF-8 character array on lazy auxiliary valid_time
+    scipy_io = pytest.importorskip("scipy.io")
+    nc3_s1_path = tmp_io_dir / "scipy_s1_valid_time.nc"
+    with scipy_io.netcdf_file(str(nc3_s1_path), "w") as nc:
+        nc.createDimension("step", 3)
+        nc.createDimension("strlen", 16)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+        v_t = nc.createVariable("valid_time", "c", ("step", "strlen"))
+        v_t[:] = np.full((3, 16), b"A", dtype="S1")
+        v_t._Encoding = "utf-8"
+        v_t.standard_name = "time"
+        v_ps = nc.createVariable("ps", "d", ("step", "lat", "lon"))
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = 1.0
+    with xr.open_dataset(nc3_s1_path, engine="scipy") as ds:
+        assert not ds["valid_time"].variable._in_memory
+        with pytest.raises(ValueError, match="valid_time"):
+            from_xarray(ds, max_bytes=65536)
+
+    # 5. Uninspectable file-backed BackendArray on lazy time / valid_time fails closed without indexing
+    reads: list[str] = []
+
+    class _UninspectableTimeBackend(BackendArray):
+        def __init__(self, name: str, dtype: np.dtype) -> None:
+            self._name = name
+            self.datastore = object()
+            self.shape = (3,)
+            self.dtype = np.dtype(dtype)
+
+        def get_array(self):
+            raise RuntimeError("backend datastore unavailable")
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append(self._name)
+            raise AssertionError(f"Uninspectable lazy time coord {self._name!r} was materialized")
+
+    for dt in (np.dtype("O"), np.dtype("datetime64[ns]"), np.dtype("timedelta64[ns]")):
+        ds_primary = xr.Dataset(
+            data_vars={"ps": (("step", "lat", "lon"), np.ones((3, 2, 2)))},
+            coords={
+                "time": xr.Variable(
+                    ("step",),
+                    indexing.LazilyIndexedArray(_UninspectableTimeBackend("time", dt)),
+                )
+            },
+        )
+        with pytest.raises(ValueError, match="time"):
+            from_xarray(ds_primary, max_bytes=65536)
+        assert reads == []
+
+        ds_aux = xr.Dataset(
+            data_vars={
+                "ps": (
+                    ("step", "lat", "lon"),
+                    np.ones((3, 2, 2)),
+                    {"coordinates": "valid_time"},
+                )
+            },
+            coords={
+                "valid_time": xr.Variable(
+                    ("step",),
+                    indexing.LazilyIndexedArray(_UninspectableTimeBackend("valid_time", dt)),
+                    {"standard_name": "time"},
+                )
+            },
+        )
+        with pytest.raises(ValueError, match="valid_time"):
+            from_xarray(ds_aux, max_bytes=65536)
+        assert reads == []
+
+
+def test_from_xarray_preserves_legitimate_file_backed_and_in_memory_time_coords(
+    tmp_io_dir: Path,
+) -> None:
+    """Legitimate file-backed datetime64/timedelta64/cftime and in-memory object time coords still load."""
+    import netCDF4
+
+    xr = pytest.importorskip("xarray")
+    cftime = pytest.importorskip("cftime")
+
+    # 1. File-backed NetCDF4 numeric datetime64 (non-dimension time) and cftime (360_day valid_time)
+    nc_path = tmp_io_dir / "legit_file_backed_times.nc"
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as nc:
+        nc.createDimension("step", 3)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+
+        v_time = nc.createVariable("time", "f8", ("step",))
+        v_time.units = "hours since 2000-01-01 00:00:00"
+        v_time[:] = [0.0, 6.0, 12.0]
+
+        v_vt = nc.createVariable("valid_time", "i8", ("step",))
+        v_vt.units = "hours since 2000-01-01 00:00:00"
+        v_vt.calendar = "360_day"
+        v_vt.standard_name = "time"
+        v_vt[:] = [0, 6, 12]
+
+        v_ps = nc.createVariable("ps", "f8", ("step", "lat", "lon"))
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = 1.0
+
+    with xr.open_dataset(nc_path) as raw_ds:
+        ds = raw_ds.set_coords("time")
+        assert not ds.coords["time"].variable._in_memory
+        assert not ds.coords["valid_time"].variable._in_memory
+        out = from_xarray(ds, max_bytes=65536)
+
+    assert out["time"] is not None
+    assert np.issubdtype(out["time"].dtype, np.datetime64)
+    assert len(out["time"]) == 3
+    assert out["time_coords"]["valid_time"]["kind"] == "cftime"
+    assert len(out["time_coords"]["valid_time"]["values"]) == 3
+
+    # 2. In-memory cftime primary time + auxiliary valid_time
+    cf_vals = np.array(
+        [
+            cftime.DatetimeNoLeap(2000, 1, 1, 0),
+            cftime.DatetimeNoLeap(2000, 1, 2, 0),
+        ],
+        dtype=object,
+    )
+    ds_cf = xr.Dataset(
+        data_vars={
+            "ps": (("time", "lat", "lon"), np.ones((2, 2, 2)), {"coordinates": "valid_time"})
+        },
+        coords={
+            "time": ("time", cf_vals),
+            "valid_time": ("time", cf_vals, {"standard_name": "time"}),
+        },
+    )
+    out_cf = from_xarray(ds_cf, max_bytes=65536)
+    assert out_cf["time"] is not None
+    assert len(out_cf["time"]) == 2
+    assert out_cf["time_coords"]["valid_time"]["kind"] == "cftime"
+
+    # 3. In-memory non-cftime object array is still safely filtered by hasattr(v, "calendar")
+    ds_obj = xr.Dataset(
+        data_vars={
+            "ps": (("step", "lat", "lon"), np.ones((2, 2, 2)), {"coordinates": "valid_time"})
+        },
+        coords={
+            "time": ("step", np.array(["label0", "label1"], dtype=object)),
+            "valid_time": (
+                "step",
+                np.array(["label0", "label1"], dtype=object),
+                {"standard_name": "time"},
+            ),
+        },
+    )
+    out_obj = from_xarray(ds_obj, max_bytes=65536)
+    assert out_obj["time"] is None
+    assert out_obj["time_coords"]["valid_time"]["kind"] == "non_numeric"
+    assert out_obj["time_coords"]["valid_time"]["values"] is None

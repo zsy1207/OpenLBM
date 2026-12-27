@@ -165,6 +165,830 @@ void update_basis_tile_4way_impl(const SlabBasis& V, const double* OPENLBM_RESTR
     }
 }
 
+namespace {
+
+#if OPENLBM_SOLVER_AVX2_FMA
+inline double hsum256_pd(__m256d v) noexcept {
+    const __m128d lo = _mm256_castpd256_pd128(v);
+    const __m128d hi = _mm256_extractf128_pd(v, 1);
+    const __m128d s = _mm_add_pd(lo, hi);
+    return _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)));
+}
+#endif
+
+} // namespace
+
+void dot_basis_tile_s_impl(const SlabBasis& V, int count, double* const* W, int s, std::size_t b,
+                           std::size_t len, double* OPENLBM_RESTRICT out) noexcept {
+    if (s <= 0 || count <= 0) return;
+    const std::size_t stride = static_cast<std::size_t>(count);
+#if OPENLBM_SOLVER_AVX2_FMA
+    constexpr std::size_t kSubTile = 64;
+#endif
+
+    if (s == 4) {
+        const double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+        const double* OPENLBM_RESTRICT w1 = std::assume_aligned<kCacheLineBytes>(W[1] + b);
+        const double* OPENLBM_RESTRICT w2 = std::assume_aligned<kCacheLineBytes>(W[2] + b);
+        const double* OPENLBM_RESTRICT w3 = std::assume_aligned<kCacheLineBytes>(W[3] + b);
+        double* OPENLBM_RESTRICT o0 = out;
+        double* OPENLBM_RESTRICT o1 = out + stride;
+        double* OPENLBM_RESTRICT o2 = out + 2 * stride;
+        double* OPENLBM_RESTRICT o3 = out + 3 * stride;
+        int q = 0;
+#if OPENLBM_SOLVER_AVX2_FMA
+        const std::size_t vec_len = len & ~std::size_t{3};
+        for (; q + 4 <= count; q += 4) {
+            const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const double* OPENLBM_RESTRICT v1 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+            const double* OPENLBM_RESTRICT v2 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+            const double* OPENLBM_RESTRICT v3 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+            __m256d a00 = _mm256_setzero_pd(), a01 = _mm256_setzero_pd();
+            __m256d a02 = _mm256_setzero_pd(), a03 = _mm256_setzero_pd();
+            __m256d a10 = _mm256_setzero_pd(), a11 = _mm256_setzero_pd();
+            __m256d a12 = _mm256_setzero_pd(), a13 = _mm256_setzero_pd();
+            __m256d a20 = _mm256_setzero_pd(), a21 = _mm256_setzero_pd();
+            __m256d a22 = _mm256_setzero_pd(), a23 = _mm256_setzero_pd();
+            __m256d a30 = _mm256_setzero_pd(), a31 = _mm256_setzero_pd();
+            __m256d a32 = _mm256_setzero_pd(), a33 = _mm256_setzero_pd();
+            for (std::size_t t0 = 0; t0 < vec_len; t0 += kSubTile) {
+                const std::size_t tend = std::min(vec_len, t0 + kSubTile);
+                for (std::size_t t = t0; t < tend; t += 4) {
+                    const __m256d xw0 = _mm256_loadu_pd(w0 + t);
+                    const __m256d xw1 = _mm256_loadu_pd(w1 + t);
+                    const __m256d xv0 = _mm256_loadu_pd(v0 + t);
+                    const __m256d xv1 = _mm256_loadu_pd(v1 + t);
+                    const __m256d xv2 = _mm256_loadu_pd(v2 + t);
+                    const __m256d xv3 = _mm256_loadu_pd(v3 + t);
+                    a00 = _mm256_fmadd_pd(xv0, xw0, a00);
+                    a01 = _mm256_fmadd_pd(xv1, xw0, a01);
+                    a02 = _mm256_fmadd_pd(xv2, xw0, a02);
+                    a03 = _mm256_fmadd_pd(xv3, xw0, a03);
+                    a10 = _mm256_fmadd_pd(xv0, xw1, a10);
+                    a11 = _mm256_fmadd_pd(xv1, xw1, a11);
+                    a12 = _mm256_fmadd_pd(xv2, xw1, a12);
+                    a13 = _mm256_fmadd_pd(xv3, xw1, a13);
+                }
+                for (std::size_t t = t0; t < tend; t += 4) {
+                    const __m256d xw2 = _mm256_loadu_pd(w2 + t);
+                    const __m256d xw3 = _mm256_loadu_pd(w3 + t);
+                    const __m256d xv0 = _mm256_loadu_pd(v0 + t);
+                    const __m256d xv1 = _mm256_loadu_pd(v1 + t);
+                    const __m256d xv2 = _mm256_loadu_pd(v2 + t);
+                    const __m256d xv3 = _mm256_loadu_pd(v3 + t);
+                    a20 = _mm256_fmadd_pd(xv0, xw2, a20);
+                    a21 = _mm256_fmadd_pd(xv1, xw2, a21);
+                    a22 = _mm256_fmadd_pd(xv2, xw2, a22);
+                    a23 = _mm256_fmadd_pd(xv3, xw2, a23);
+                    a30 = _mm256_fmadd_pd(xv0, xw3, a30);
+                    a31 = _mm256_fmadd_pd(xv1, xw3, a31);
+                    a32 = _mm256_fmadd_pd(xv2, xw3, a32);
+                    a33 = _mm256_fmadd_pd(xv3, xw3, a33);
+                }
+            }
+            double s00 = hsum256_pd(a00), s01 = hsum256_pd(a01);
+            double s02 = hsum256_pd(a02), s03 = hsum256_pd(a03);
+            double s10 = hsum256_pd(a10), s11 = hsum256_pd(a11);
+            double s12 = hsum256_pd(a12), s13 = hsum256_pd(a13);
+            double s20 = hsum256_pd(a20), s21 = hsum256_pd(a21);
+            double s22 = hsum256_pd(a22), s23 = hsum256_pd(a23);
+            double s30 = hsum256_pd(a30), s31 = hsum256_pd(a31);
+            double s32 = hsum256_pd(a32), s33 = hsum256_pd(a33);
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double wt0 = w0[t], wt1 = w1[t], wt2 = w2[t], wt3 = w3[t];
+                const double vd0 = v0[t], vd1 = v1[t], vd2 = v2[t], vd3 = v3[t];
+                s00 += vd0 * wt0;
+                s01 += vd1 * wt0;
+                s02 += vd2 * wt0;
+                s03 += vd3 * wt0;
+                s10 += vd0 * wt1;
+                s11 += vd1 * wt1;
+                s12 += vd2 * wt1;
+                s13 += vd3 * wt1;
+                s20 += vd0 * wt2;
+                s21 += vd1 * wt2;
+                s22 += vd2 * wt2;
+                s23 += vd3 * wt2;
+                s30 += vd0 * wt3;
+                s31 += vd1 * wt3;
+                s32 += vd2 * wt3;
+                s33 += vd3 * wt3;
+            }
+            o0[q] = s00;
+            o0[q + 1] = s01;
+            o0[q + 2] = s02;
+            o0[q + 3] = s03;
+            o1[q] = s10;
+            o1[q + 1] = s11;
+            o1[q + 2] = s12;
+            o1[q + 3] = s13;
+            o2[q] = s20;
+            o2[q + 1] = s21;
+            o2[q + 2] = s22;
+            o2[q + 3] = s23;
+            o3[q] = s30;
+            o3[q + 1] = s31;
+            o3[q + 2] = s32;
+            o3[q + 3] = s33;
+        }
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            __m256d a0 = _mm256_setzero_pd();
+            __m256d a1 = _mm256_setzero_pd();
+            __m256d a2 = _mm256_setzero_pd();
+            __m256d a3 = _mm256_setzero_pd();
+            for (std::size_t t = 0; t < vec_len; t += 4) {
+                const __m256d xv = _mm256_loadu_pd(vq + t);
+                a0 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(w0 + t), a0);
+                a1 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(w1 + t), a1);
+                a2 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(w2 + t), a2);
+                a3 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(w3 + t), a3);
+            }
+            double s0 = hsum256_pd(a0);
+            double s1 = hsum256_pd(a1);
+            double s2 = hsum256_pd(a2);
+            double s3 = hsum256_pd(a3);
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double vd = vq[t];
+                s0 += vd * w0[t];
+                s1 += vd * w1[t];
+                s2 += vd * w2[t];
+                s3 += vd * w3[t];
+            }
+            o0[q] = s0;
+            o1[q] = s1;
+            o2[q] = s2;
+            o3[q] = s3;
+        }
+#else
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1, s2, s3)
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vd = vq[t];
+                s0 += vd * w0[t];
+                s1 += vd * w1[t];
+                s2 += vd * w2[t];
+                s3 += vd * w3[t];
+            }
+            o0[q] = s0;
+            o1[q] = s1;
+            o2[q] = s2;
+            o3[q] = s3;
+        }
+#endif
+        return;
+    }
+
+    if (s == 1) {
+        const double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+        int q = 0;
+#if OPENLBM_SOLVER_AVX2_FMA
+        const std::size_t vec_len = len & ~std::size_t{3};
+        for (; q + 4 <= count; q += 4) {
+            const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const double* OPENLBM_RESTRICT v1 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+            const double* OPENLBM_RESTRICT v2 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+            const double* OPENLBM_RESTRICT v3 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+            __m256d a0 = _mm256_setzero_pd();
+            __m256d a1 = _mm256_setzero_pd();
+            __m256d a2 = _mm256_setzero_pd();
+            __m256d a3 = _mm256_setzero_pd();
+            for (std::size_t t = 0; t < vec_len; t += 4) {
+                const __m256d xw = _mm256_loadu_pd(w0 + t);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(v0 + t), xw, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(v1 + t), xw, a1);
+                a2 = _mm256_fmadd_pd(_mm256_loadu_pd(v2 + t), xw, a2);
+                a3 = _mm256_fmadd_pd(_mm256_loadu_pd(v3 + t), xw, a3);
+            }
+            double s0 = hsum256_pd(a0);
+            double s1 = hsum256_pd(a1);
+            double s2 = hsum256_pd(a2);
+            double s3 = hsum256_pd(a3);
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double wt = w0[t];
+                s0 += v0[t] * wt;
+                s1 += v1[t] * wt;
+                s2 += v2[t] * wt;
+                s3 += v3[t] * wt;
+            }
+            out[q] = s0;
+            out[q + 1] = s1;
+            out[q + 2] = s2;
+            out[q + 3] = s3;
+        }
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            __m256d a0 = _mm256_setzero_pd();
+            for (std::size_t t = 0; t < vec_len; t += 4) {
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(vq + t), _mm256_loadu_pd(w0 + t), a0);
+            }
+            double s0 = hsum256_pd(a0);
+            for (std::size_t t = vec_len; t < len; ++t) {
+                s0 += vq[t] * w0[t];
+            }
+            out[q] = s0;
+        }
+#else
+        for (; q + 4 <= count; q += 4) {
+            const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const double* OPENLBM_RESTRICT v1 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+            const double* OPENLBM_RESTRICT v2 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+            const double* OPENLBM_RESTRICT v3 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1, s2, s3)
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double wt = w0[t];
+                s0 += v0[t] * wt;
+                s1 += v1[t] * wt;
+                s2 += v2[t] * wt;
+                s3 += v3[t] * wt;
+            }
+            out[q] = s0;
+            out[q + 1] = s1;
+            out[q + 2] = s2;
+            out[q + 3] = s3;
+        }
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            double s0 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0)
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                s0 += vq[t] * w0[t];
+            }
+            out[q] = s0;
+        }
+#endif
+        return;
+    }
+
+    if (s == 2) {
+        const double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+        const double* OPENLBM_RESTRICT w1 = std::assume_aligned<kCacheLineBytes>(W[1] + b);
+        double* OPENLBM_RESTRICT o0 = out;
+        double* OPENLBM_RESTRICT o1 = out + stride;
+        int q = 0;
+#if OPENLBM_SOLVER_AVX2_FMA
+        const std::size_t vec_len = len & ~std::size_t{3};
+        for (; q + 4 <= count; q += 4) {
+            const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const double* OPENLBM_RESTRICT v1 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+            const double* OPENLBM_RESTRICT v2 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+            const double* OPENLBM_RESTRICT v3 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+            __m256d a00 = _mm256_setzero_pd(), a01 = _mm256_setzero_pd();
+            __m256d a02 = _mm256_setzero_pd(), a03 = _mm256_setzero_pd();
+            __m256d a10 = _mm256_setzero_pd(), a11 = _mm256_setzero_pd();
+            __m256d a12 = _mm256_setzero_pd(), a13 = _mm256_setzero_pd();
+            for (std::size_t t = 0; t < vec_len; t += 4) {
+                const __m256d xw0 = _mm256_loadu_pd(w0 + t);
+                const __m256d xw1 = _mm256_loadu_pd(w1 + t);
+                const __m256d xv0 = _mm256_loadu_pd(v0 + t);
+                const __m256d xv1 = _mm256_loadu_pd(v1 + t);
+                const __m256d xv2 = _mm256_loadu_pd(v2 + t);
+                const __m256d xv3 = _mm256_loadu_pd(v3 + t);
+                a00 = _mm256_fmadd_pd(xv0, xw0, a00);
+                a01 = _mm256_fmadd_pd(xv1, xw0, a01);
+                a02 = _mm256_fmadd_pd(xv2, xw0, a02);
+                a03 = _mm256_fmadd_pd(xv3, xw0, a03);
+                a10 = _mm256_fmadd_pd(xv0, xw1, a10);
+                a11 = _mm256_fmadd_pd(xv1, xw1, a11);
+                a12 = _mm256_fmadd_pd(xv2, xw1, a12);
+                a13 = _mm256_fmadd_pd(xv3, xw1, a13);
+            }
+            double s00 = hsum256_pd(a00), s01 = hsum256_pd(a01);
+            double s02 = hsum256_pd(a02), s03 = hsum256_pd(a03);
+            double s10 = hsum256_pd(a10), s11 = hsum256_pd(a11);
+            double s12 = hsum256_pd(a12), s13 = hsum256_pd(a13);
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double wt0 = w0[t], wt1 = w1[t];
+                const double vd0 = v0[t], vd1 = v1[t], vd2 = v2[t], vd3 = v3[t];
+                s00 += vd0 * wt0;
+                s01 += vd1 * wt0;
+                s02 += vd2 * wt0;
+                s03 += vd3 * wt0;
+                s10 += vd0 * wt1;
+                s11 += vd1 * wt1;
+                s12 += vd2 * wt1;
+                s13 += vd3 * wt1;
+            }
+            o0[q] = s00;
+            o0[q + 1] = s01;
+            o0[q + 2] = s02;
+            o0[q + 3] = s03;
+            o1[q] = s10;
+            o1[q + 1] = s11;
+            o1[q + 2] = s12;
+            o1[q + 3] = s13;
+        }
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            __m256d a0 = _mm256_setzero_pd();
+            __m256d a1 = _mm256_setzero_pd();
+            for (std::size_t t = 0; t < vec_len; t += 4) {
+                const __m256d xv = _mm256_loadu_pd(vq + t);
+                a0 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(w0 + t), a0);
+                a1 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(w1 + t), a1);
+            }
+            double s0 = hsum256_pd(a0);
+            double s1 = hsum256_pd(a1);
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double vd = vq[t];
+                s0 += vd * w0[t];
+                s1 += vd * w1[t];
+            }
+            o0[q] = s0;
+            o1[q] = s1;
+        }
+#else
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            double s0 = 0.0, s1 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1)
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vd = vq[t];
+                s0 += vd * w0[t];
+                s1 += vd * w1[t];
+            }
+            o0[q] = s0;
+            o1[q] = s1;
+        }
+#endif
+        return;
+    }
+
+    // s == 3
+    {
+        const double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+        const double* OPENLBM_RESTRICT w1 = std::assume_aligned<kCacheLineBytes>(W[1] + b);
+        const double* OPENLBM_RESTRICT w2 = std::assume_aligned<kCacheLineBytes>(W[2] + b);
+        double* OPENLBM_RESTRICT o0 = out;
+        double* OPENLBM_RESTRICT o1 = out + stride;
+        double* OPENLBM_RESTRICT o2 = out + 2 * stride;
+        int q = 0;
+#if OPENLBM_SOLVER_AVX2_FMA
+        const std::size_t vec_len = len & ~std::size_t{3};
+        for (; q + 4 <= count; q += 4) {
+            const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const double* OPENLBM_RESTRICT v1 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+            const double* OPENLBM_RESTRICT v2 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+            const double* OPENLBM_RESTRICT v3 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+            __m256d a00 = _mm256_setzero_pd(), a01 = _mm256_setzero_pd();
+            __m256d a02 = _mm256_setzero_pd(), a03 = _mm256_setzero_pd();
+            __m256d a10 = _mm256_setzero_pd(), a11 = _mm256_setzero_pd();
+            __m256d a12 = _mm256_setzero_pd(), a13 = _mm256_setzero_pd();
+            __m256d a20 = _mm256_setzero_pd(), a21 = _mm256_setzero_pd();
+            __m256d a22 = _mm256_setzero_pd(), a23 = _mm256_setzero_pd();
+            for (std::size_t t0 = 0; t0 < vec_len; t0 += kSubTile) {
+                const std::size_t tend = std::min(vec_len, t0 + kSubTile);
+                for (std::size_t t = t0; t < tend; t += 4) {
+                    const __m256d xw0 = _mm256_loadu_pd(w0 + t);
+                    const __m256d xw1 = _mm256_loadu_pd(w1 + t);
+                    const __m256d xv0 = _mm256_loadu_pd(v0 + t);
+                    const __m256d xv1 = _mm256_loadu_pd(v1 + t);
+                    const __m256d xv2 = _mm256_loadu_pd(v2 + t);
+                    const __m256d xv3 = _mm256_loadu_pd(v3 + t);
+                    a00 = _mm256_fmadd_pd(xv0, xw0, a00);
+                    a01 = _mm256_fmadd_pd(xv1, xw0, a01);
+                    a02 = _mm256_fmadd_pd(xv2, xw0, a02);
+                    a03 = _mm256_fmadd_pd(xv3, xw0, a03);
+                    a10 = _mm256_fmadd_pd(xv0, xw1, a10);
+                    a11 = _mm256_fmadd_pd(xv1, xw1, a11);
+                    a12 = _mm256_fmadd_pd(xv2, xw1, a12);
+                    a13 = _mm256_fmadd_pd(xv3, xw1, a13);
+                }
+                for (std::size_t t = t0; t < tend; t += 4) {
+                    const __m256d xw2 = _mm256_loadu_pd(w2 + t);
+                    a20 = _mm256_fmadd_pd(_mm256_loadu_pd(v0 + t), xw2, a20);
+                    a21 = _mm256_fmadd_pd(_mm256_loadu_pd(v1 + t), xw2, a21);
+                    a22 = _mm256_fmadd_pd(_mm256_loadu_pd(v2 + t), xw2, a22);
+                    a23 = _mm256_fmadd_pd(_mm256_loadu_pd(v3 + t), xw2, a23);
+                }
+            }
+            double s00 = hsum256_pd(a00), s01 = hsum256_pd(a01);
+            double s02 = hsum256_pd(a02), s03 = hsum256_pd(a03);
+            double s10 = hsum256_pd(a10), s11 = hsum256_pd(a11);
+            double s12 = hsum256_pd(a12), s13 = hsum256_pd(a13);
+            double s20 = hsum256_pd(a20), s21 = hsum256_pd(a21);
+            double s22 = hsum256_pd(a22), s23 = hsum256_pd(a23);
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double wt0 = w0[t], wt1 = w1[t], wt2 = w2[t];
+                const double vd0 = v0[t], vd1 = v1[t], vd2 = v2[t], vd3 = v3[t];
+                s00 += vd0 * wt0;
+                s01 += vd1 * wt0;
+                s02 += vd2 * wt0;
+                s03 += vd3 * wt0;
+                s10 += vd0 * wt1;
+                s11 += vd1 * wt1;
+                s12 += vd2 * wt1;
+                s13 += vd3 * wt1;
+                s20 += vd0 * wt2;
+                s21 += vd1 * wt2;
+                s22 += vd2 * wt2;
+                s23 += vd3 * wt2;
+            }
+            o0[q] = s00;
+            o0[q + 1] = s01;
+            o0[q + 2] = s02;
+            o0[q + 3] = s03;
+            o1[q] = s10;
+            o1[q + 1] = s11;
+            o1[q + 2] = s12;
+            o1[q + 3] = s13;
+            o2[q] = s20;
+            o2[q + 1] = s21;
+            o2[q + 2] = s22;
+            o2[q + 3] = s23;
+        }
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            __m256d a0 = _mm256_setzero_pd();
+            __m256d a1 = _mm256_setzero_pd();
+            __m256d a2 = _mm256_setzero_pd();
+            for (std::size_t t = 0; t < vec_len; t += 4) {
+                const __m256d xv = _mm256_loadu_pd(vq + t);
+                a0 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(w0 + t), a0);
+                a1 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(w1 + t), a1);
+                a2 = _mm256_fmadd_pd(xv, _mm256_loadu_pd(w2 + t), a2);
+            }
+            double s0 = hsum256_pd(a0);
+            double s1 = hsum256_pd(a1);
+            double s2 = hsum256_pd(a2);
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double vd = vq[t];
+                s0 += vd * w0[t];
+                s1 += vd * w1[t];
+                s2 += vd * w2[t];
+            }
+            o0[q] = s0;
+            o1[q] = s1;
+            o2[q] = s2;
+        }
+#else
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1, s2)
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vd = vq[t];
+                s0 += vd * w0[t];
+                s1 += vd * w1[t];
+                s2 += vd * w2[t];
+            }
+            o0[q] = s0;
+            o1[q] = s1;
+            o2[q] = s2;
+        }
+#endif
+    }
+}
+
+void update_basis_tile_s_impl(const SlabBasis& V, const double* OPENLBM_RESTRICT C, int count,
+                              double* const* W, int s, std::size_t b, std::size_t len) noexcept {
+    if (s <= 0 || count <= 0) return;
+    const std::size_t stride = static_cast<std::size_t>(count);
+#if OPENLBM_SOLVER_AVX2_FMA
+    constexpr std::size_t kSubTile = 64;
+#endif
+
+    if (s == 4) {
+        double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+        double* OPENLBM_RESTRICT w1 = std::assume_aligned<kCacheLineBytes>(W[1] + b);
+        double* OPENLBM_RESTRICT w2 = std::assume_aligned<kCacheLineBytes>(W[2] + b);
+        double* OPENLBM_RESTRICT w3 = std::assume_aligned<kCacheLineBytes>(W[3] + b);
+        int q = 0;
+#if OPENLBM_SOLVER_AVX2_FMA
+        const std::size_t vec_len = len & ~std::size_t{3};
+        double* ws[4] = {w0, w1, w2, w3};
+        for (; q + 4 <= count; q += 4) {
+            const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const double* OPENLBM_RESTRICT v1 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+            const double* OPENLBM_RESTRICT v2 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+            const double* OPENLBM_RESTRICT v3 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+            const std::size_t qu = static_cast<std::size_t>(q);
+            for (std::size_t t0 = 0; t0 < vec_len; t0 += kSubTile) {
+                const std::size_t tend = std::min(vec_len, t0 + kSubTile);
+                for (int p = 0; p < 4; ++p) {
+                    const double* cp = C + static_cast<std::size_t>(p) * stride + qu;
+                    const __m256d c0 = _mm256_set1_pd(cp[0]);
+                    const __m256d c1 = _mm256_set1_pd(cp[1]);
+                    const __m256d c2 = _mm256_set1_pd(cp[2]);
+                    const __m256d c3 = _mm256_set1_pd(cp[3]);
+                    double* OPENLBM_RESTRICT wp = ws[p];
+                    for (std::size_t t = t0; t < tend; t += 4) {
+                        __m256d xw = _mm256_loadu_pd(wp + t);
+                        xw = _mm256_fnmadd_pd(c0, _mm256_loadu_pd(v0 + t), xw);
+                        xw = _mm256_fnmadd_pd(c1, _mm256_loadu_pd(v1 + t), xw);
+                        xw = _mm256_fnmadd_pd(c2, _mm256_loadu_pd(v2 + t), xw);
+                        xw = _mm256_fnmadd_pd(c3, _mm256_loadu_pd(v3 + t), xw);
+                        _mm256_storeu_pd(wp + t, xw);
+                    }
+                }
+            }
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double vd0 = v0[t], vd1 = v1[t], vd2 = v2[t], vd3 = v3[t];
+                for (int p = 0; p < 4; ++p) {
+                    const double* cp = C + static_cast<std::size_t>(p) * stride + qu;
+                    ws[p][t] = ws[p][t] - cp[0] * vd0 - cp[1] * vd1 - cp[2] * vd2 - cp[3] * vd3;
+                }
+            }
+        }
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const std::size_t qu = static_cast<std::size_t>(q);
+            const double sc0 = C[qu];
+            const double sc1 = C[stride + qu];
+            const double sc2 = C[2 * stride + qu];
+            const double sc3 = C[3 * stride + qu];
+            const __m256d c0 = _mm256_set1_pd(sc0);
+            const __m256d c1 = _mm256_set1_pd(sc1);
+            const __m256d c2 = _mm256_set1_pd(sc2);
+            const __m256d c3 = _mm256_set1_pd(sc3);
+            for (std::size_t t = 0; t < vec_len; t += 4) {
+                const __m256d xv = _mm256_loadu_pd(vq + t);
+                _mm256_storeu_pd(w0 + t, _mm256_fnmadd_pd(c0, xv, _mm256_loadu_pd(w0 + t)));
+                _mm256_storeu_pd(w1 + t, _mm256_fnmadd_pd(c1, xv, _mm256_loadu_pd(w1 + t)));
+                _mm256_storeu_pd(w2 + t, _mm256_fnmadd_pd(c2, xv, _mm256_loadu_pd(w2 + t)));
+                _mm256_storeu_pd(w3 + t, _mm256_fnmadd_pd(c3, xv, _mm256_loadu_pd(w3 + t)));
+            }
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double vd = vq[t];
+                w0[t] -= sc0 * vd;
+                w1[t] -= sc1 * vd;
+                w2[t] -= sc2 * vd;
+                w3[t] -= sc3 * vd;
+            }
+        }
+#else
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const std::size_t qu = static_cast<std::size_t>(q);
+            const double cq0 = C[qu];
+            const double cq1 = C[stride + qu];
+            const double cq2 = C[2 * stride + qu];
+            const double cq3 = C[3 * stride + qu];
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vd = vq[t];
+                w0[t] -= cq0 * vd;
+                w1[t] -= cq1 * vd;
+                w2[t] -= cq2 * vd;
+                w3[t] -= cq3 * vd;
+            }
+        }
+#endif
+        return;
+    }
+
+    if (s == 1) {
+        double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+#if OPENLBM_SOLVER_AVX2_FMA
+        const std::size_t vec_len = len & ~std::size_t{3};
+        int q = 0;
+        for (; q + 4 <= count; q += 4) {
+            const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const double* OPENLBM_RESTRICT v1 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+            const double* OPENLBM_RESTRICT v2 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+            const double* OPENLBM_RESTRICT v3 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+            const double sc0 = C[q];
+            const double sc1 = C[q + 1];
+            const double sc2 = C[q + 2];
+            const double sc3 = C[q + 3];
+            const __m256d c0 = _mm256_set1_pd(sc0);
+            const __m256d c1 = _mm256_set1_pd(sc1);
+            const __m256d c2 = _mm256_set1_pd(sc2);
+            const __m256d c3 = _mm256_set1_pd(sc3);
+            for (std::size_t t = 0; t < vec_len; t += 4) {
+                __m256d xw = _mm256_loadu_pd(w0 + t);
+                xw = _mm256_fnmadd_pd(c0, _mm256_loadu_pd(v0 + t), xw);
+                xw = _mm256_fnmadd_pd(c1, _mm256_loadu_pd(v1 + t), xw);
+                xw = _mm256_fnmadd_pd(c2, _mm256_loadu_pd(v2 + t), xw);
+                xw = _mm256_fnmadd_pd(c3, _mm256_loadu_pd(v3 + t), xw);
+                _mm256_storeu_pd(w0 + t, xw);
+            }
+            for (std::size_t t = vec_len; t < len; ++t) {
+                w0[t] = w0[t] - sc0 * v0[t] - sc1 * v1[t] - sc2 * v2[t] - sc3 * v3[t];
+            }
+        }
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const double sc = C[q];
+            const __m256d cv = _mm256_set1_pd(sc);
+            for (std::size_t t = 0; t < vec_len; t += 4) {
+                _mm256_storeu_pd(
+                    w0 + t, _mm256_fnmadd_pd(cv, _mm256_loadu_pd(vq + t), _mm256_loadu_pd(w0 + t)));
+            }
+            for (std::size_t t = vec_len; t < len; ++t) {
+                w0[t] -= sc * vq[t];
+            }
+        }
+#else
+        update_basis_tile_4way_impl(V, C, count, w0, b, len);
+#endif
+        return;
+    }
+
+    if (s == 2) {
+        double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+        double* OPENLBM_RESTRICT w1 = std::assume_aligned<kCacheLineBytes>(W[1] + b);
+        int q = 0;
+#if OPENLBM_SOLVER_AVX2_FMA
+        const std::size_t vec_len = len & ~std::size_t{3};
+        double* ws[2] = {w0, w1};
+        for (; q + 4 <= count; q += 4) {
+            const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const double* OPENLBM_RESTRICT v1 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+            const double* OPENLBM_RESTRICT v2 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+            const double* OPENLBM_RESTRICT v3 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+            const std::size_t qu = static_cast<std::size_t>(q);
+            for (std::size_t t0 = 0; t0 < vec_len; t0 += kSubTile) {
+                const std::size_t tend = std::min(vec_len, t0 + kSubTile);
+                for (int p = 0; p < 2; ++p) {
+                    const double* cp = C + static_cast<std::size_t>(p) * stride + qu;
+                    const __m256d c0 = _mm256_set1_pd(cp[0]);
+                    const __m256d c1 = _mm256_set1_pd(cp[1]);
+                    const __m256d c2 = _mm256_set1_pd(cp[2]);
+                    const __m256d c3 = _mm256_set1_pd(cp[3]);
+                    double* OPENLBM_RESTRICT wp = ws[p];
+                    for (std::size_t t = t0; t < tend; t += 4) {
+                        __m256d xw = _mm256_loadu_pd(wp + t);
+                        xw = _mm256_fnmadd_pd(c0, _mm256_loadu_pd(v0 + t), xw);
+                        xw = _mm256_fnmadd_pd(c1, _mm256_loadu_pd(v1 + t), xw);
+                        xw = _mm256_fnmadd_pd(c2, _mm256_loadu_pd(v2 + t), xw);
+                        xw = _mm256_fnmadd_pd(c3, _mm256_loadu_pd(v3 + t), xw);
+                        _mm256_storeu_pd(wp + t, xw);
+                    }
+                }
+            }
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double vd0 = v0[t], vd1 = v1[t], vd2 = v2[t], vd3 = v3[t];
+                for (int p = 0; p < 2; ++p) {
+                    const double* cp = C + static_cast<std::size_t>(p) * stride + qu;
+                    ws[p][t] = ws[p][t] - cp[0] * vd0 - cp[1] * vd1 - cp[2] * vd2 - cp[3] * vd3;
+                }
+            }
+        }
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const std::size_t qu = static_cast<std::size_t>(q);
+            const double sc0 = C[qu];
+            const double sc1 = C[stride + qu];
+            const __m256d c0 = _mm256_set1_pd(sc0);
+            const __m256d c1 = _mm256_set1_pd(sc1);
+            for (std::size_t t = 0; t < vec_len; t += 4) {
+                const __m256d xv = _mm256_loadu_pd(vq + t);
+                _mm256_storeu_pd(w0 + t, _mm256_fnmadd_pd(c0, xv, _mm256_loadu_pd(w0 + t)));
+                _mm256_storeu_pd(w1 + t, _mm256_fnmadd_pd(c1, xv, _mm256_loadu_pd(w1 + t)));
+            }
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double vd = vq[t];
+                w0[t] -= sc0 * vd;
+                w1[t] -= sc1 * vd;
+            }
+        }
+#else
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const std::size_t qu = static_cast<std::size_t>(q);
+            const double cq0 = C[qu];
+            const double cq1 = C[stride + qu];
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vd = vq[t];
+                w0[t] -= cq0 * vd;
+                w1[t] -= cq1 * vd;
+            }
+        }
+#endif
+        return;
+    }
+
+    // s == 3
+    {
+        double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+        double* OPENLBM_RESTRICT w1 = std::assume_aligned<kCacheLineBytes>(W[1] + b);
+        double* OPENLBM_RESTRICT w2 = std::assume_aligned<kCacheLineBytes>(W[2] + b);
+        int q = 0;
+#if OPENLBM_SOLVER_AVX2_FMA
+        const std::size_t vec_len = len & ~std::size_t{3};
+        double* ws[3] = {w0, w1, w2};
+        for (; q + 4 <= count; q += 4) {
+            const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const double* OPENLBM_RESTRICT v1 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+            const double* OPENLBM_RESTRICT v2 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+            const double* OPENLBM_RESTRICT v3 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+            const std::size_t qu = static_cast<std::size_t>(q);
+            for (std::size_t t0 = 0; t0 < vec_len; t0 += kSubTile) {
+                const std::size_t tend = std::min(vec_len, t0 + kSubTile);
+                for (int p = 0; p < 3; ++p) {
+                    const double* cp = C + static_cast<std::size_t>(p) * stride + qu;
+                    const __m256d c0 = _mm256_set1_pd(cp[0]);
+                    const __m256d c1 = _mm256_set1_pd(cp[1]);
+                    const __m256d c2 = _mm256_set1_pd(cp[2]);
+                    const __m256d c3 = _mm256_set1_pd(cp[3]);
+                    double* OPENLBM_RESTRICT wp = ws[p];
+                    for (std::size_t t = t0; t < tend; t += 4) {
+                        __m256d xw = _mm256_loadu_pd(wp + t);
+                        xw = _mm256_fnmadd_pd(c0, _mm256_loadu_pd(v0 + t), xw);
+                        xw = _mm256_fnmadd_pd(c1, _mm256_loadu_pd(v1 + t), xw);
+                        xw = _mm256_fnmadd_pd(c2, _mm256_loadu_pd(v2 + t), xw);
+                        xw = _mm256_fnmadd_pd(c3, _mm256_loadu_pd(v3 + t), xw);
+                        _mm256_storeu_pd(wp + t, xw);
+                    }
+                }
+            }
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double vd0 = v0[t], vd1 = v1[t], vd2 = v2[t], vd3 = v3[t];
+                for (int p = 0; p < 3; ++p) {
+                    const double* cp = C + static_cast<std::size_t>(p) * stride + qu;
+                    ws[p][t] = ws[p][t] - cp[0] * vd0 - cp[1] * vd1 - cp[2] * vd2 - cp[3] * vd3;
+                }
+            }
+        }
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const std::size_t qu = static_cast<std::size_t>(q);
+            const double sc0 = C[qu];
+            const double sc1 = C[stride + qu];
+            const double sc2 = C[2 * stride + qu];
+            const __m256d c0 = _mm256_set1_pd(sc0);
+            const __m256d c1 = _mm256_set1_pd(sc1);
+            const __m256d c2 = _mm256_set1_pd(sc2);
+            for (std::size_t t = 0; t < vec_len; t += 4) {
+                const __m256d xv = _mm256_loadu_pd(vq + t);
+                _mm256_storeu_pd(w0 + t, _mm256_fnmadd_pd(c0, xv, _mm256_loadu_pd(w0 + t)));
+                _mm256_storeu_pd(w1 + t, _mm256_fnmadd_pd(c1, xv, _mm256_loadu_pd(w1 + t)));
+                _mm256_storeu_pd(w2 + t, _mm256_fnmadd_pd(c2, xv, _mm256_loadu_pd(w2 + t)));
+            }
+            for (std::size_t t = vec_len; t < len; ++t) {
+                const double vd = vq[t];
+                w0[t] -= sc0 * vd;
+                w1[t] -= sc1 * vd;
+                w2[t] -= sc2 * vd;
+            }
+        }
+#else
+        for (; q < count; ++q) {
+            const double* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const std::size_t qu = static_cast<std::size_t>(q);
+            const double cq0 = C[qu];
+            const double cq1 = C[stride + qu];
+            const double cq2 = C[2 * stride + qu];
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vd = vq[t];
+                w0[t] -= cq0 * vd;
+                w1[t] -= cq1 * vd;
+                w2[t] -= cq2 * vd;
+            }
+        }
+#endif
+    }
+}
+
 void float_basis_combine_tile_impl(const FloatSlabBasis& store, const double* c, int count,
                                    std::size_t b, std::size_t len,
                                    double* OPENLBM_RESTRICT out) noexcept {
@@ -517,47 +1341,302 @@ void store_float_unit_tile_impl(const double* OPENLBM_RESTRICT w, double norm, d
     }
 }
 
-void gcrodr_cross_dot_tile_impl(const double* OPENLBM_RESTRICT vi, const FloatSlabBasis& V_tilde,
+#if OPENLBM_SOLVER_AVX2_FMA
+namespace {
+
+inline double hsum_avx2(__m256d v) noexcept {
+    const __m128d lo = _mm256_castpd256_pd128(v);
+    const __m128d hi = _mm256_extractf128_pd(v, 1);
+    const __m128d sum2 = _mm_add_pd(lo, hi);
+    const __m128d hi64 = _mm_unpackhi_pd(sum2, sum2);
+    return _mm_cvtsd_f64(_mm_add_sd(sum2, hi64));
+}
+
+} // namespace
+#endif
+
+void gcrodr_cross_dot_tile_impl(const SlabBasis& V, int n_v_cols, const FloatSlabBasis& V_tilde,
                                 int k_old, std::size_t b, std::size_t len,
-                                double* OPENLBM_RESTRICT dst_row) noexcept {
-    vi = std::assume_aligned<kCacheLineBytes>(vi);
-    int r = 0;
-    for (; r + 4 <= k_old; r += 4) {
-        const float* OPENLBM_RESTRICT vt0 =
-            std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + b);
-        const float* OPENLBM_RESTRICT vt1 =
-            std::assume_aligned<kCacheLineBytes>(V_tilde.col(r + 1) + b);
-        const float* OPENLBM_RESTRICT vt2 =
-            std::assume_aligned<kCacheLineBytes>(V_tilde.col(r + 2) + b);
-        const float* OPENLBM_RESTRICT vt3 =
-            std::assume_aligned<kCacheLineBytes>(V_tilde.col(r + 3) + b);
-        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                                double* OPENLBM_RESTRICT dst) noexcept {
+    if (n_v_cols <= 0 || k_old <= 0 || len == 0) {
+        return;
+    }
+    const std::size_t ku = static_cast<std::size_t>(k_old);
+#if OPENLBM_SOLVER_AVX2_FMA
+    const std::size_t len4 = len & ~static_cast<std::size_t>(3);
+#endif
+    int i = 0;
+    for (; i + 4 <= n_v_cols; i += 4) {
+        const double* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
+        const double* OPENLBM_RESTRICT v1 = std::assume_aligned<kCacheLineBytes>(V.col(i + 1) + b);
+        const double* OPENLBM_RESTRICT v2 = std::assume_aligned<kCacheLineBytes>(V.col(i + 2) + b);
+        const double* OPENLBM_RESTRICT v3 = std::assume_aligned<kCacheLineBytes>(V.col(i + 3) + b);
+        double* OPENLBM_RESTRICT d0 = dst + static_cast<std::size_t>(i) * ku;
+        double* OPENLBM_RESTRICT d1 = d0 + ku;
+        double* OPENLBM_RESTRICT d2 = d1 + ku;
+        double* OPENLBM_RESTRICT d3 = d2 + ku;
+
+        int r = 0;
+#if OPENLBM_SOLVER_AVX2_FMA
+        // 4x3 register blocking uses 12 accumulators + 3 converted float vectors + 1 double vector
+        // = 16 YMM registers, avoiding stack spills in the inner loop.
+        for (; r + 3 <= k_old; r += 3) {
+            const float* OPENLBM_RESTRICT vt0 =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + b);
+            const float* OPENLBM_RESTRICT vt1 =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r + 1) + b);
+            const float* OPENLBM_RESTRICT vt2 =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r + 2) + b);
+            __m256d a00 = _mm256_setzero_pd(), a01 = _mm256_setzero_pd(), a02 = _mm256_setzero_pd();
+            __m256d a10 = _mm256_setzero_pd(), a11 = _mm256_setzero_pd(), a12 = _mm256_setzero_pd();
+            __m256d a20 = _mm256_setzero_pd(), a21 = _mm256_setzero_pd(), a22 = _mm256_setzero_pd();
+            __m256d a30 = _mm256_setzero_pd(), a31 = _mm256_setzero_pd(), a32 = _mm256_setzero_pd();
+            for (std::size_t t = 0; t < len4; t += 4) {
+                const __m256d f0 = _mm256_cvtps_pd(_mm_load_ps(vt0 + t));
+                const __m256d f1 = _mm256_cvtps_pd(_mm_load_ps(vt1 + t));
+                const __m256d f2 = _mm256_cvtps_pd(_mm_load_ps(vt2 + t));
+
+                const __m256d x0 = _mm256_load_pd(v0 + t);
+                a00 = _mm256_fmadd_pd(x0, f0, a00);
+                a01 = _mm256_fmadd_pd(x0, f1, a01);
+                a02 = _mm256_fmadd_pd(x0, f2, a02);
+
+                const __m256d x1 = _mm256_load_pd(v1 + t);
+                a10 = _mm256_fmadd_pd(x1, f0, a10);
+                a11 = _mm256_fmadd_pd(x1, f1, a11);
+                a12 = _mm256_fmadd_pd(x1, f2, a12);
+
+                const __m256d x2 = _mm256_load_pd(v2 + t);
+                a20 = _mm256_fmadd_pd(x2, f0, a20);
+                a21 = _mm256_fmadd_pd(x2, f1, a21);
+                a22 = _mm256_fmadd_pd(x2, f2, a22);
+
+                const __m256d x3 = _mm256_load_pd(v3 + t);
+                a30 = _mm256_fmadd_pd(x3, f0, a30);
+                a31 = _mm256_fmadd_pd(x3, f1, a31);
+                a32 = _mm256_fmadd_pd(x3, f2, a32);
+            }
+            double s00 = hsum_avx2(a00), s01 = hsum_avx2(a01), s02 = hsum_avx2(a02);
+            double s10 = hsum_avx2(a10), s11 = hsum_avx2(a11), s12 = hsum_avx2(a12);
+            double s20 = hsum_avx2(a20), s21 = hsum_avx2(a21), s22 = hsum_avx2(a22);
+            double s30 = hsum_avx2(a30), s31 = hsum_avx2(a31), s32 = hsum_avx2(a32);
+            for (std::size_t t = len4; t < len; ++t) {
+                const double f0 = static_cast<double>(vt0[t]);
+                const double f1 = static_cast<double>(vt1[t]);
+                const double f2 = static_cast<double>(vt2[t]);
+                const double x0 = v0[t];
+                const double x1 = v1[t];
+                const double x2 = v2[t];
+                const double x3 = v3[t];
+                s00 += x0 * f0;
+                s01 += x0 * f1;
+                s02 += x0 * f2;
+                s10 += x1 * f0;
+                s11 += x1 * f1;
+                s12 += x1 * f2;
+                s20 += x2 * f0;
+                s21 += x2 * f1;
+                s22 += x2 * f2;
+                s30 += x3 * f0;
+                s31 += x3 * f1;
+                s32 += x3 * f2;
+            }
+            const std::size_t ru = static_cast<std::size_t>(r);
+            d0[ru] += s00;
+            d0[ru + 1] += s01;
+            d0[ru + 2] += s02;
+            d1[ru] += s10;
+            d1[ru + 1] += s11;
+            d1[ru + 2] += s12;
+            d2[ru] += s20;
+            d2[ru + 1] += s21;
+            d2[ru + 2] += s22;
+            d3[ru] += s30;
+            d3[ru + 1] += s31;
+            d3[ru + 2] += s32;
+        }
+        if (r + 2 <= k_old) {
+            const float* OPENLBM_RESTRICT vt0 =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + b);
+            const float* OPENLBM_RESTRICT vt1 =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r + 1) + b);
+            __m256d a00 = _mm256_setzero_pd(), a01 = _mm256_setzero_pd();
+            __m256d a10 = _mm256_setzero_pd(), a11 = _mm256_setzero_pd();
+            __m256d a20 = _mm256_setzero_pd(), a21 = _mm256_setzero_pd();
+            __m256d a30 = _mm256_setzero_pd(), a31 = _mm256_setzero_pd();
+            for (std::size_t t = 0; t < len4; t += 4) {
+                const __m256d f0 = _mm256_cvtps_pd(_mm_load_ps(vt0 + t));
+                const __m256d f1 = _mm256_cvtps_pd(_mm_load_ps(vt1 + t));
+                const __m256d x0 = _mm256_load_pd(v0 + t);
+                a00 = _mm256_fmadd_pd(x0, f0, a00);
+                a01 = _mm256_fmadd_pd(x0, f1, a01);
+                const __m256d x1 = _mm256_load_pd(v1 + t);
+                a10 = _mm256_fmadd_pd(x1, f0, a10);
+                a11 = _mm256_fmadd_pd(x1, f1, a11);
+                const __m256d x2 = _mm256_load_pd(v2 + t);
+                a20 = _mm256_fmadd_pd(x2, f0, a20);
+                a21 = _mm256_fmadd_pd(x2, f1, a21);
+                const __m256d x3 = _mm256_load_pd(v3 + t);
+                a30 = _mm256_fmadd_pd(x3, f0, a30);
+                a31 = _mm256_fmadd_pd(x3, f1, a31);
+            }
+            double s00 = hsum_avx2(a00), s01 = hsum_avx2(a01);
+            double s10 = hsum_avx2(a10), s11 = hsum_avx2(a11);
+            double s20 = hsum_avx2(a20), s21 = hsum_avx2(a21);
+            double s30 = hsum_avx2(a30), s31 = hsum_avx2(a31);
+            for (std::size_t t = len4; t < len; ++t) {
+                const double f0 = static_cast<double>(vt0[t]);
+                const double f1 = static_cast<double>(vt1[t]);
+                s00 += v0[t] * f0;
+                s01 += v0[t] * f1;
+                s10 += v1[t] * f0;
+                s11 += v1[t] * f1;
+                s20 += v2[t] * f0;
+                s21 += v2[t] * f1;
+                s30 += v3[t] * f0;
+                s31 += v3[t] * f1;
+            }
+            const std::size_t ru = static_cast<std::size_t>(r);
+            d0[ru] += s00;
+            d0[ru + 1] += s01;
+            d1[ru] += s10;
+            d1[ru + 1] += s11;
+            d2[ru] += s20;
+            d2[ru + 1] += s21;
+            d3[ru] += s30;
+            d3[ru + 1] += s31;
+            r += 2;
+        }
+        if (r < k_old) {
+            const float* OPENLBM_RESTRICT vtr =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + b);
+            __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+            __m256d a2 = _mm256_setzero_pd(), a3 = _mm256_setzero_pd();
+            for (std::size_t t = 0; t < len4; t += 4) {
+                const __m256d fr = _mm256_cvtps_pd(_mm_load_ps(vtr + t));
+                a0 = _mm256_fmadd_pd(_mm256_load_pd(v0 + t), fr, a0);
+                a1 = _mm256_fmadd_pd(_mm256_load_pd(v1 + t), fr, a1);
+                a2 = _mm256_fmadd_pd(_mm256_load_pd(v2 + t), fr, a2);
+                a3 = _mm256_fmadd_pd(_mm256_load_pd(v3 + t), fr, a3);
+            }
+            double s0 = hsum_avx2(a0), s1 = hsum_avx2(a1);
+            double s2 = hsum_avx2(a2), s3 = hsum_avx2(a3);
+            for (std::size_t t = len4; t < len; ++t) {
+                const double fr = static_cast<double>(vtr[t]);
+                s0 += v0[t] * fr;
+                s1 += v1[t] * fr;
+                s2 += v2[t] * fr;
+                s3 += v3[t] * fr;
+            }
+            const std::size_t ru = static_cast<std::size_t>(r);
+            d0[ru] += s0;
+            d1[ru] += s1;
+            d2[ru] += s2;
+            d3[ru] += s3;
+        }
+#else
+        for (; r + 2 <= k_old; r += 2) {
+            const float* OPENLBM_RESTRICT vt0 =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + b);
+            const float* OPENLBM_RESTRICT vt1 =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r + 1) + b);
+            double s00 = 0.0, s01 = 0.0;
+            double s10 = 0.0, s11 = 0.0;
+            double s20 = 0.0, s21 = 0.0;
+            double s30 = 0.0, s31 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s00, s01, s10, s11, s20, s21, s30, s31)
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double f0 = static_cast<double>(vt0[t]);
+                const double f1 = static_cast<double>(vt1[t]);
+                const double x0 = v0[t];
+                const double x1 = v1[t];
+                const double x2 = v2[t];
+                const double x3 = v3[t];
+                s00 += x0 * f0;
+                s01 += x0 * f1;
+                s10 += x1 * f0;
+                s11 += x1 * f1;
+                s20 += x2 * f0;
+                s21 += x2 * f1;
+                s30 += x3 * f0;
+                s31 += x3 * f1;
+            }
+            const std::size_t ru = static_cast<std::size_t>(r);
+            d0[ru] += s00;
+            d0[ru + 1] += s01;
+            d1[ru] += s10;
+            d1[ru + 1] += s11;
+            d2[ru] += s20;
+            d2[ru + 1] += s21;
+            d3[ru] += s30;
+            d3[ru + 1] += s31;
+        }
+        for (; r < k_old; ++r) {
+            const float* OPENLBM_RESTRICT vtr =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + b);
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
 #if defined(_OPENMP) && !defined(_MSC_VER)
 #pragma omp simd reduction(+ : s0, s1, s2, s3)
 #endif
-        for (std::size_t t = 0; t < len; ++t) {
-            const double vit = vi[t];
-            s0 += vit * static_cast<double>(vt0[t]);
-            s1 += vit * static_cast<double>(vt1[t]);
-            s2 += vit * static_cast<double>(vt2[t]);
-            s3 += vit * static_cast<double>(vt3[t]);
+            for (std::size_t t = 0; t < len; ++t) {
+                const double fr = static_cast<double>(vtr[t]);
+                s0 += v0[t] * fr;
+                s1 += v1[t] * fr;
+                s2 += v2[t] * fr;
+                s3 += v3[t] * fr;
+            }
+            const std::size_t ru = static_cast<std::size_t>(r);
+            d0[ru] += s0;
+            d1[ru] += s1;
+            d2[ru] += s2;
+            d3[ru] += s3;
         }
-        dst_row[static_cast<std::size_t>(r)] = s0;
-        dst_row[static_cast<std::size_t>(r + 1)] = s1;
-        dst_row[static_cast<std::size_t>(r + 2)] = s2;
-        dst_row[static_cast<std::size_t>(r + 3)] = s3;
+#endif
     }
-    for (; r < k_old; ++r) {
-        const float* OPENLBM_RESTRICT vtr =
-            std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + b);
-        double s = 0.0;
+    for (; i < n_v_cols; ++i) {
+        const double* OPENLBM_RESTRICT vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + b);
+        double* OPENLBM_RESTRICT di = dst + static_cast<std::size_t>(i) * ku;
+        int r = 0;
+        for (; r + 4 <= k_old; r += 4) {
+            const float* OPENLBM_RESTRICT vt0 =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + b);
+            const float* OPENLBM_RESTRICT vt1 =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r + 1) + b);
+            const float* OPENLBM_RESTRICT vt2 =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r + 2) + b);
+            const float* OPENLBM_RESTRICT vt3 =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r + 3) + b);
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1, s2, s3)
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vit = vi[t];
+                s0 += vit * static_cast<double>(vt0[t]);
+                s1 += vit * static_cast<double>(vt1[t]);
+                s2 += vit * static_cast<double>(vt2[t]);
+                s3 += vit * static_cast<double>(vt3[t]);
+            }
+            const std::size_t ru = static_cast<std::size_t>(r);
+            di[ru] += s0;
+            di[ru + 1] += s1;
+            di[ru + 2] += s2;
+            di[ru + 3] += s3;
+        }
+        for (; r < k_old; ++r) {
+            const float* OPENLBM_RESTRICT vtr =
+                std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + b);
+            double s = 0.0;
 #if defined(_OPENMP) && !defined(_MSC_VER)
 #pragma omp simd reduction(+ : s)
 #endif
-        for (std::size_t t = 0; t < len; ++t) {
-            s += vi[t] * static_cast<double>(vtr[t]);
+            for (std::size_t t = 0; t < len; ++t) {
+                s += vi[t] * static_cast<double>(vtr[t]);
+            }
+            di[static_cast<std::size_t>(r)] += s;
         }
-        dst_row[static_cast<std::size_t>(r)] = s;
     }
 }
 
