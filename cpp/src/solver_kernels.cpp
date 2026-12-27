@@ -11,6 +11,13 @@
 #include <cstddef>
 #include <memory>
 
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#include <immintrin.h>
+#define OPENLBM_SOLVER_AVX2_FMA 1
+#else
+#define OPENLBM_SOLVER_AVX2_FMA 0
+#endif
+
 namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE {
 
 using detail::FloatSlabBasis;
@@ -228,21 +235,359 @@ void gcrodr_cross_dot_tile_impl(const double* OPENLBM_RESTRICT vi, const FloatSl
 
 namespace {
 
-template <std::size_t FixedSubLen>
-inline void gcrodr_update_recycled_subtile(
+constexpr std::size_t kPanelRows = 8;
+
+inline void pack_double_basis_tile(const SlabBasis& src, int ncols, std::size_t b, std::size_t len,
+                                   double* OPENLBM_RESTRICT pack_buf) noexcept {
+    const std::size_t ncols_u = static_cast<std::size_t>(ncols);
+    for (int i = 0; i < ncols; ++i) {
+        const double* OPENLBM_RESTRICT col = std::assume_aligned<kCacheLineBytes>(src.col(i) + b);
+        const std::size_t col_off = static_cast<std::size_t>(i) * kPanelRows;
+        std::size_t t0 = 0;
+        for (; t0 + kPanelRows <= len; t0 += kPanelRows) {
+            double* OPENLBM_RESTRICT dst = pack_buf + t0 * ncols_u + col_off;
+#if OPENLBM_SOLVER_AVX2_FMA
+            const __m256d v0 = _mm256_load_pd(col + t0);
+            const __m256d v1 = _mm256_load_pd(col + t0 + 4);
+            _mm256_storeu_pd(dst, v0);
+            _mm256_storeu_pd(dst + 4, v1);
+#else
+            for (std::size_t k = 0; k < kPanelRows; ++k) {
+                dst[k] = col[t0 + k];
+            }
+#endif
+        }
+        if (t0 < len) {
+            const std::size_t rem = len - t0;
+            double* OPENLBM_RESTRICT dst = pack_buf + t0 * ncols_u + col_off;
+            for (std::size_t k = 0; k < rem; ++k) {
+                dst[k] = col[t0 + k];
+            }
+            for (std::size_t k = rem; k < kPanelRows; ++k) {
+                dst[k] = 0.0;
+            }
+        }
+    }
+}
+
+inline void pack_float_basis_tile(const FloatSlabBasis& src, int ncols, std::size_t b,
+                                  std::size_t len, double* OPENLBM_RESTRICT pack_buf) noexcept {
+    const std::size_t ncols_u = static_cast<std::size_t>(ncols);
+    for (int i = 0; i < ncols; ++i) {
+        const float* OPENLBM_RESTRICT col = std::assume_aligned<kCacheLineBytes>(src.col(i) + b);
+        const std::size_t col_off = static_cast<std::size_t>(i) * kPanelRows;
+        std::size_t t0 = 0;
+        for (; t0 + kPanelRows <= len; t0 += kPanelRows) {
+            double* OPENLBM_RESTRICT dst = pack_buf + t0 * ncols_u + col_off;
+#if OPENLBM_SOLVER_AVX2_FMA
+            const __m128 f0 = _mm_load_ps(col + t0);
+            const __m128 f1 = _mm_load_ps(col + t0 + 4);
+            _mm256_storeu_pd(dst, _mm256_cvtps_pd(f0));
+            _mm256_storeu_pd(dst + 4, _mm256_cvtps_pd(f1));
+#else
+            for (std::size_t k = 0; k < kPanelRows; ++k) {
+                dst[k] = static_cast<double>(col[t0 + k]);
+            }
+#endif
+        }
+        if (t0 < len) {
+            const std::size_t rem = len - t0;
+            double* OPENLBM_RESTRICT dst = pack_buf + t0 * ncols_u + col_off;
+            for (std::size_t k = 0; k < rem; ++k) {
+                dst[k] = static_cast<double>(col[t0 + k]);
+            }
+            for (std::size_t k = rem; k < kPanelRows; ++k) {
+                dst[k] = 0.0;
+            }
+        }
+    }
+}
+
+template <bool Accumulate>
+inline void gemm_packed_8x4(const double* OPENLBM_RESTRICT pack_buf, int pack_ncols, int i_start,
+                            int i_end, const double* OPENLBM_RESTRICT B, std::size_t b_stride,
+                            int k_new, std::size_t len,
+                            double* OPENLBM_RESTRICT out_tile) noexcept {
+    const std::size_t pack_ncols_u = static_cast<std::size_t>(pack_ncols);
+
+    for (std::size_t t0 = 0; t0 < len; t0 += kPanelRows) {
+        const double* OPENLBM_RESTRICT panel = pack_buf + t0 * pack_ncols_u;
+        const bool full_panel = (t0 + kPanelRows <= len);
+        const std::size_t rem = full_panel ? kPanelRows : (len - t0);
+
+        int r = 0;
+        for (; r + 4 <= k_new; r += 4) {
+            double* OPENLBM_RESTRICT c0 = out_tile + static_cast<std::size_t>(r) * len + t0;
+            double* OPENLBM_RESTRICT c1 = c0 + len;
+            double* OPENLBM_RESTRICT c2 = c1 + len;
+            double* OPENLBM_RESTRICT c3 = c2 + len;
+#if OPENLBM_SOLVER_AVX2_FMA
+            if (full_panel) {
+                __m256d a0_lo, a0_hi, a1_lo, a1_hi, a2_lo, a2_hi, a3_lo, a3_hi;
+                if constexpr (Accumulate) {
+                    a0_lo = _mm256_loadu_pd(c0);
+                    a0_hi = _mm256_loadu_pd(c0 + 4);
+                    a1_lo = _mm256_loadu_pd(c1);
+                    a1_hi = _mm256_loadu_pd(c1 + 4);
+                    a2_lo = _mm256_loadu_pd(c2);
+                    a2_hi = _mm256_loadu_pd(c2 + 4);
+                    a3_lo = _mm256_loadu_pd(c3);
+                    a3_hi = _mm256_loadu_pd(c3 + 4);
+                } else {
+                    a0_lo = _mm256_setzero_pd();
+                    a0_hi = _mm256_setzero_pd();
+                    a1_lo = _mm256_setzero_pd();
+                    a1_hi = _mm256_setzero_pd();
+                    a2_lo = _mm256_setzero_pd();
+                    a2_hi = _mm256_setzero_pd();
+                    a3_lo = _mm256_setzero_pd();
+                    a3_hi = _mm256_setzero_pd();
+                }
+                for (int i = i_start; i < i_end; ++i) {
+                    const double* a_ptr = panel + static_cast<std::size_t>(i) * kPanelRows;
+                    const double* b_row =
+                        B + static_cast<std::size_t>(i) * b_stride + static_cast<std::size_t>(r);
+                    const __m256d p_lo = _mm256_loadu_pd(a_ptr);
+                    const __m256d p_hi = _mm256_loadu_pd(a_ptr + 4);
+                    const __m256d b0 = _mm256_broadcast_sd(b_row);
+                    const __m256d b1 = _mm256_broadcast_sd(b_row + 1);
+                    const __m256d b2 = _mm256_broadcast_sd(b_row + 2);
+                    const __m256d b3 = _mm256_broadcast_sd(b_row + 3);
+                    a0_lo = _mm256_fmadd_pd(p_lo, b0, a0_lo);
+                    a0_hi = _mm256_fmadd_pd(p_hi, b0, a0_hi);
+                    a1_lo = _mm256_fmadd_pd(p_lo, b1, a1_lo);
+                    a1_hi = _mm256_fmadd_pd(p_hi, b1, a1_hi);
+                    a2_lo = _mm256_fmadd_pd(p_lo, b2, a2_lo);
+                    a2_hi = _mm256_fmadd_pd(p_hi, b2, a2_hi);
+                    a3_lo = _mm256_fmadd_pd(p_lo, b3, a3_lo);
+                    a3_hi = _mm256_fmadd_pd(p_hi, b3, a3_hi);
+                }
+                _mm256_storeu_pd(c0, a0_lo);
+                _mm256_storeu_pd(c0 + 4, a0_hi);
+                _mm256_storeu_pd(c1, a1_lo);
+                _mm256_storeu_pd(c1 + 4, a1_hi);
+                _mm256_storeu_pd(c2, a2_lo);
+                _mm256_storeu_pd(c2 + 4, a2_hi);
+                _mm256_storeu_pd(c3, a3_lo);
+                _mm256_storeu_pd(c3 + 4, a3_hi);
+            } else {
+                alignas(32) double tmp[4][kPanelRows] = {};
+                if constexpr (Accumulate) {
+                    for (std::size_t k = 0; k < rem; ++k) {
+                        tmp[0][k] = c0[k];
+                        tmp[1][k] = c1[k];
+                        tmp[2][k] = c2[k];
+                        tmp[3][k] = c3[k];
+                    }
+                }
+                __m256d a0_lo = _mm256_load_pd(tmp[0]);
+                __m256d a0_hi = _mm256_load_pd(tmp[0] + 4);
+                __m256d a1_lo = _mm256_load_pd(tmp[1]);
+                __m256d a1_hi = _mm256_load_pd(tmp[1] + 4);
+                __m256d a2_lo = _mm256_load_pd(tmp[2]);
+                __m256d a2_hi = _mm256_load_pd(tmp[2] + 4);
+                __m256d a3_lo = _mm256_load_pd(tmp[3]);
+                __m256d a3_hi = _mm256_load_pd(tmp[3] + 4);
+                for (int i = i_start; i < i_end; ++i) {
+                    const double* a_ptr = panel + static_cast<std::size_t>(i) * kPanelRows;
+                    const double* b_row =
+                        B + static_cast<std::size_t>(i) * b_stride + static_cast<std::size_t>(r);
+                    const __m256d p_lo = _mm256_loadu_pd(a_ptr);
+                    const __m256d p_hi = _mm256_loadu_pd(a_ptr + 4);
+                    const __m256d b0 = _mm256_broadcast_sd(b_row);
+                    const __m256d b1 = _mm256_broadcast_sd(b_row + 1);
+                    const __m256d b2 = _mm256_broadcast_sd(b_row + 2);
+                    const __m256d b3 = _mm256_broadcast_sd(b_row + 3);
+                    a0_lo = _mm256_fmadd_pd(p_lo, b0, a0_lo);
+                    a0_hi = _mm256_fmadd_pd(p_hi, b0, a0_hi);
+                    a1_lo = _mm256_fmadd_pd(p_lo, b1, a1_lo);
+                    a1_hi = _mm256_fmadd_pd(p_hi, b1, a1_hi);
+                    a2_lo = _mm256_fmadd_pd(p_lo, b2, a2_lo);
+                    a2_hi = _mm256_fmadd_pd(p_hi, b2, a2_hi);
+                    a3_lo = _mm256_fmadd_pd(p_lo, b3, a3_lo);
+                    a3_hi = _mm256_fmadd_pd(p_hi, b3, a3_hi);
+                }
+                _mm256_store_pd(tmp[0], a0_lo);
+                _mm256_store_pd(tmp[0] + 4, a0_hi);
+                _mm256_store_pd(tmp[1], a1_lo);
+                _mm256_store_pd(tmp[1] + 4, a1_hi);
+                _mm256_store_pd(tmp[2], a2_lo);
+                _mm256_store_pd(tmp[2] + 4, a2_hi);
+                _mm256_store_pd(tmp[3], a3_lo);
+                _mm256_store_pd(tmp[3] + 4, a3_hi);
+                for (std::size_t k = 0; k < rem; ++k) {
+                    c0[k] = tmp[0][k];
+                    c1[k] = tmp[1][k];
+                    c2[k] = tmp[2][k];
+                    c3[k] = tmp[3][k];
+                }
+            }
+#else
+            double acc0[kPanelRows] = {};
+            double acc1[kPanelRows] = {};
+            double acc2[kPanelRows] = {};
+            double acc3[kPanelRows] = {};
+            if constexpr (Accumulate) {
+                for (std::size_t k = 0; k < rem; ++k) {
+                    acc0[k] = c0[k];
+                    acc1[k] = c1[k];
+                    acc2[k] = c2[k];
+                    acc3[k] = c3[k];
+                }
+            }
+            for (int i = i_start; i < i_end; ++i) {
+                const double* a_ptr = panel + static_cast<std::size_t>(i) * kPanelRows;
+                const double* b_row =
+                    B + static_cast<std::size_t>(i) * b_stride + static_cast<std::size_t>(r);
+                const double b0 = b_row[0];
+                const double b1 = b_row[1];
+                const double b2 = b_row[2];
+                const double b3 = b_row[3];
+                for (std::size_t k = 0; k < kPanelRows; ++k) {
+                    const double ak = a_ptr[k];
+                    acc0[k] += ak * b0;
+                    acc1[k] += ak * b1;
+                    acc2[k] += ak * b2;
+                    acc3[k] += ak * b3;
+                }
+            }
+            for (std::size_t k = 0; k < rem; ++k) {
+                c0[k] = acc0[k];
+                c1[k] = acc1[k];
+                c2[k] = acc2[k];
+                c3[k] = acc3[k];
+            }
+#endif
+        }
+
+        for (; r < k_new; ++r) {
+            double* OPENLBM_RESTRICT cr = out_tile + static_cast<std::size_t>(r) * len + t0;
+#if OPENLBM_SOLVER_AVX2_FMA
+            if (full_panel) {
+                __m256d a_lo = Accumulate ? _mm256_loadu_pd(cr) : _mm256_setzero_pd();
+                __m256d a_hi = Accumulate ? _mm256_loadu_pd(cr + 4) : _mm256_setzero_pd();
+                for (int i = i_start; i < i_end; ++i) {
+                    const double* a_ptr = panel + static_cast<std::size_t>(i) * kPanelRows;
+                    const double* b_ptr =
+                        B + static_cast<std::size_t>(i) * b_stride + static_cast<std::size_t>(r);
+                    const __m256d p_lo = _mm256_loadu_pd(a_ptr);
+                    const __m256d p_hi = _mm256_loadu_pd(a_ptr + 4);
+                    const __m256d br = _mm256_broadcast_sd(b_ptr);
+                    a_lo = _mm256_fmadd_pd(p_lo, br, a_lo);
+                    a_hi = _mm256_fmadd_pd(p_hi, br, a_hi);
+                }
+                _mm256_storeu_pd(cr, a_lo);
+                _mm256_storeu_pd(cr + 4, a_hi);
+            } else {
+                alignas(32) double tmp[kPanelRows] = {};
+                if constexpr (Accumulate) {
+                    for (std::size_t k = 0; k < rem; ++k) {
+                        tmp[k] = cr[k];
+                    }
+                }
+                __m256d a_lo = _mm256_load_pd(tmp);
+                __m256d a_hi = _mm256_load_pd(tmp + 4);
+                for (int i = i_start; i < i_end; ++i) {
+                    const double* a_ptr = panel + static_cast<std::size_t>(i) * kPanelRows;
+                    const double* b_ptr =
+                        B + static_cast<std::size_t>(i) * b_stride + static_cast<std::size_t>(r);
+                    const __m256d p_lo = _mm256_loadu_pd(a_ptr);
+                    const __m256d p_hi = _mm256_loadu_pd(a_ptr + 4);
+                    const __m256d br = _mm256_broadcast_sd(b_ptr);
+                    a_lo = _mm256_fmadd_pd(p_lo, br, a_lo);
+                    a_hi = _mm256_fmadd_pd(p_hi, br, a_hi);
+                }
+                _mm256_store_pd(tmp, a_lo);
+                _mm256_store_pd(tmp + 4, a_hi);
+                for (std::size_t k = 0; k < rem; ++k) {
+                    cr[k] = tmp[k];
+                }
+            }
+#else
+            double acc[kPanelRows] = {};
+            if constexpr (Accumulate) {
+                for (std::size_t k = 0; k < rem; ++k) {
+                    acc[k] = cr[k];
+                }
+            }
+            for (int i = i_start; i < i_end; ++i) {
+                const double* a_ptr = panel + static_cast<std::size_t>(i) * kPanelRows;
+                const double br =
+                    B[static_cast<std::size_t>(i) * b_stride + static_cast<std::size_t>(r)];
+                for (std::size_t k = 0; k < kPanelRows; ++k) {
+                    acc[k] += a_ptr[k] * br;
+                }
+            }
+            for (std::size_t k = 0; k < rem; ++k) {
+                cr[k] = acc[k];
+            }
+#endif
+        }
+    }
+}
+
+inline void gcrodr_update_recycled_subtile_packed(
     SlabBasis& V, FloatSlabBasis& Z, FloatSlabBasis& V_tilde, int k_old, int m, int k_new,
     const double* OPENLBM_RESTRICT Q_C, std::size_t qc_stride, const double* OPENLBM_RESTRICT P_k,
-    std::size_t pk_stride, std::size_t sub_b, std::size_t runtime_sub_len,
+    std::size_t pk_stride, std::size_t sub_b, std::size_t sub_len, double* OPENLBM_RESTRICT c_tile,
+    double* OPENLBM_RESTRICT u_tile, double* OPENLBM_RESTRICT vt_tile,
+    double* OPENLBM_RESTRICT pack_buf) noexcept {
+    // Phase 1: Pack V(0..m) once into contiguous MR=8 micro-panels, then compute
+    //   c_tile  = V(0..m) * Q_C
+    //   vt_tile = V(k_old..m-1) * P_k(k_old..m-1, :)
+    pack_double_basis_tile(V, m + 1, sub_b, sub_len, pack_buf);
+    gemm_packed_8x4<false>(pack_buf, m + 1, 0, m + 1, Q_C, qc_stride, k_new, sub_len, c_tile);
+    gemm_packed_8x4<false>(pack_buf, m + 1, k_old, m, P_k, pk_stride, k_new, sub_len, vt_tile);
+
+    // Phase 2: Pack Z(0..m-1) once (FP32 -> FP64) and compute u_tile = Z(0..m-1) * P_k.
+    if (m > 0) {
+        pack_float_basis_tile(Z, m, sub_b, sub_len, pack_buf);
+        gemm_packed_8x4<false>(pack_buf, m, 0, m, P_k, pk_stride, k_new, sub_len, u_tile);
+    } else {
+        std::fill_n(u_tile, sub_len * static_cast<std::size_t>(k_new), 0.0);
+    }
+
+    // Phase 3: Pack V_tilde(0..k_old-1) once (FP32 -> FP64) and accumulate
+    //   vt_tile += V_tilde(0..k_old-1) * P_k(0..k_old-1, :)
+    if (k_old > 0) {
+        pack_float_basis_tile(V_tilde, k_old, sub_b, sub_len, pack_buf);
+        gemm_packed_8x4<true>(pack_buf, k_old, 0, k_old, P_k, pk_stride, k_new, sub_len, vt_tile);
+    }
+
+    // Phase 4: Write c_tile, u_tile, and vt_tile back once into V, Z, and V_tilde.
+    for (int r = 0; r < k_new; ++r) {
+        const double* OPENLBM_RESTRICT cr = c_tile + static_cast<std::size_t>(r) * sub_len;
+        const double* OPENLBM_RESTRICT ur = u_tile + static_cast<std::size_t>(r) * sub_len;
+        const double* OPENLBM_RESTRICT vtr = vt_tile + static_cast<std::size_t>(r) * sub_len;
+        double* OPENLBM_RESTRICT vr_dst = std::assume_aligned<kCacheLineBytes>(V.col(r) + sub_b);
+        float* OPENLBM_RESTRICT zr_dst = std::assume_aligned<kCacheLineBytes>(Z.col(r) + sub_b);
+        float* OPENLBM_RESTRICT vtr_dst =
+            std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + sub_b);
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+        for (std::size_t t = 0; t < sub_len; ++t) {
+            vr_dst[t] = cr[t];
+            zr_dst[t] = static_cast<float>(ur[t]);
+            vtr_dst[t] = static_cast<float>(vtr[t]);
+        }
+    }
+}
+
+template <std::size_t FixedLen>
+inline void gcrodr_update_recycled_subtile_compact(
+    SlabBasis& V, FloatSlabBasis& Z, FloatSlabBasis& V_tilde, int k_old, int m, int k_new,
+    const double* OPENLBM_RESTRICT Q_C, std::size_t qc_stride, const double* OPENLBM_RESTRICT P_k,
+    std::size_t pk_stride, std::size_t sub_b, std::size_t dynamic_len,
     double* OPENLBM_RESTRICT c_tile, double* OPENLBM_RESTRICT u_tile,
     double* OPENLBM_RESTRICT vt_tile) noexcept {
-    const std::size_t sub_len = (FixedSubLen != 0) ? FixedSubLen : runtime_sub_len;
-    const std::size_t ku = static_cast<std::size_t>(k_new);
-    const std::size_t tile_elems = sub_len * ku;
-    std::fill_n(c_tile, tile_elems, 0.0);
-    std::fill_n(u_tile, tile_elems, 0.0);
-    std::fill_n(vt_tile, tile_elems, 0.0);
+    const std::size_t sub_len = (FixedLen > 0) ? FixedLen : dynamic_len;
+    const std::size_t panel_elems = sub_len * static_cast<std::size_t>(k_new);
+    std::fill_n(c_tile, panel_elems, 0.0);
+    std::fill_n(u_tile, panel_elems, 0.0);
+    std::fill_n(vt_tile, panel_elems, 0.0);
 
-    // C_new = V(0..m) * Q_C, and Vtilde_new += V(k_old..m-1) * P_k(k_old..m-1, :)
+    // C_new = V(0..m) * Q_C; Vtilde_new += V(k_old..m-1) * P_k(k_old..m-1, :)
     for (int i = 0; i <= m; ++i) {
         const double* OPENLBM_RESTRICT vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + sub_b);
         const double* OPENLBM_RESTRICT q_row = Q_C + static_cast<std::size_t>(i) * qc_stride;
@@ -409,27 +754,38 @@ void gcrodr_update_recycled_tile_impl(
     SlabBasis& V, FloatSlabBasis& Z, FloatSlabBasis& V_tilde, int k_old, int m, int k_new,
     const double* OPENLBM_RESTRICT Q_C, int qc_cols, const double* OPENLBM_RESTRICT P_k,
     int pk_cols, std::size_t b, std::size_t len, double* OPENLBM_RESTRICT c_tile,
-    double* OPENLBM_RESTRICT u_tile, double* OPENLBM_RESTRICT vt_tile) noexcept {
+    double* OPENLBM_RESTRICT u_tile, double* OPENLBM_RESTRICT vt_tile,
+    double* OPENLBM_RESTRICT pack_buf) noexcept {
     if (k_new <= 0 || len == 0) return;
 
-    // Sub-tile each kBasisTileSize (512) row block into cache-resident 64-element chunks so
-    // c_tile, u_tile, and vt_tile stay in L1/L2 cache across all source columns.
-    // 64 elements is a multiple of both kAlignDoubles (8) and kAlignFloats (16),
-    // preserving 64-byte alignment of V/Z/V_tilde offsets b + sub_off.
     using detail::kRecycleSubTileSize;
     const std::size_t qc_stride = static_cast<std::size_t>(qc_cols);
     const std::size_t pk_stride = static_cast<std::size_t>(pk_cols);
 
     std::size_t sub_off = 0;
+    if (pack_buf != nullptr) {
+        for (; sub_off + kRecycleSubTileSize <= len; sub_off += kRecycleSubTileSize) {
+            gcrodr_update_recycled_subtile_packed(V, Z, V_tilde, k_old, m, k_new, Q_C, qc_stride,
+                                                  P_k, pk_stride, b + sub_off, kRecycleSubTileSize,
+                                                  c_tile, u_tile, vt_tile, pack_buf);
+        }
+        if (sub_off < len) {
+            gcrodr_update_recycled_subtile_packed(V, Z, V_tilde, k_old, m, k_new, Q_C, qc_stride,
+                                                  P_k, pk_stride, b + sub_off, len - sub_off,
+                                                  c_tile, u_tile, vt_tile, pack_buf);
+        }
+        return;
+    }
+
     for (; sub_off + kRecycleSubTileSize <= len; sub_off += kRecycleSubTileSize) {
-        gcrodr_update_recycled_subtile<kRecycleSubTileSize>(
+        gcrodr_update_recycled_subtile_compact<kRecycleSubTileSize>(
             V, Z, V_tilde, k_old, m, k_new, Q_C, qc_stride, P_k, pk_stride, b + sub_off,
             kRecycleSubTileSize, c_tile, u_tile, vt_tile);
     }
     if (sub_off < len) {
-        gcrodr_update_recycled_subtile<0>(V, Z, V_tilde, k_old, m, k_new, Q_C, qc_stride, P_k,
-                                          pk_stride, b + sub_off, len - sub_off, c_tile, u_tile,
-                                          vt_tile);
+        gcrodr_update_recycled_subtile_compact<0>(V, Z, V_tilde, k_old, m, k_new, Q_C, qc_stride,
+                                                  P_k, pk_stride, b + sub_off, len - sub_off,
+                                                  c_tile, u_tile, vt_tile);
     }
 }
 

@@ -1062,12 +1062,12 @@ inline void build_cross_matrix(const SlabBasis& V, const FloatSlabBasis& V_tilde
 //   C_new      = W_{m+1} * Q_C            -> V.col(0..k_new-1)      [FP64]
 //   U_new      = Z_hat * P_k              -> Z.col(0..k_new-1)      [FP32]
 //   Vtilde_new = [V_tilde, V_arn] * P_k   -> V_tilde.col(0..k_new-1)[FP32]
-// Dispatches to cache-resident sub-tiled AVX2/baseline tile kernels using caller-preallocated
-// per-thread output tiles (zero heap allocations inside the OpenMP parallel region).
+// Dispatches to packed-panel 8x4 AVX2/baseline tile kernels using caller-preallocated
+// per-thread output tiles and aligned panel pack buffers (zero heap allocations inside OpenMP).
 inline void update_recycled_bases_inplace(SlabBasis& V, FloatSlabBasis& Z, FloatSlabBasis& V_tilde,
                                           int k_old, int j_cur, const HarmonicRitzResult& hr,
                                           std::size_t N, std::ptrdiff_t nblk, int budgeted_nthreads,
-                                          std::vector<double>& recycle_scratch) {
+                                          detail::GcroDrRecycleScratch& rec_scratch) {
     const int m = k_old + j_cur;
     const int k_new = hr.k_eff;
     for (int r = 0; r < k_new; ++r) {
@@ -1075,16 +1075,30 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatSlabBasis& Z, Float
     }
 
     const int nthreads = (N >= 4096) ? std::max(1, budgeted_nthreads) : 1;
+    const std::size_t nt = static_cast<std::size_t>(nthreads);
     const std::size_t slot_elems =
         detail::checked_mul_size(detail::kRecycleSubTileSize, static_cast<std::size_t>(k_new));
     const std::size_t per_thread_elems = detail::checked_mul_size(3, slot_elems);
-    const std::size_t total_scratch_elems =
-        detail::checked_mul_size(static_cast<std::size_t>(nthreads), per_thread_elems);
-    if (recycle_scratch.size() < total_scratch_elems) {
+    const std::size_t total_scratch_elems = detail::checked_mul_size(nt, per_thread_elems);
+    if (rec_scratch.recycle_scratch.size() < total_scratch_elems) {
         throw std::logic_error(
             "update_recycled_bases_inplace: preallocated scratch capacity exceeded");
     }
-    double* const scratch_base = recycle_scratch.data();
+    const bool use_packed = (rec_scratch.pack_scratch != nullptr);
+    const std::size_t pack_slice = rec_scratch.pack_per_thread_elems;
+    if (use_packed) {
+        const std::size_t req_pack_slice = detail::checked_align_up(
+            detail::checked_mul_size(detail::kRecycleSubTileSize, static_cast<std::size_t>(m) + 1),
+            detail::kAlignDoubles);
+        const std::size_t total_pack_bytes =
+            detail::checked_mul_size(detail::checked_mul_size(nt, pack_slice), sizeof(double));
+        if (pack_slice < req_pack_slice || rec_scratch.pack_scratch_bytes < total_pack_bytes) {
+            throw std::logic_error(
+                "update_recycled_bases_inplace: preallocated pack scratch capacity exceeded");
+        }
+    }
+    double* const scratch_base = rec_scratch.recycle_scratch.data();
+    double* const pack_base = use_packed ? rec_scratch.pack_scratch.get() : nullptr;
 
 #pragma omp parallel num_threads(nthreads) if (nthreads > 1 && N >= 4096)
     {
@@ -1096,6 +1110,7 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatSlabBasis& Z, Float
         double* const c_tile = scratch_base + tid * per_thread_elems;
         double* const u_tile = c_tile + slot_elems;
         double* const vt_tile = u_tile + slot_elems;
+        double* const pack_buf = use_packed ? (pack_base + tid * pack_slice) : nullptr;
 
 #pragma omp for schedule(static)
         for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
@@ -1104,7 +1119,7 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatSlabBasis& Z, Float
             const std::size_t len = std::min(kBasisTileSize, N - b);
             detail::dispatch_gcrodr_update_recycled_tile(
                 V, Z, V_tilde, k_old, m, k_new, hr.Q_C.data.data(), hr.Q_C.cols, hr.P_k.data.data(),
-                hr.P_k.cols, b, len, c_tile, u_tile, vt_tile);
+                hr.P_k.cols, b, len, c_tile, u_tile, vt_tile, pack_buf);
         }
     }
 }
@@ -1757,8 +1772,9 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     // std::vector grows dynamically or holds temporary old/new buffers across restarts.
     int k_cur = 0;
     std::vector<double> D_k;
-    detail::GcroDrRecycleScratch rec_scratch(
-        N, flexible ? static_cast<std::size_t>(k_max_allowed) : 0, recycle_nthreads);
+    detail::GcroDrRecycleScratch rec_scratch(N, static_cast<std::size_t>(m_max),
+                                             flexible ? static_cast<std::size_t>(k_max_allowed) : 0,
+                                             recycle_nthreads);
 
     // Unrotated column-major blocks for the current cycle:
     //   B_cols[j][0..k_cur-1]   = C_k^T (A z_j)
@@ -1978,8 +1994,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
             HarmonicRitzResult hr;
             if (detail::compute_harmonic_ritz_update(G_m, M_cross, k_target, k_max_allowed, hr)) {
                 update_recycled_bases_inplace(V, *Z, *V_tilde, k_cur, j, hr, N, nblk,
-                                              static_cast<int>(recycle_nthreads),
-                                              rec_scratch.recycle_scratch);
+                                              static_cast<int>(recycle_nthreads), rec_scratch);
                 k_cur = hr.k_eff;
                 D_k = std::move(hr.D);
             } else {
