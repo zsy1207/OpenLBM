@@ -17,9 +17,6 @@ constexpr std::size_t kAlignFloats = kCacheLineBytes / sizeof(float);   // 16 fl
 constexpr int kMaxSlabCols = 64;
 constexpr std::size_t kMaxSlabBytes = 64ULL << 20;
 constexpr std::size_t kBasisTileSize = 512;
-// GCRO-DR's restart kernel reuses each worker's three output panels one sub-tile at a time.
-constexpr std::size_t kRecycleSubTileSize = 64;
-static_assert(kBasisTileSize % kRecycleSubTileSize == 0 && kRecycleSubTileSize % kAlignFloats == 0);
 constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
 constexpr std::size_t kMaxLowMemKrylovBytes = 256ULL << 20;
 constexpr int kArnoldiBlockSize = 4;
@@ -264,7 +261,8 @@ inline int gcrodr_max_recycle_depth(int m_max, bool flexible) noexcept {
 //   G_m, M_cross, Q_G (3 * (m + 1) * m) + R_G, Y, S, T, Z (5 * m * m) +
 //   P_k (m * k_max) + Q_C ((m + 1) * k_max) + D/blocks (4 * (m + 1))
 // - Preallocated OpenMP worker recycling scratch (when flexible and k_max > 0):
-//   3 * max(1, nthreads) * kRecycleSubTileSize * k_max doubles
+//   max(1, nthreads) * (3 * kBasisTileSize * k_max +
+//                       align_up(kBasisTileSize * (m + 1), kAlignDoubles)) doubles
 inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexible,
                                        std::size_t k_max = 0, std::size_t nthreads = 1) noexcept {
     const std::size_t v_col_bytes =
@@ -322,8 +320,11 @@ inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexib
             saturating_add(saturating_add(ritz_rect, ritz_sq), saturating_add(ritz_rec, ritz_aux));
 
         const std::size_t nt = std::max<std::size_t>(1, nthreads);
-        worker_scratch_doubles =
-            saturating_mul(saturating_mul(3, nt), saturating_mul(kRecycleSubTileSize, k_eff));
+        const std::size_t out_tile_doubles =
+            saturating_mul(3, saturating_mul(kBasisTileSize, k_eff));
+        const std::size_t pack_doubles =
+            saturating_align_up(saturating_mul(kBasisTileSize, mp1), kAlignDoubles);
+        worker_scratch_doubles = saturating_mul(nt, saturating_add(out_tile_doubles, pack_doubles));
     }
 
     const std::size_t dense_and_scratch_bytes = saturating_add(
@@ -336,18 +337,6 @@ inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexib
                           saturating_add(partial_bytes, dense_and_scratch_bytes));
 }
 
-// Preserve the existing restart/recycle depths at a given memory limit. Spending the freed
-// worker space on extra Arnoldi vectors instead would change the numerical iteration.
-inline std::size_t gcrodr_restart_plan_bytes(std::size_t n, std::size_t m, bool flexible,
-                                             std::size_t k_max, std::size_t nthreads) noexcept {
-    const std::size_t peak = gcrodr_krylov_bytes(n, m, flexible, k_max, nthreads);
-    if (!flexible || m == 0 || k_max == 0) return peak;
-    const std::size_t saved_per_col = 3 * (kBasisTileSize - kRecycleSubTileSize) * sizeof(double);
-    return saturating_add(
-        peak,
-        saturating_mul(saved_per_col, saturating_mul(k_max, std::max<std::size_t>(1, nthreads))));
-}
-
 struct GcroDrBudget {
     int m_mem_cap = 0;
     int k_recycle = 0;
@@ -358,8 +347,9 @@ struct GcroDrBudget {
 
 // Jointly choose the largest GCRO-DR subspace cap m_mem_cap in [1, min(max(1, n), INT_MAX)],
 // recycled depth k_recycle = gcrodr_recycle_depth(m_mem_cap, flexible), and conjugate-pair cap
-// k_max_allowed = gcrodr_max_recycle_depth(m_mem_cap, flexible) whose compatibility planning
-// bound stays within max_bytes. peak_bytes reports the compact allocation bound.
+// k_max_allowed = gcrodr_max_recycle_depth(m_mem_cap, flexible) whose complete simultaneous peak
+// memory (including worker recycling output tiles and aligned panel pack scratch for nthreads)
+// stays within max_bytes.
 // If even m = 1 exceeds max_bytes, returns fits_budget = false and m_mem_cap = 0 (no silent
 // over-budget allocation).
 inline GcroDrBudget compute_gcrodr_budget(std::size_t n, int restart, bool flexible,
@@ -370,7 +360,7 @@ inline GcroDrBudget compute_gcrodr_budget(std::size_t n, int restart, bool flexi
     const std::size_t hi_limit = std::min<std::size_t>(std::max<std::size_t>(1, n), int_max);
     auto total_bytes = [n, flexible, nthreads](std::size_t m) noexcept -> std::size_t {
         const int k_max = gcrodr_max_recycle_depth(static_cast<int>(m), flexible);
-        return gcrodr_restart_plan_bytes(n, m, flexible, static_cast<std::size_t>(k_max), nthreads);
+        return gcrodr_krylov_bytes(n, m, flexible, static_cast<std::size_t>(k_max), nthreads);
     };
 
     const std::size_t min_bytes = total_bytes(1);

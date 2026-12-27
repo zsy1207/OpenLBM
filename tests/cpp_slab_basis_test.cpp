@@ -619,21 +619,20 @@ int main() {
             kSmallN, 40, true, static_cast<std::size_t>(gcrodr_max_recycle_depth(40, true)), 8);
         CHECK(bytes_8t > bytes_1t);
         const std::size_t k40_max = static_cast<std::size_t>(gcrodr_max_recycle_depth(40, true));
+        const std::size_t pack40_elems =
+            openlbm::detail::checked_align_up(kBasisTileSize * 41, openlbm::detail::kAlignDoubles);
         CHECK(bytes_8t - bytes_1t ==
-              7 * 3 * openlbm::detail::kRecycleSubTileSize * k40_max * sizeof(double));
+              7 * (3 * kBasisTileSize * k40_max + pack40_elems) * sizeof(double));
 
-        // A tight limit must not silently spend the saved worker memory on a different
-        // numerical restart. Freeze the previous planning boundary using its old 512-wide slots.
+        // Budget boundary check: exact budget fits kBoundaryM; budget - 1 reduces m_mem_cap.
         constexpr std::size_t kBoundaryN = 8192, kBoundaryThreads = 4, kBoundaryM = 40;
-        const std::size_t compact =
+        const std::size_t exact_bytes =
             gcrodr_krylov_bytes(kBoundaryN, kBoundaryM, true, k40_max, kBoundaryThreads);
-        const std::size_t old_plan =
-            compact + 3 * kBoundaryThreads * (512 - 64) * k40_max * sizeof(double);
-        const auto exact = compute_gcrodr_budget(kBoundaryN, 30, true, old_plan, kBoundaryThreads);
-        CHECK(exact.m_mem_cap == static_cast<int>(kBoundaryM) && exact.peak_bytes == compact);
-        CHECK(
-            compute_gcrodr_budget(kBoundaryN, 30, true, old_plan - 1, kBoundaryThreads).m_mem_cap <
-            static_cast<int>(kBoundaryM));
+        const auto exact =
+            compute_gcrodr_budget(kBoundaryN, 30, true, exact_bytes, kBoundaryThreads);
+        CHECK(exact.m_mem_cap == static_cast<int>(kBoundaryM) && exact.peak_bytes == exact_bytes);
+        CHECK(compute_gcrodr_budget(kBoundaryN, 30, true, exact_bytes - 1, kBoundaryThreads)
+                  .m_mem_cap < static_cast<int>(kBoundaryM));
 
         // T42L20 grid: N = (3*20 + 1) * (42 + 1)^2 = 112789
         constexpr std::size_t kT42L20N = 112789;
@@ -645,10 +644,9 @@ int main() {
         CHECK(b_t42.k_max_allowed == gcrodr_max_recycle_depth(b_t42.m_mem_cap, true));
         CHECK(b_t42.peak_bytes <= kMaxGcroDrKrylovBytes);
         const int next_m = b_t42.m_mem_cap + 1;
-        CHECK(openlbm::detail::gcrodr_restart_plan_bytes(
-                  kT42L20N, static_cast<std::size_t>(next_m), true,
-                  static_cast<std::size_t>(gcrodr_max_recycle_depth(next_m, true)),
-                  4) > kMaxGcroDrKrylovBytes);
+        CHECK(gcrodr_krylov_bytes(kT42L20N, static_cast<std::size_t>(next_m), true,
+                                  static_cast<std::size_t>(gcrodr_max_recycle_depth(next_m, true)),
+                                  4) > kMaxGcroDrKrylovBytes);
 
         // Non-flexible (resting) has k_recycle == 0 and allows a wider subspace
         const GcroDrBudget b_t42_rest = compute_gcrodr_budget(kT42L20N, 60, false);
@@ -694,8 +692,10 @@ int main() {
                                            3 * m * sizeof(std::vector<double>);
             const std::size_t ritz_bytes =
                 (3 * (m + 1) * m + 5 * m * m + (2 * m + 1) * km + 3 * (m + 1)) * sizeof(double);
+            const std::size_t pack_slice = openlbm::detail::checked_align_up(
+                kBasisTileSize * (m + 1), openlbm::detail::kAlignDoubles);
             const std::size_t worker_scratch_bytes =
-                3 * kPeakThreads * openlbm::detail::kRecycleSubTileSize * km * sizeof(double);
+                kPeakThreads * (3 * kBasisTileSize * km + pack_slice) * sizeof(double);
 
             const std::size_t actual_peak = ws.memory_bytes() + eq_scale_bytes + ortho_bytes +
                                             rec_partial_bytes + hess_bytes + ritz_bytes +
@@ -1018,12 +1018,16 @@ int main() {
         using openlbm::detail::GcroDrRecycleScratch;
         using openlbm::detail::kBasisTileSize;
 
-        // 12a. Zero-recycle case performs zero heap allocations.
+        // 12a. Zero-recycle case performs zero heap allocations (both aligned and unaligned).
         {
             ScopedTracker scope;
-            GcroDrRecycleScratch empty_scratch(8192, /*k_max_allowed=*/0, /*nthreads=*/4);
+            GcroDrRecycleScratch empty_scratch(8192, /*m_max=*/40, /*k_max_allowed=*/0,
+                                               /*nthreads=*/4);
             g_tracker.active = false;
             CHECK(g_tracker.unaligned_calls == 0);
+            CHECK(g_tracker.aligned_alloc_count == 0);
+            CHECK(empty_scratch.pack_scratch == nullptr);
+            CHECK(empty_scratch.pack_scratch_bytes == 0);
             CHECK(empty_scratch.memory_bytes() == 0);
         }
 
@@ -1037,14 +1041,18 @@ int main() {
         CHECK(b_rec.k_recycle > 0);
         CHECK(b_rec.k_max_allowed == b_rec.k_recycle + 1);
 
+        const std::size_t m_max = static_cast<std::size_t>(b_rec.m_mem_cap);
         const std::size_t k_target = static_cast<std::size_t>(b_rec.k_recycle);
         const std::size_t k_max = static_cast<std::size_t>(b_rec.k_max_allowed);
         const std::size_t nblk = (kRecN + kBasisTileSize - 1) / kBasisTileSize;
         const std::size_t expected_proj_elems = k_max * nblk;
-        const std::size_t expected_worker_elems =
-            3 * kRecThreads * openlbm::detail::kRecycleSubTileSize * k_max;
+        const std::size_t expected_worker_elems = 3 * kRecThreads * kBasisTileSize * k_max;
+        const std::size_t expected_pack_slice = openlbm::detail::checked_align_up(
+            kBasisTileSize * (m_max + 1), openlbm::detail::kAlignDoubles);
+        const std::size_t expected_pack_elems = kRecThreads * expected_pack_slice;
+        const std::size_t expected_pack_bytes = expected_pack_elems * sizeof(double);
 
-        GcroDrRecycleScratch scratch(kRecN, k_max, kRecThreads);
+        GcroDrRecycleScratch scratch(kRecN, m_max, k_max, kRecThreads);
         CHECK(scratch.proj_partial.size() == expected_proj_elems);
         CHECK(scratch.proj_partial.capacity() == expected_proj_elems);
         CHECK(scratch.proj_tile_sq.size() == nblk);
@@ -1053,13 +1061,18 @@ int main() {
         CHECK(scratch.cross_partial.capacity() == expected_proj_elems);
         CHECK(scratch.recycle_scratch.size() == expected_worker_elems);
         CHECK(scratch.recycle_scratch.capacity() == expected_worker_elems);
+        CHECK(scratch.pack_scratch != nullptr);
+        CHECK(reinterpret_cast<std::uintptr_t>(scratch.pack_scratch.get()) % kCacheLineBytes == 0);
+        CHECK(scratch.pack_per_thread_elems == expected_pack_slice);
+        CHECK(scratch.pack_scratch_bytes == expected_pack_bytes);
         CHECK(scratch.c_proj.capacity() == k_max);
         CHECK(scratch.c_step.capacity() == k_max);
 
         // Exact byte total matches budgeted rec_partial_doubles (excluding D_k) +
-        // worker_scratch_doubles in gcrodr_krylov_bytes.
+        // worker_scratch_doubles (output tiles + pack_scratch) in gcrodr_krylov_bytes.
         const std::size_t expected_scratch_bytes =
-            (2 * k_max * nblk + nblk + 2 * k_max + expected_worker_elems) * sizeof(double);
+            (2 * k_max * nblk + nblk + 2 * k_max + expected_worker_elems + expected_pack_elems) *
+            sizeof(double);
         CHECK(scratch.memory_bytes() == expected_scratch_bytes);
 
         // Fail ALL heap allocations while exercising k = k_target and then k = k_max_allowed.
@@ -1067,6 +1080,7 @@ int main() {
             ScopedTracker scope;
             g_tracker.fail_unaligned_start = 1;
             g_tracker.fail_unaligned_count = 1000;
+            g_tracker.fail_aligned_above_bytes = 0;
             scratch.c_proj.assign(k_target, 1.0);
             scratch.c_step.assign(k_target, 2.0);
             scratch.c_proj.assign(k_max, 3.0);
@@ -1075,19 +1089,23 @@ int main() {
             scratch.cross_partial[expected_proj_elems - 1] = 6.0;
             scratch.proj_tile_sq[nblk - 1] = 7.0;
             scratch.recycle_scratch[expected_worker_elems - 1] = 8.0;
+            scratch.pack_scratch[expected_pack_elems - 1] = 9.0;
             g_tracker.active = false;
             CHECK(g_tracker.unaligned_calls == 0);
+            CHECK(g_tracker.aligned_alloc_count == 0);
         }
         CHECK(scratch.c_proj.capacity() == k_max);
         CHECK(scratch.c_step.capacity() == k_max);
         CHECK(scratch.recycle_scratch.capacity() == expected_worker_elems);
+        CHECK(scratch.pack_scratch_bytes == expected_pack_bytes);
 
         // 12c. Small-N (n < 4096) caps worker scratch to 1 thread (strictly <= budgeted nthreads).
-        GcroDrRecycleScratch small_scratch(512, k_max, kRecThreads);
-        CHECK(small_scratch.recycle_scratch.size() ==
-              3 * openlbm::detail::kRecycleSubTileSize * k_max);
-        CHECK(small_scratch.recycle_scratch.capacity() ==
-              3 * openlbm::detail::kRecycleSubTileSize * k_max);
+        GcroDrRecycleScratch small_scratch(512, m_max, k_max, kRecThreads);
+        CHECK(small_scratch.recycle_scratch.size() == 3 * kBasisTileSize * k_max);
+        CHECK(small_scratch.recycle_scratch.capacity() == 3 * kBasisTileSize * k_max);
+        CHECK(small_scratch.pack_scratch != nullptr);
+        CHECK(small_scratch.pack_per_thread_elems == expected_pack_slice);
+        CHECK(small_scratch.pack_scratch_bytes == expected_pack_slice * sizeof(double));
         CHECK(small_scratch.memory_bytes() <= expected_scratch_bytes);
     }
 

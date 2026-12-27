@@ -310,11 +310,11 @@ void test_gcrodr_restart_tile_kernel_parity() {
         int j_cur;
         int k_new;
     };
-    // Cover k_old == 0, k_old/k_new not divisible by 4, full tile (512), multi-subtile
-    // with partial tail (649 = 512 + 137), and single partial sub-tile (19 < 64).
+    // Cover k_old == 0, k_old/k_new not divisible by 4, partial tails (len < 8 and len % 8 != 0),
+    // full tile (512), and multi-tile grids with partial tail (515 = 512 + 3, 649 = 512 + 137).
     const Case cases[] = {
-        {19, 0, 9, 5},  {64, 3, 6, 5},  {65, 3, 6, 5},
-        {137, 7, 6, 5}, {512, 5, 7, 7}, {649, 9, 8, 11},
+        {5, 0, 7, 3},   {7, 3, 5, 1},   {19, 0, 9, 5},  {64, 3, 6, 5},   {65, 3, 6, 5},
+        {137, 7, 6, 5}, {512, 5, 7, 7}, {515, 4, 6, 6}, {649, 9, 8, 11},
     };
 
     for (const Case& c : cases) {
@@ -398,21 +398,25 @@ void test_gcrodr_restart_tile_kernel_parity() {
                 }
             }
 
-            const std::size_t slot =
-                openlbm::detail::kRecycleSubTileSize * static_cast<std::size_t>(c.k_new);
+            const std::size_t slot = kBasisTileSize * static_cast<std::size_t>(c.k_new);
+            const std::size_t pack_slot = openlbm::detail::checked_align_up(
+                kBasisTileSize * static_cast<std::size_t>(m + 1), openlbm::detail::kAlignDoubles);
             constexpr double guard = -0x1p82;
             std::vector<double> scratch[3];
             for (auto& panel : scratch)
                 panel.assign(slot + 2, guard);
+            std::vector<double> pack_buf(pack_slot + 2, guard);
             for (std::size_t blk = 0; blk < nblk; ++blk) {
                 const std::size_t b = blk * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, c.n - b);
-                dispatch_gcrodr_update_recycled_tile(
-                    V, Z, V_tilde, c.k_old, m, c.k_new, Q_C.data(), c.k_new, P_k.data(), c.k_new, b,
-                    len, scratch[0].data() + 1, scratch[1].data() + 1, scratch[2].data() + 1);
+                dispatch_gcrodr_update_recycled_tile(V, Z, V_tilde, c.k_old, m, c.k_new, Q_C.data(),
+                                                     c.k_new, P_k.data(), c.k_new, b, len,
+                                                     scratch[0].data() + 1, scratch[1].data() + 1,
+                                                     scratch[2].data() + 1, pack_buf.data() + 1);
                 for (const auto& panel : scratch) {
                     CHECK(panel.front() == guard && panel.back() == guard);
                 }
+                CHECK(pack_buf.front() == guard && pack_buf.back() == guard);
             }
 
             v_out.resize(c.n * static_cast<std::size_t>(c.k_new));
