@@ -124,6 +124,36 @@ OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_float_basis_combine_tile,
                                   std::size_t b, std::size_t len, double* out),
                                  (store, c, count, b, len, out));
 
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_dot_float_basis_tile_s, dot_float_basis_tile_s_impl,
+                                 (const detail::FloatSlabBasis& V, int count, double* const* W,
+                                  int s, std::size_t b, std::size_t len, double* out),
+                                 (V, count, W, s, b, len, out));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_update_float_basis_tile_s,
+                                 update_float_basis_tile_s_impl,
+                                 (const detail::FloatSlabBasis& V, const double* C, int count,
+                                  double* const* W, int s, std::size_t b, std::size_t len),
+                                 (V, C, count, W, s, b, len));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(double, dispatch_dot_tile, dot_tile_impl,
+                                 (const double* a, const double* b, std::size_t len), (a, b, len));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(double, dispatch_dot_float_tile, dot_float_tile_impl,
+                                 (const float* a, const double* b, std::size_t len), (a, b, len));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_axpy_tile, axpy_tile_impl,
+                                 (double alpha, const double* x, double* y, std::size_t len),
+                                 (alpha, x, y, len));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_axpy_float_tile, axpy_float_tile_impl,
+                                 (double alpha, const float* x, double* y, std::size_t len),
+                                 (alpha, x, y, len));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_store_float_unit_tile, store_float_unit_tile_impl,
+                                 (const double* w, double norm, double inv, bool use_inv,
+                                  float* vnext, std::size_t len),
+                                 (w, norm, inv, use_inv, vnext, len));
+
 OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_gcrodr_cross_dot_tile, gcrodr_cross_dot_tile_impl,
                                  (const double* vi, const detail::FloatSlabBasis& V_tilde,
                                   int k_old, std::size_t b, std::size_t len, double* dst_row),
