@@ -27,42 +27,35 @@ import numpy as np
 
 def _import_netcdf4() -> Any:
     """Import and return the ``netCDF4`` package, respecting module-level overrides."""
+    err_msg = "netCDF4 is required for NetCDF I/O; install it with `python -m pip install netCDF4`."
     if "netCDF4" in globals():
         mod = globals()["netCDF4"]
         if mod is None:
-            raise ImportError(
-                "NetCDF4 I/O requires the 'netCDF4' Python package. "
-                "Install it with `python -m pip install netCDF4`."
-            )
+            raise ImportError(err_msg)
         return mod
     try:
         mod = importlib.import_module("netCDF4")
     except ImportError as exc:
-        raise ImportError(
-            "NetCDF4 I/O requires the 'netCDF4' Python package. "
-            "Install it with `python -m pip install netCDF4`."
-        ) from exc
+        raise ImportError(err_msg) from exc
     globals()["netCDF4"] = mod
     return mod
 
 
-def _import_xarray() -> Any:
+def _import_xarray(context: str = "to_xarray()") -> Any:
     """Import and return the ``xarray`` package, respecting module-level overrides."""
+    err_msg = (
+        f"xarray is required for {context}; install it with "
+        "`python -m pip install 'openlbm[xarray]'` or `python -m pip install xarray`."
+    )
     if "xr" in globals():
         mod = globals()["xr"]
         if mod is None:
-            raise ImportError(
-                "xarray integration requires the 'xarray' Python package. "
-                "Install it with `python -m pip install xarray`."
-            )
+            raise ImportError(err_msg)
         return mod
     try:
         mod = importlib.import_module("xarray")
     except ImportError as exc:
-        raise ImportError(
-            "xarray integration requires the 'xarray' Python package. "
-            "Install it with `python -m pip install xarray`."
-        ) from exc
+        raise ImportError(err_msg) from exc
     globals()["xr"] = mod
     return mod
 
@@ -3670,7 +3663,7 @@ def to_xarray(
         fill in what is missing, except for variables whose attributes given here
         describe another quantity or unit. Values are not converted.
     """
-    xr_mod = _import_xarray()
+    xr_mod = _import_xarray("to_xarray()")
 
     coord_entries, dp_arrays, has_time = _prepare_dataset_write(
         fields, sigma, sigma_half, lat, lon, time, time_origin, calendar, damping_profiles
@@ -4074,8 +4067,8 @@ def _import_eccodes() -> Any:
     except (ImportError, RuntimeError, OSError) as exc:
         raise ImportError(
             "GRIB2 I/O requires the 'eccodes' Python package and its native ecCodes "
-            "library. From the OpenLBM source checkout, run `python -m pip install -e '.[grib]'` "
-            "or install ecCodes separately with `python -m pip install eccodes`."
+            "library; install it with `python -m pip install 'openlbm[grib]'` "
+            "or `python -m pip install eccodes`."
         ) from exc
 
 

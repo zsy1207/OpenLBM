@@ -23,7 +23,7 @@ import os
 import re
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, Union
 
 import numpy as np
 
@@ -38,6 +38,15 @@ from .io import (
 )
 from .model import DryLBM
 
+GRAVITY: float = 9.80665
+RD_DRY: float = 287.05
+
+
+def _require_xarray() -> Any:
+    """Import and return ``xarray`` on demand with actionable install guidance."""
+    return _import_xarray("reanalysis dataset operations")
+
+
 if TYPE_CHECKING:
     import xarray as xr
 
@@ -45,10 +54,18 @@ if TYPE_CHECKING:
     _SurfacePressureRecord: TypeAlias = tuple[
         str, xr.Dataset, str, np.ndarray, np.ndarray, np.ndarray, object | None
     ]
+else:
 
-GRAVITY: float = 9.80665
-RD_DRY: float = 287.05
+    class _LazyXarray:
+        """Resolve ``xr.<attr>`` lazily so runtime type hints work without eager imports."""
 
+        def __getattr__(self, name: str) -> Any:
+            if name.startswith("__") and name.endswith("__"):
+                raise AttributeError(name)
+            return getattr(_require_xarray(), name)
+
+    xr = _LazyXarray()
+    DatasetOrPath: TypeAlias = Union["xr.Dataset", str, os.PathLike[str]]
 _PLEV_COORD_ALIASES: tuple[str, ...] = (
     "level",
     "plev",
@@ -1246,6 +1263,7 @@ def make_synthetic_reanalysis_dataset(
     n_lon: int = 180,
 ) -> xr.Dataset:
     """Synthesize a regular-grid pressure-level reanalysis ``xarray.Dataset`` in memory."""
+    xr_mod = _require_xarray()
     plev_hpa = np.array(
         [
             1.0,
@@ -1322,7 +1340,6 @@ def make_synthetic_reanalysis_dataset(
     u10 = vert_sfc * u_horiz
     v10 = vert_sfc * v_wave
 
-    xr_mod = _import_xarray()
     return xr_mod.Dataset(
         data_vars={
             "u": (
@@ -1376,6 +1393,7 @@ def make_synthetic_hybrid_dataset(
     use_a_p0: bool = False,
 ) -> xr.Dataset:
     """Synthesize a regular-grid hybrid-sigma-pressure ``xarray.Dataset`` in memory."""
+    xr_mod = _require_xarray()
     # Hybrid levels spanning from ~1 hPa aloft down to sigma=0.998 near the surface.
     eta = np.array(
         [
@@ -1455,7 +1473,6 @@ def make_synthetic_hybrid_dataset(
         )
         formula = "ap: ap b: b ps: ps"
 
-    xr_mod = _import_xarray()
     return xr_mod.Dataset(
         data_vars=data_vars,
         coords={
@@ -1476,7 +1493,7 @@ def make_synthetic_hybrid_dataset(
 def _open_sources(
     sources: dict[str, DatasetOrPath | None],
 ) -> tuple[dict[str, xr.Dataset | None], list[xr.Dataset]]:
-    xr_mod = _import_xarray()
+    xr_mod = _require_xarray()
     opened_by_path: dict[Path, xr.Dataset] = {}
     resolved: dict[str, xr.Dataset | None] = {}
     for key, src in sources.items():

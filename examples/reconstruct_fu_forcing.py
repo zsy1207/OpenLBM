@@ -18,7 +18,6 @@ from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
-from scipy.optimize import least_squares
 
 
 def require(condition, message):
@@ -33,6 +32,13 @@ def main():
     )
     parser.add_argument("--output", type=Path, required=True, help="New output directory")
     args = parser.parse_args()
+    try:
+        from scipy.optimize import least_squares
+    except ImportError as exc:
+        raise ImportError(
+            "Reconstructing the Fu et al. (2024) forcing requires SciPy; install it with "
+            "`python -m pip install 'openlbm[aim]'` or `python -m pip install scipy`."
+        ) from exc
     HERE = args.output
     EPS = args.eps
     SHA = "50a7404c462fa4722251fdec8434ff65632f67c5c4174814831ebb0c3176d0fb"

@@ -2847,15 +2847,17 @@ def test_grib2_missing_eccodes_raises_actionable_import_error(
             raise ModuleNotFoundError("No module named 'eccodes'")
         return real_import(name, *args, **kwargs)
 
-    install_hint = r"python -m pip install -e '\.\[grib\]'.*python -m pip install eccodes"
+    install_hint = r"python -m pip install 'openlbm\[grib\]'.*python -m pip install eccodes"
     real_import = importlib.import_module
     monkeypatch.setattr(importlib, "import_module", _raise_missing)
 
-    with pytest.raises(ImportError, match=install_hint):
+    with pytest.raises(ImportError, match=install_hint) as exc_write:
         write_grib(grib_path, fields, sigma=sigma, lat=lat, lon=lon)
+    assert "-e '.[grib]'" not in str(exc_write.value)
 
-    with pytest.raises(ImportError, match=install_hint):
+    with pytest.raises(ImportError, match=install_hint) as exc_read:
         read_grib(grib_path)
+    assert "-e '.[grib]'" not in str(exc_read.value)
 
     # Also verify native library load errors (RuntimeError/OSError) translate to ImportError
     def _raise_native_error(name: str, *args, **kwargs):
@@ -2870,6 +2872,28 @@ def test_grib2_missing_eccodes_raises_actionable_import_error(
 
     with pytest.raises(ImportError, match=install_hint):
         read_grib(grib_path)
+
+
+def test_missing_netcdf4_and_xarray_raise_actionable_import_errors(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify NetCDF4 and xarray guards include wheel-friendly pip install guidance."""
+    import openlbm.io as io_mod
+
+    fields, sigma, lat, lon = _sample_fields(nlev=2, nlat=8, nlon=16)
+    nc_path = tmp_io_dir / "missing_netcdf4.nc"
+
+    monkeypatch.setattr(io_mod, "netCDF4", None)
+    netcdf_hint = r"python -m pip install netCDF4"
+    with pytest.raises(ImportError, match=netcdf_hint):
+        write_netcdf(nc_path, fields, sigma=sigma, lat=lat, lon=lon)
+    with pytest.raises(ImportError, match=netcdf_hint):
+        read_netcdf(nc_path)
+
+    monkeypatch.setattr(io_mod, "xr", None)
+    xarray_hint = r"python -m pip install 'openlbm\[xarray\]'.*python -m pip install xarray"
+    with pytest.raises(ImportError, match=xarray_hint):
+        to_xarray(fields, sigma=sigma, lat=lat, lon=lon)
 
 
 _ZERO_LENGTH_DIMENSION_CASES = [
