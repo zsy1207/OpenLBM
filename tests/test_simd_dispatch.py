@@ -531,9 +531,11 @@ def test_x86_64_disassembly_isa_isolation(tmp_path: Path):
 
 
 def _audit_elf_object_f16c(obj_path: Path, objdump: str) -> dict[str, int]:
-    """Disassemble an ELF .o object and count decoded instructions and F16C conversions."""
+    """Disassemble an ELF .o object and count decoded, YMM, FMA, and F16C instructions."""
     disasm = subprocess.check_output([objdump, "-d", str(obj_path)], text=True)
     total = 0
+    ymm = 0
+    fma = 0
     f16c_counts = {mnem: 0 for mnem in _F16C_MNEMONICS}
     for line in disasm.splitlines():
         m = _INSN_RE.match(line)
@@ -544,9 +546,13 @@ def _audit_elf_object_f16c(obj_path: Path, objdump: str) -> dict[str, int]:
             continue
         total += 1
         mnem = insn.split()[0]
+        if _YMM_RE.search(insn):
+            ymm += 1
+        if _FMA_RE.match(mnem):
+            fma += 1
         if mnem in f16c_counts:
             f16c_counts[mnem] += 1
-    return {"total": total, **f16c_counts}
+    return {"total": total, "ymm": ymm, "fma": fma, **f16c_counts}
 
 
 @pytest.mark.skipif(
@@ -579,6 +585,7 @@ def test_cmake_portable_x86_64_compile_commands_and_elevated_cxxflags(tmp_path: 
             "-DOPENLBM_BUILD_STATIC=OFF",
             "-DOPENLBM_NATIVE_ARCH=OFF",
             "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG -mf16c",
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         ],
         env=env,
@@ -626,6 +633,31 @@ def test_cmake_portable_x86_64_compile_commands_and_elevated_cxxflags(tmp_path: 
     assert baseline_checked == 11, f"Expected 11 baseline TUs, checked {baseline_checked}"
     assert avx2_checked == 7, f"Expected 7 AVX2 TUs, checked {avx2_checked}"
 
+    # Verify the compile-time ISA guard rejects leaked -mf16c in ordinary AVX2 TUs.
+    cmd_tokens = shlex.split(entries[0]["command"])
+    compiler = cmd_tokens[1] if Path(cmd_tokens[0]).name in ("ccache", "sccache") else cmd_tokens[0]
+    guard_proc = subprocess.run(
+        [
+            compiler,
+            "-std=c++20",
+            "-fsyntax-only",
+            "-DOPENLBM_ENABLE_AVX2_DISPATCH=1",
+            "-mavx2",
+            "-mfma",
+            "-mf16c",
+            f"-I{_REPO_ROOT / 'cpp' / 'include'}",
+            f"-I{_REPO_ROOT / 'cpp' / 'src'}",
+            str(_REPO_ROOT / "cpp" / "src" / "zonal_preconditioner_kernels_avx2.cpp"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert guard_proc.returncode != 0, (
+        "Expected ordinary AVX2 TU to reject -mf16c via compile-time ISA guard"
+    )
+    assert "F16C" in (guard_proc.stderr + guard_proc.stdout)
+
     # Build libopenlbm.so under elevated CXXFLAGS and verify full-section ELF ISA isolation
     # plus object-level F16C confinement.
     subprocess.run(
@@ -647,12 +679,22 @@ def test_cmake_portable_x86_64_compile_commands_and_elevated_cxxflags(tmp_path: 
         assert counts["total"] > 0, f"Expected decoded instructions in {obj_path}"
         if "zonal_preconditioner_f16c_avx2" in obj_path.name:
             checked_f16c_zonal = True
+            assert counts["ymm"] > 0 and counts["fma"] > 0, (
+                f"Expected AVX2+FMA instructions in {obj_path.name}, got {counts}"
+            )
             assert counts["vcvtph2ps"] > 0 and counts["vcvtps2ph"] > 0, (
                 f"Expected F16C conversions in {obj_path.name}, got {counts}"
             )
         else:
             if "zonal_preconditioner_kernels_avx2" in obj_path.name:
                 checked_plain_zonal = True
+                assert counts["ymm"] > 0 and counts["fma"] > 0, (
+                    f"Expected AVX2+FMA instructions in {obj_path.name}, got {counts}"
+                )
+            elif obj_path in baseline_objs:
+                assert counts["ymm"] == 0 and counts["fma"] == 0, (
+                    f"Unexpected AVX2/FMA instructions in baseline {obj_path.name}: {counts}"
+                )
             assert counts["vcvtph2ps"] == 0 and counts["vcvtps2ph"] == 0, (
                 f"Unexpected F16C instructions in {obj_path.name}: {counts}"
             )
