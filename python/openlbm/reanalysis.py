@@ -2979,7 +2979,7 @@ def _prepare_basic_state_with_diagnostics(
     sigma_half: np.ndarray | Sequence[float] | None = None,
     vertical_scheme: str | VerticalScheme | None = None,
     hdiff_momentum_mode: str | HdiffMomentumMode | None = None,
-    use_surface_anchors: bool = False,
+    use_surface_anchors: bool | None = None,
     vertical_coord: Literal["auto", "pressure", "hybrid"] = "auto",
     output_path: str | os.PathLike[str] | None = None,
     time_index: int | None = None,
@@ -3075,7 +3075,14 @@ def _prepare_basic_state_with_diagnostics(
     raw_v = v_source if v_source is not None else source
     raw_t = t_source if t_source is not None else source
     raw_ps = ps_source if ps_source is not None else source
-    raw_sfc = surface_source if surface_source is not None else raw_ps
+    effective_use_surface_anchors = (
+        surface_source is not None if use_surface_anchors is None else bool(use_surface_anchors)
+    )
+    raw_sfc = (
+        (surface_source if surface_source is not None else raw_ps)
+        if effective_use_surface_anchors
+        else None
+    )
 
     if any(src is None for src in (raw_u, raw_v, raw_t, raw_ps)):
         raise ValueError(
@@ -3260,7 +3267,7 @@ def _prepare_basic_state_with_diagnostics(
         resolved_t2m: str | None = None
         resolved_u10: str | None = None
         resolved_v10: str | None = None
-        if use_surface_anchors:
+        if effective_use_surface_anchors:
             sfc_ds = ds_sfc if ds_sfc is not None else ds_ps
             resolved_3d_on_sfc: set[str] = set()
             if sfc_ds is ds_u:
@@ -3344,7 +3351,7 @@ def _prepare_basic_state_with_diagnostics(
         _preflight_2d_field(
             ds_ps, resolved_ps, time_index=time_index, budget=budget, charged=charged
         )
-        if use_surface_anchors:
+        if effective_use_surface_anchors:
             assert (  # noqa: S101
                 sfc_ds is not None
                 and resolved_t2m is not None
@@ -3496,7 +3503,7 @@ def _prepare_basic_state_with_diagnostics(
         p_anchor_t: np.ndarray | None = None
         p_anchor_uv: np.ndarray | None = None
 
-        if use_surface_anchors:
+        if effective_use_surface_anchors:
             assert (  # noqa: S101
                 sfc_ds is not None
                 and resolved_t2m is not None
@@ -3695,7 +3702,7 @@ def _prepare_basic_state_with_diagnostics(
                     f"top model pressure ({p_top_needed / 100.0:.2f} hPa) is above the highest "
                     f"input level ({p_3d_top / 100.0:.2f} hPa); top extrapolation is disallowed"
                 )
-            if not use_surface_anchors:
+            if not effective_use_surface_anchors:
                 hints.append(
                     "underground pressure levels are not bridged without explicit near-surface "
                     "anchors; re-run with use_surface_anchors=True and "
@@ -3715,7 +3722,7 @@ def _prepare_basic_state_with_diagnostics(
             "vertical_scheme": target_scheme,
             "hdiff_momentum_mode": target_hdiff_mode,
             "reanalysis_vertical_coord": vertical_coord_used,
-            "reanalysis_use_surface_anchors": int(bool(use_surface_anchors)),
+            "reanalysis_use_surface_anchors": int(effective_use_surface_anchors),
             "reanalysis_total_anchored": total_anchored,
             "reanalysis_anchor_pct_by_level": np.asarray(anchor_pct_by_level, dtype=np.float64),
         }
@@ -3748,6 +3755,7 @@ def _prepare_basic_state_with_diagnostics(
             "dst_shape": (target_sigma.size, target_lat.size, target_lon.size),
             "target_sigma": target_sigma,
             "vertical_coord": vertical_coord_used,
+            "use_surface_anchors": effective_use_surface_anchors,
             "anchor_pct_by_level": anchor_pct_by_level,
             "total_anchored": total_anchored,
         }
@@ -3775,7 +3783,7 @@ def prepare_basic_state(
     sigma_half: np.ndarray | Sequence[float] | None = None,
     vertical_scheme: str | VerticalScheme | None = None,
     hdiff_momentum_mode: str | HdiffMomentumMode | None = None,
-    use_surface_anchors: bool = False,
+    use_surface_anchors: bool | None = None,
     vertical_coord: Literal["auto", "pressure", "hybrid"] = "auto",
     output_path: str | os.PathLike[str] | None = None,
     time_index: int | None = None,
@@ -3814,7 +3822,7 @@ def prepare_basic_state(
     sigma_half: np.ndarray | Sequence[float] | None = None,
     vertical_scheme: str | VerticalScheme | None = None,
     hdiff_momentum_mode: str | HdiffMomentumMode | None = None,
-    use_surface_anchors: bool = False,
+    use_surface_anchors: bool | None = None,
     vertical_coord: Literal["auto", "pressure", "hybrid"] = "auto",
     output_path: str | os.PathLike[str] | None = None,
     time_index: int | None = None,
@@ -3852,7 +3860,7 @@ def prepare_basic_state(
     sigma_half: np.ndarray | Sequence[float] | None = None,
     vertical_scheme: str | VerticalScheme | None = None,
     hdiff_momentum_mode: str | HdiffMomentumMode | None = None,
-    use_surface_anchors: bool = False,
+    use_surface_anchors: bool | None = None,
     vertical_coord: Literal["auto", "pressure", "hybrid"] = "auto",
     output_path: str | os.PathLike[str] | None = None,
     time_index: int | None = None,
@@ -3876,7 +3884,9 @@ def prepare_basic_state(
     Accepts ``xarray.Dataset`` objects or NetCDF file paths, converts recognized
     CF units to SI, interpolates vertically in ``ln(p)`` using true surface
     pressure ``ps`` (rejecting mean sea-level pressure), and bilinearly regrids
-    horizontally onto the target ``DryLBM`` Gaussian grid.
+    horizontally onto the target ``DryLBM`` Gaussian grid. Providing
+    ``surface_source`` automatically enables 2 m / 10 m near-surface anchors
+    unless ``use_surface_anchors=False`` is explicitly passed.
 
     Before materializing any lazy array data, validates fixed-width numeric
     datatypes and enforces a cumulative uncompressed ``float64`` byte budget

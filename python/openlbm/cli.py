@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import sys
+import tempfile
+import threading
+import time
 import warnings
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import Any, Literal, cast
 
 import numpy as np
 
@@ -17,10 +22,13 @@ from .io import (
     FIELD_META,
     _contradicts_field,
     _decode_str_attr,
+    _inspect_grib_metadata,
+    _inspect_netcdf_metadata,
     _is_si_unit,
     _is_time_dim,
     _known_role,
     _normalize_cf_time_for_write,
+    _parse_unit,
     _resolve_selected_time_coord,
     _validate_damping_profile_metadata,
     _validate_io_field_axes,
@@ -35,10 +43,97 @@ from .model import (
     _INT32_MAX,
     DryLBM,
     _check_grib_nonroundtrippable_config,
+    _format_sim_time,
+    _resolve_io_truncation,
     _resolve_selected_sigma,
     _supports_transient_only_native,
     _validate_vertical_coord_types,
 )
+
+_HEARTBEAT_INTERVAL_SEC = 0.5
+
+
+def _cli_formatwarning(
+    message: Warning | str,
+    category: type[Warning],
+    filename: str,
+    lineno: int,
+    line: str | None = None,
+) -> str:
+    del category, filename, lineno, line
+    return f"openlbm: warning: {message}\n"
+
+
+def _stderr_is_tty() -> bool:
+    return bool(getattr(sys.stderr, "isatty", lambda: False)())
+
+
+def _resolve_progress_enabled(args: argparse.Namespace, *, is_tty: bool) -> bool:
+    if getattr(args, "quiet", False):
+        return False
+    mode = getattr(args, "progress", "auto")
+    if mode == "off":
+        return False
+    if mode == "on" or getattr(args, "verbose", False):
+        return True
+    return is_tty
+
+
+class _SolveHeartbeat:
+    """Lightweight daemon heartbeat timer on TTY stderr while a native steady solve runs."""
+
+    def __init__(
+        self,
+        prefix: str,
+        *,
+        enabled: bool,
+        is_tty: bool,
+        interval: float = _HEARTBEAT_INTERVAL_SEC,
+    ) -> None:
+        self._prefix = prefix
+        self._enabled = enabled
+        self._is_tty = is_tty
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._start_time = 0.0
+        self._wrote_heartbeat = False
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            elapsed = time.monotonic() - self._start_time
+            self._wrote_heartbeat = True
+            sys.stderr.write(f"\r{self._prefix} ... elapsed {elapsed:.1f}s\x1b[K")
+            sys.stderr.flush()
+
+    def __enter__(self) -> _SolveHeartbeat:  # noqa: PYI034
+        if not self._enabled:
+            return self
+        self._start_time = time.monotonic()
+        sys.stderr.write(f"{self._prefix}\n")
+        sys.stderr.flush()
+        if self._is_tty and self._interval > 0.0:
+            self._thread = threading.Thread(
+                target=self._run,
+                name="openlbm-solve-heartbeat",
+                daemon=True,
+            )
+            self._thread.start()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        if self._wrote_heartbeat:
+            sys.stderr.write("\r\x1b[K")
+            sys.stderr.flush()
 
 
 def _finite_float(value: str) -> float:
@@ -222,7 +317,13 @@ def _prepare_conversion(data: Mapping[str, Any], to_grib: bool) -> dict[str, Any
     return {**data, **output, "var_attrs": var_attrs}
 
 
-def _write_any(path: Path, data, *, time_index: int | None = None):
+def _write_any(
+    path: Path,
+    data,
+    *,
+    time_index: int | None = None,
+    dropped_attrs: list[str] | None = None,
+) -> bool:
     _validate_io_field_axes(data, tuple(data["fields"]), allow_time_axis=True)
     damping_profiles = data.get("damping_profiles") or {}
     _validate_damping_profile_metadata(
@@ -264,19 +365,24 @@ def _write_any(path: Path, data, *, time_index: int | None = None):
             pi_damping=attrs.get("pi_damping"),
             damping_profiles=damping_profiles,
         )
+        warned = False
         if any(flags.values()):
-            warnings.warn(
+            msg = (
                 "GRIB2 output does not store vertical_scheme, sigma_half interfaces, "
                 "hdiff_momentum_mode, or damping/hyper-diffusion settings; pass these "
                 "options explicitly in Python (e.g. vertical_scheme / sigma_half / "
                 "hdiff_momentum_mode) or in the CLI (--vertical-scheme / "
                 "--hdiff-momentum-mode / --damping-preset / --hdiff-order / "
-                "--hdiff-efold-sec / --pi-damping) when "
-                "importing from GRIB2, "
-                "or use NetCDF4 for lossless configuration round-trips.",
-                UserWarning,
-                stacklevel=2,
+                "--hdiff-efold-sec / --pi-damping) when importing from GRIB2, "
+                "or use NetCDF4 for lossless configuration round-trips."
             )
+            if dropped_attrs:
+                msg = (
+                    f"{msg} GRIB2 format also drops custom global attributes: "
+                    f"{', '.join(dropped_attrs)}."
+                )
+            warnings.warn(msg, UserWarning, stacklevel=2)
+            warned = True
         out_fields: Mapping[str, np.ndarray] = fields
         if time_bearing and ntime is not None:
             idx = -1 if time_index is None else time_index
@@ -309,49 +415,48 @@ def _write_any(path: Path, data, *, time_index: int | None = None):
                 for name, arr in fields.items()
             }
         write_grib(path, out_fields, sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
+        return warned
+    nc_time_origin: str | None = None
+    nc_calendar = "proleptic_gregorian"
+    nc_var_dims: dict[str, tuple[str, ...]] | None = None
+    if time_bearing and ntime is not None and time_index is not None:
+        resolved_idx = time_index + ntime if time_index < 0 else time_index
+        nc_fields: Mapping[str, np.ndarray] = {
+            name: np.ascontiguousarray(arr[resolved_idx]) if name in time_bearing else arr
+            for name, arr in fields.items()
+        }
+        nc_time = None
     else:
-        nc_time_origin: str | None = None
-        nc_calendar = "proleptic_gregorian"
-        nc_var_dims: dict[str, tuple[str, ...]] | None = None
-        if time_bearing and ntime is not None and time_index is not None:
-            resolved_idx = time_index + ntime if time_index < 0 else time_index
-            nc_fields: Mapping[str, np.ndarray] = {
-                name: np.ascontiguousarray(arr[resolved_idx]) if name in time_bearing else arr
-                for name, arr in fields.items()
+        nc_fields = fields
+        if time_bearing:
+            raw_time, raw_time_attrs = _resolve_selected_time_coord(data, time_bearing)
+            nc_time, nc_time_origin, nc_calendar = _normalize_cf_time_for_write(
+                raw_time, raw_time_attrs
+            )
+            nc_var_dims = {
+                name: (("time", "sigma", "lat", "lon") if arr.ndim == 4 else ("time", "lat", "lon"))
+                if name in time_bearing
+                else (("sigma", "lat", "lon") if arr.ndim == 3 else ("lat", "lon"))
+                for name, arr in nc_fields.items()
             }
-            nc_time = None
         else:
-            nc_fields = fields
-            if time_bearing:
-                raw_time, raw_time_attrs = _resolve_selected_time_coord(data, time_bearing)
-                nc_time, nc_time_origin, nc_calendar = _normalize_cf_time_for_write(
-                    raw_time, raw_time_attrs
-                )
-                nc_var_dims = {
-                    name: (
-                        ("time", "sigma", "lat", "lon") if arr.ndim == 4 else ("time", "lat", "lon")
-                    )
-                    if name in time_bearing
-                    else (("sigma", "lat", "lon") if arr.ndim == 3 else ("lat", "lon"))
-                    for name, arr in nc_fields.items()
-                }
-            else:
-                nc_time = None
-        write_netcdf(
-            path,
-            nc_fields,
-            sigma=data["sigma"],
-            sigma_half=data.get("sigma_half"),
-            lat=data["lat"],
-            lon=data["lon"],
-            time=nc_time,
-            time_origin=nc_time_origin,
-            calendar=nc_calendar,
-            attrs=data.get("attrs"),
-            var_attrs=data.get("var_attrs"),
-            var_dims=nc_var_dims,
-            damping_profiles=data.get("damping_profiles"),
-        )
+            nc_time = None
+    write_netcdf(
+        path,
+        nc_fields,
+        sigma=data["sigma"],
+        sigma_half=data.get("sigma_half"),
+        lat=data["lat"],
+        lon=data["lon"],
+        time=nc_time,
+        time_origin=nc_time_origin,
+        calendar=nc_calendar,
+        attrs=data.get("attrs"),
+        var_attrs=data.get("var_attrs"),
+        var_dims=nc_var_dims,
+        damping_profiles=data.get("damping_profiles"),
+    )
+    return False
 
 
 def _write_model_output(
@@ -468,6 +573,35 @@ def _add_model_run_args(
             "for fresh runs; preserved/defaulted from --basic-state metadata when omitted)"
         ),
     )
+    subparser.add_argument(
+        "--convert-units",
+        action="store_true",
+        default=False,
+        help=(
+            "Convert recognized non-SI CF units (e.g. hPa, degC, K day-1) to SI on load "
+            "for --basic-state, --forcing, and --initial-state (default: strict SI)"
+        ),
+    )
+    subparser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="Show progress and status updates on stderr",
+    )
+    subparser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=False,
+        help="Suppress progress and status updates on stderr",
+    )
+    subparser.add_argument(
+        "--progress",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="Progress output on stderr: 'auto' (TTY only), 'on', or 'off' (default: auto)",
+    )
 
 
 def _open_model(
@@ -485,6 +619,7 @@ def _open_model(
     pi_damping: float | None = None,
     spectral_truncate: bool = False,
     transient_only: bool = False,
+    convert_units: bool = False,
 ) -> DryLBM:
     extra_kwargs: dict[str, Any] = {}
     if damping_preset is not None:
@@ -517,6 +652,7 @@ def _open_model(
                 num_threads=num_threads,
                 spectral_truncate=spectral_truncate,
                 warn_subtruncation=False,
+                convert_units=convert_units,
                 **extra_kwargs,
             )
         return DryLBM.from_netcdf(
@@ -525,6 +661,7 @@ def _open_model(
             num_threads=num_threads,
             spectral_truncate=spectral_truncate,
             warn_subtruncation=False,
+            convert_units=convert_units,
             **extra_kwargs,
         )
     return DryLBM(
@@ -535,30 +672,558 @@ def _open_model(
     )
 
 
+_PERSISTED_PHYSICS_ATTRS: tuple[str, ...] = (
+    "truncation",
+    "vertical_scheme",
+    "hdiff_momentum_mode",
+    "damping_preset",
+    "hdiff_order",
+    "hdiff_efold_sec",
+    "pi_damping",
+    "spectral_truncate",
+    "vertical_coord_type",
+)
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        val = float(value)
+        return val if math.isfinite(val) else str(val)
+    if isinstance(value, np.ndarray):
+        return [_json_safe(item) for item in value.tolist()]
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _inspect_file_metadata(path: Path) -> dict[str, Any]:
+    grib = is_grib_path(path)
+    meta = _inspect_grib_metadata(path) if grib else _inspect_netcdf_metadata(path)
+    attrs: Mapping[str, Any] = meta["attrs"]
+    nlat: int | None = meta["nlat"]
+    nlon: int | None = meta["nlon"]
+    nlev: int | None = meta["nlev"]
+    ntime: int | None = meta["ntime"]
+    vertical_coord_type: str | None = meta["vertical_coord_type"]
+    sigma_range: list[float] | None = meta["sigma_range"]
+    has_sigma_half: bool = bool(meta["has_sigma_half"])
+    active_damping: list[str] = list(meta["damping_profiles"])
+    raw_vars: Mapping[str, Mapping[str, Any]] = meta["variables"]
+    extra_dims: dict[str, int] = {str(k): int(v) for k, v in (meta.get("extra_dims") or {}).items()}
+
+    inferred_truncation: int | None = None
+    saved_truncation: int | None = None
+    if nlat is not None and nlon is not None and nlat >= 2 and nlon >= 4:
+        inferred_truncation, saved_truncation = _resolve_io_truncation(None, attrs, nlat, nlon)
+
+    persisted_metadata: dict[str, Any] = {}
+    for key in _PERSISTED_PHYSICS_ATTRS:
+        if key in attrs:
+            persisted_metadata[key] = _json_safe(attrs[key])
+    for key, val in sorted(attrs.items()):
+        if str(key).startswith("physical_constants_"):
+            persisted_metadata[str(key)] = _json_safe(val)
+    if active_damping:
+        persisted_metadata["damping_profiles"] = active_damping
+
+    variables: dict[str, dict[str, Any]] = {}
+    non_si_advisories: list[str] = []
+    for name, vmeta in raw_vars.items():
+        vattrs: Mapping[str, Any] = vmeta.get("attrs") or {}
+        role = _known_role(name, vattrs)
+        raw_units = _decode_str_attr(vattrs.get("units"))
+        units = raw_units
+        if grib and units is None and role is not None and role in FIELD_META:
+            units = FIELD_META[role]["units"]
+        standard_name = _decode_str_attr(vattrs.get("standard_name"))
+        expected_si = FIELD_META[role]["units"] if role is not None and role in FIELD_META else None
+        requires_convert = False
+        if units is not None and expected_si is not None and not _is_si_unit(units, expected_si):
+            parsed = _parse_unit(units)
+            if parsed is not None and parsed[0] == expected_si:
+                requires_convert = True
+                non_si_advisories.append(
+                    f"{name}: units {units!r} -> SI {expected_si!r} (pass --convert-units)"
+                )
+            else:
+                non_si_advisories.append(
+                    f"{name}: units {units!r} (expected SI {expected_si!r}; "
+                    "not automatically convertible)"
+                )
+        var_entry: dict[str, Any] = {
+            "dims": [str(dim) for dim in vmeta["dims"]],
+            "shape": [int(dim) for dim in vmeta["shape"]],
+            "dtype": str(vmeta["dtype"]),
+            "units": units,
+            "role": role,
+            "expected_si_units": expected_si,
+            "requires_convert_units": requires_convert,
+        }
+        if standard_name is not None:
+            var_entry["standard_name"] = standard_name
+        variables[name] = var_entry
+
+    return {
+        "file": str(path),
+        "format": meta["format"],
+        "grid": {
+            "nlat": nlat,
+            "nlon": nlon,
+            "nlev": nlev,
+            "ntime": ntime,
+        },
+        "extra_dims": extra_dims,
+        "inferred_truncation": inferred_truncation,
+        "saved_truncation": saved_truncation,
+        "vertical_coord_type": vertical_coord_type,
+        "sigma_range": sigma_range,
+        "has_sigma_half": has_sigma_half,
+        "persisted_metadata": persisted_metadata,
+        "attrs": _json_safe(attrs),
+        "variables": variables,
+        "non_si_advisories": non_si_advisories,
+    }
+
+
+def _format_file_info(info: Mapping[str, Any]) -> str:
+    grid = info["grid"]
+    nlat, nlon, nlev, ntime = grid["nlat"], grid["nlon"], grid["nlev"], grid["ntime"]
+    lines = [f"File: {info['file']} ({info['format']})"]
+
+    grid_parts: list[str] = []
+    if nlat is not None and nlon is not None:
+        grid_parts.append(f"{nlat}x{nlon} (lat x lon)")
+    if nlev is not None:
+        grid_parts.append(f"{nlev} levels")
+    if ntime is not None:
+        grid_parts.append(f"{ntime} time steps")
+    trunc = info["inferred_truncation"]
+    if trunc is not None:
+        trunc_src = "saved" if info["saved_truncation"] is not None else "inferred"
+        grid_parts.append(f"T{trunc} ({trunc_src})")
+    if grid_parts:
+        lines.append(f"Grid: {', '.join(grid_parts)}")
+
+    extra_dims: Mapping[str, int] = info.get("extra_dims") or {}
+    if extra_dims:
+        extra_str = ", ".join(f"{k}={v}" for k, v in extra_dims.items())
+        lines.append(f"Extra dimensions: {extra_str} (unsupported by DryLBM)")
+
+    vcoord = info["vertical_coord_type"]
+    if vcoord is None:
+        vcoord = "none (surface-only)" if nlev is None else "unknown"
+    v_parts = [vcoord]
+    if info["sigma_range"] is not None:
+        smin, smax = info["sigma_range"]
+        v_parts.append(f"sigma=[{smin:.6g}, {smax:.6g}]")
+    if info["has_sigma_half"]:
+        v_parts.append("sigma_half=present")
+    lines.append(f"Vertical: {', '.join(v_parts)}")
+
+    persisted: Mapping[str, Any] = info["persisted_metadata"]
+    if persisted:
+        meta_str = ", ".join(f"{k}={v}" for k, v in persisted.items())
+        lines.append(f"Persisted metadata: {meta_str}")
+
+    variables: Mapping[str, Mapping[str, Any]] = info["variables"]
+    if variables:
+        lines.append("Variables:")
+        for name, vmeta in variables.items():
+            dims_list = vmeta.get("dims")
+            dims_str = f"dims=({', '.join(dims_list)}), " if dims_list else ""
+            shape_str = "x".join(str(d) for d in vmeta["shape"])
+            units_str = vmeta["units"] if vmeta["units"] is not None else "unspecified"
+            suffix = ""
+            if vmeta["requires_convert_units"]:
+                suffix = f" [non-SI; expected {vmeta['expected_si_units']}, use --convert-units]"
+            lines.append(
+                f"  - {name}: {dims_str}shape=({shape_str}), dtype={vmeta['dtype']}, "
+                f"units={units_str}{suffix}"
+            )
+    else:
+        lines.append("Variables: (none)")
+
+    advisories: list[str] = info["non_si_advisories"]
+    if advisories:
+        lines.append("Unit advisories:")
+        for adv in advisories:
+            lines.append(f"  - {adv}")
+
+    return "\n".join(lines)
+
+
+def _add_prepare_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help=(
+            "Synthesize a regular-grid pressure-level dataset in memory, run the full "
+            "preparation pipeline, and reload with DryLBM.from_netcdf."
+        ),
+    )
+    parser.add_argument("--input", type=Path, help="Combined or pressure-level NetCDF file.")
+    parser.add_argument("--u-file", type=Path, help="NetCDF file containing 3D u.")
+    parser.add_argument("--v-file", type=Path, help="NetCDF file containing 3D v.")
+    parser.add_argument("--t-file", type=Path, help="NetCDF file containing 3D T.")
+    parser.add_argument(
+        "--ps-file", type=Path, help="NetCDF file containing true surface pressure ps/sp."
+    )
+    parser.add_argument(
+        "--surface-file",
+        type=Path,
+        help=(
+            "NetCDF file containing 2 m T and 10 m u/v near-surface anchors "
+            "(enables surface anchors automatically unless --no-surface-anchors is passed)."
+        ),
+    )
+    parser.add_argument("--u-var", help="Variable name for 3D zonal wind.")
+    parser.add_argument("--v-var", help="Variable name for 3D meridional wind.")
+    parser.add_argument("--t-var", help="Variable name for 3D temperature.")
+    parser.add_argument("--ps-var", help="Variable name for true surface pressure.")
+    parser.add_argument("--t2m-var", help="Variable name for 2 m temperature anchor.")
+    parser.add_argument("--u10-var", help="Variable name for 10 m zonal wind anchor.")
+    parser.add_argument("--v10-var", help="Variable name for 10 m meridional wind anchor.")
+    parser.add_argument(
+        "--time-index",
+        type=int,
+        default=None,
+        help="0-based time slice index when input files have multiple time steps.",
+    )
+    parser.add_argument(
+        "-T",
+        "--truncation",
+        type=int,
+        default=21,
+        help="Target spectral truncation (default: 21; use 42 for T42L20).",
+    )
+    parser.add_argument(
+        "-L",
+        "--nlev",
+        type=int,
+        default=20,
+        help="Target number of sigma levels (default: 20).",
+    )
+    parser.add_argument(
+        "--vertical-scheme",
+        choices=("simmons_burridge", "legacy_midpoint", "arakawa_suarez"),
+        default="simmons_burridge",
+        help="Target DryLBM vertical discretization scheme (default: simmons_burridge).",
+    )
+    parser.add_argument(
+        "--hdiff-momentum-mode",
+        choices=("shifted", "legacy", "historical_shifted"),
+        default="shifted",
+        help="Target DryLBM momentum hyper-diffusion mode (default: shifted).",
+    )
+    parser.add_argument(
+        "--vertical-coord",
+        choices=("auto", "pressure", "hybrid"),
+        default="auto",
+        help="Input vertical coordinate type: auto, pressure, or hybrid (default: auto).",
+    )
+    parser.add_argument("--ap-var", help="Variable name for hybrid coordinate ap [Pa].")
+    parser.add_argument("--a-var", help="Variable name for dimensionless hybrid coordinate a.")
+    parser.add_argument("--b-var", help="Variable name for dimensionless hybrid coordinate b.")
+    parser.add_argument("--p0-var", help="Variable name for hybrid reference pressure p0.")
+    parser.add_argument(
+        "--p0",
+        type=_positive_finite_float,
+        default=None,
+        help="Explicit hybrid reference pressure p0 [Pa].",
+    )
+    anchor_group = parser.add_mutually_exclusive_group()
+    anchor_group.add_argument(
+        "--use-surface-anchors",
+        dest="use_surface_anchors",
+        action="store_true",
+        default=None,
+        help="Use 2 m T and 10 m u/v to bracket near-surface sigma levels above ground.",
+    )
+    anchor_group.add_argument(
+        "--no-surface-anchors",
+        dest="use_surface_anchors",
+        action="store_false",
+        help="Disable near-surface anchors (strict pressure-level brackets only).",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Output NetCDF4 basic-state path (required unless --demo is set).",
+    )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Reload the written NetCDF4 file with DryLBM.from_netcdf after writing.",
+    )
+
+
+def _verify_prepared_reload(path: Path) -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(path, spectral_truncate=True) as model:
+            summary = (
+                f"DryLBM.from_netcdf verified: T{model.truncation}L{model.nlev}, "
+                f"nlat={model.nlat}, nlon={model.nlon}, "
+                f"scheme={model.vertical_scheme.name.lower()}"
+            )
+    if caught:
+        messages = "; ".join(str(w.message) for w in caught)
+        raise RuntimeError(f"DryLBM.from_netcdf emitted unexpected warning(s): {messages}")
+    print(summary)
+
+
+def _prepare_and_report(
+    *,
+    source: Any = None,
+    u_source: Any = None,
+    v_source: Any = None,
+    t_source: Any = None,
+    ps_source: Any = None,
+    surface_source: Any = None,
+    truncation: int = 21,
+    nlev: int = 20,
+    vertical_scheme: str = "simmons_burridge",
+    hdiff_momentum_mode: str = "shifted",
+    use_surface_anchors: bool | None = None,
+    vertical_coord: str = "auto",
+    output_path: Path,
+    time_index: int | None = None,
+    u_var: str | None = None,
+    v_var: str | None = None,
+    t_var: str | None = None,
+    ps_var: str | None = None,
+    t2m_var: str | None = None,
+    u10_var: str | None = None,
+    v10_var: str | None = None,
+    ap_var: str | None = None,
+    a_var: str | None = None,
+    b_var: str | None = None,
+    p0_var: str | None = None,
+    p0: float | None = None,
+) -> dict[str, Any]:
+    from .reanalysis import prepare_basic_state
+
+    try:
+        _, diagnostics = prepare_basic_state(
+            source,
+            u_source=u_source,
+            v_source=v_source,
+            t_source=t_source,
+            ps_source=ps_source,
+            surface_source=surface_source,
+            truncation=truncation,
+            nlev=nlev,
+            vertical_scheme=vertical_scheme,
+            hdiff_momentum_mode=hdiff_momentum_mode,
+            use_surface_anchors=use_surface_anchors,
+            vertical_coord=cast(Literal["auto", "pressure", "hybrid"], vertical_coord),
+            output_path=output_path,
+            time_index=time_index,
+            u_var=u_var,
+            v_var=v_var,
+            t_var=t_var,
+            ps_var=ps_var,
+            t2m_var=t2m_var,
+            u10_var=u10_var,
+            v10_var=v10_var,
+            ap_var=ap_var,
+            a_var=a_var,
+            b_var=b_var,
+            p0_var=p0_var,
+            p0=p0,
+            return_diagnostics=True,
+        )
+    except ValueError as exc:
+        if not use_surface_anchors and "use_surface_anchors=True" in str(exc):
+            raise ValueError(f"{exc} (CLI: pass `openlbm prepare --use-surface-anchors`)") from exc
+        raise
+    src_shape = diagnostics["src_shape"]
+    dst_shape = diagnostics["dst_shape"]
+    target_sigma = diagnostics["target_sigma"]
+    anchor_pct_by_level = diagnostics["anchor_pct_by_level"]
+    anchors_enabled = bool(diagnostics["use_surface_anchors"])
+
+    print(
+        f"Prepared T{truncation}L{nlev} basic state "
+        f"(src={src_shape}, dst={dst_shape}, "
+        f"surface_anchors={'enabled' if anchors_enabled else 'disabled'})"
+    )
+    if anchors_enabled:
+        nonzero_levels = [
+            f"sigma={target_sigma[k]:.4f}: {pct:.2f}%"
+            for k, pct in enumerate(anchor_pct_by_level)
+            if pct > 0.0
+        ]
+        summary = ", ".join(nonzero_levels) if nonzero_levels else "0.00% on all levels"
+        print(f"Near-surface anchor coverage: {summary}")
+
+    print(f"Wrote native-sigma basic state: {output_path}")
+    return {
+        "output_path": output_path,
+        "anchor_pct_by_level": anchor_pct_by_level,
+        "total_anchored": diagnostics["total_anchored"],
+        "use_surface_anchors": anchors_enabled,
+    }
+
+
+def _run_prepare_command(args: argparse.Namespace) -> int:
+    from .reanalysis import make_synthetic_reanalysis_dataset
+
+    if args.demo:
+        use_anchors = True if args.use_surface_anchors is None else args.use_surface_anchors
+        demo_ds = make_synthetic_reanalysis_dataset()
+        if args.output is not None:
+            _prepare_and_report(
+                source=demo_ds,
+                surface_source=demo_ds if use_anchors else None,
+                truncation=args.truncation,
+                nlev=args.nlev,
+                vertical_scheme=args.vertical_scheme,
+                hdiff_momentum_mode=args.hdiff_momentum_mode,
+                use_surface_anchors=use_anchors,
+                vertical_coord=args.vertical_coord,
+                output_path=args.output,
+            )
+            _verify_prepared_reload(args.output)
+        else:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                out_path = Path(tmpdir) / "demo_basic_state.nc"
+                _prepare_and_report(
+                    source=demo_ds,
+                    surface_source=demo_ds if use_anchors else None,
+                    truncation=args.truncation,
+                    nlev=args.nlev,
+                    vertical_scheme=args.vertical_scheme,
+                    hdiff_momentum_mode=args.hdiff_momentum_mode,
+                    use_surface_anchors=use_anchors,
+                    vertical_coord=args.vertical_coord,
+                    output_path=out_path,
+                )
+                _verify_prepared_reload(out_path)
+        return 0
+
+    if args.output is None:
+        raise ValueError("--output is required unless --demo is specified")
+
+    u_path = args.u_file or args.input
+    v_path = args.v_file or args.input
+    t_path = args.t_file or args.input
+    ps_path = args.ps_file or args.input
+    if not all((u_path, v_path, t_path, ps_path)):
+        raise ValueError(
+            "Provide --input (or explicit --u-file, --v-file, --t-file, and --ps-file) "
+            "or run with --demo."
+        )
+
+    _prepare_and_report(
+        u_source=u_path,
+        v_source=v_path,
+        t_source=t_path,
+        ps_source=ps_path,
+        surface_source=args.surface_file,
+        truncation=args.truncation,
+        nlev=args.nlev,
+        vertical_scheme=args.vertical_scheme,
+        hdiff_momentum_mode=args.hdiff_momentum_mode,
+        use_surface_anchors=args.use_surface_anchors,
+        vertical_coord=args.vertical_coord,
+        output_path=args.output,
+        time_index=args.time_index,
+        u_var=args.u_var,
+        v_var=args.v_var,
+        t_var=args.t_var,
+        ps_var=args.ps_var,
+        t2m_var=args.t2m_var,
+        u10_var=args.u10_var,
+        v10_var=args.v10_var,
+        ap_var=args.ap_var,
+        a_var=args.a_var,
+        b_var=args.b_var,
+        p0_var=args.p0_var,
+        p0=args.p0,
+    )
+
+    if args.verify:
+        _verify_prepared_reload(args.output)
+    return 0
+
+
 def _run_command(args: argparse.Namespace) -> int:
 
     if args.cmd == "info":
-        with DryLBM(truncation=args.truncation, nlev=args.nlev, num_threads=args.threads) as model:
-            print(
-                f"OpenLBM v{model.version} | T{model.truncation}L{model.nlev} "
-                f"({model.nlat}x{model.nlon} Gaussian grid, {model.nmodes} modes, "
-                f"state_size={model.state_size}, mem={model.memory_bytes / (1024**2):.2f} MB)"
-            )
+        if args.file is not None:
+            if args.truncation is not None or args.nlev is not None:
+                raise ValueError(
+                    "Cannot specify -T/--truncation or -L/--nlev when inspecting a file"
+                )
+            file_info = _inspect_file_metadata(args.file)
+            if args.json:
+                print(json.dumps(file_info, indent=2))
+            else:
+                print(_format_file_info(file_info))
+            return 0
+        truncation = 21 if args.truncation is None else args.truncation
+        nlev = 20 if args.nlev is None else args.nlev
+        with DryLBM(truncation=truncation, nlev=nlev, num_threads=args.threads) as model:
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "version": model.version,
+                            "truncation": model.truncation,
+                            "nlev": model.nlev,
+                            "nlat": model.nlat,
+                            "nlon": model.nlon,
+                            "nmodes": model.nmodes,
+                            "state_size": model.state_size,
+                            "memory_bytes": model.memory_bytes,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(
+                    f"OpenLBM v{model.version} | T{model.truncation}L{model.nlev} "
+                    f"({model.nlat}x{model.nlon} Gaussian grid, {model.nmodes} modes, "
+                    f"state_size={model.state_size}, mem={model.memory_bytes / (1024**2):.2f} MB)"
+                )
         return 0
 
+    if args.cmd == "prepare":
+        return _run_prepare_command(args)
+
     if args.cmd == "convert":
-        data = _prepare_conversion(_read_any(args.input), is_grib_path(args.output))
-        _write_any(args.output, data, time_index=args.time_index)
-        if not is_grib_path(args.input) and is_grib_path(args.output):
-            custom_attrs = sorted(
-                k for k in (data.get("attrs") or {}) if k not in {"Conventions", "source"}
+        to_grib = is_grib_path(args.output)
+        data = _prepare_conversion(_read_any(args.input), to_grib)
+        dropped_attrs = (
+            sorted(k for k in (data.get("attrs") or {}) if k not in {"Conventions", "source"})
+            if not is_grib_path(args.input) and to_grib
+            else None
+        )
+        warned = _write_any(
+            args.output,
+            data,
+            time_index=args.time_index,
+            dropped_attrs=dropped_attrs,
+        )
+        if not warned and dropped_attrs:
+            print(
+                f"openlbm: warning: GRIB2 format drops custom global attributes: "
+                f"{', '.join(dropped_attrs)}",
+                file=sys.stderr,
             )
-            if custom_attrs:
-                print(
-                    f"openlbm: warning: GRIB2 format drops custom global attributes: "
-                    f"{', '.join(custom_attrs)}",
-                    file=sys.stderr,
-                )
         print(f"Converted {args.input} -> {args.output}")
         return 0
 
@@ -586,21 +1251,46 @@ def _run_command(args: argparse.Namespace) -> int:
             pi_damping=args.pi_damping,
             spectral_truncate=args.spectral_truncate,
             transient_only=args.cmd == "integrate" and _supports_transient_only_native(),
+            convert_units=args.convert_units,
         ) as model:
-            forcing = model.read_forcing(args.forcing) if args.forcing is not None else {}
+            is_tty = _stderr_is_tty()
+            show_progress = _resolve_progress_enabled(args, is_tty=is_tty)
+            forcing = (
+                model.read_forcing(args.forcing, convert_units=args.convert_units)
+                if args.forcing is not None
+                else {}
+            )
             if args.cmd == "solve":
-                res = model.solve_steady(
-                    forcing_vor=forcing.get("forcing_vor"),
-                    forcing_div=forcing.get("forcing_div"),
-                    forcing_T=forcing.get("forcing_T"),
-                    forcing_ps=forcing.get("forcing_ps"),
-                    tol=args.tol,
-                    max_iter=args.max_iter,
-                    restart=args.restart,
-                    solver=args.solver,
-                    residual_norm=args.residual_norm,
+                start_msg = (
+                    f"openlbm: solving T{model.truncation}L{model.nlev} "
+                    f"({model.nlat}x{model.nlon}, solver={args.solver}, "
+                    f"tol={args.tol:.1e}, max_iter={args.max_iter})"
                 )
+                with _SolveHeartbeat(
+                    start_msg,
+                    enabled=show_progress,
+                    is_tty=is_tty,
+                    interval=_HEARTBEAT_INTERVAL_SEC,
+                ):
+                    res = model.solve_steady(
+                        forcing_vor=forcing.get("forcing_vor"),
+                        forcing_div=forcing.get("forcing_div"),
+                        forcing_T=forcing.get("forcing_T"),
+                        forcing_ps=forcing.get("forcing_ps"),
+                        tol=args.tol,
+                        max_iter=args.max_iter,
+                        restart=args.restart,
+                        solver=args.solver,
+                        residual_norm=args.residual_norm,
+                    )
                 info = res["info"]
+                if show_progress:
+                    state_txt = "converged" if info.converged else "not converged"
+                    print(
+                        f"openlbm: solve {state_txt} in {info.iterations} iters "
+                        f"(rel_res={info.rel_residual:.2e}, elapsed={info.elapsed_sec:.2f}s)",
+                        file=sys.stderr,
+                    )
                 summary = (
                     f"Solved T{model.truncation}L{model.nlev} ({args.solver}): "
                     f"vertical_scheme={model.vertical_scheme.name.lower()}, "
@@ -611,23 +1301,54 @@ def _run_command(args: argparse.Namespace) -> int:
                 )
             else:
                 initial_state = (
-                    model.read_state(args.initial_state, time_index=args.time_index)
+                    model.read_state(
+                        args.initial_state,
+                        time_index=args.time_index,
+                        convert_units=args.convert_units,
+                    )
                     if args.initial_state is not None
                     else None
                 )
                 try:
-                    res = model.integrate(
-                        forcing_vor=forcing.get("forcing_vor"),
-                        forcing_div=forcing.get("forcing_div"),
-                        forcing_T=forcing.get("forcing_T"),
-                        forcing_ps=forcing.get("forcing_ps"),
-                        initial_state=initial_state,
-                        dt=args.dt,
-                        nsteps=args.nsteps,
-                        scheme=args.scheme,
-                        output_interval=args.output_interval,
-                        include_initial=args.include_initial,
-                    )
+                    if args.output_interval is None:
+                        start_msg = (
+                            f"openlbm: integrating ({args.scheme}, dt={args.dt:g}s, "
+                            f"nsteps={args.nsteps}, "
+                            f"total={_format_sim_time(float(args.nsteps * args.dt))})"
+                        )
+                        with _SolveHeartbeat(
+                            start_msg,
+                            enabled=show_progress,
+                            is_tty=is_tty,
+                            interval=_HEARTBEAT_INTERVAL_SEC,
+                        ):
+                            res = model.integrate(
+                                forcing_vor=forcing.get("forcing_vor"),
+                                forcing_div=forcing.get("forcing_div"),
+                                forcing_T=forcing.get("forcing_T"),
+                                forcing_ps=forcing.get("forcing_ps"),
+                                initial_state=initial_state,
+                                dt=args.dt,
+                                nsteps=args.nsteps,
+                                scheme=args.scheme,
+                                output_interval=None,
+                                include_initial=args.include_initial,
+                                progress=False,
+                            )
+                    else:
+                        res = model.integrate(
+                            forcing_vor=forcing.get("forcing_vor"),
+                            forcing_div=forcing.get("forcing_div"),
+                            forcing_T=forcing.get("forcing_T"),
+                            forcing_ps=forcing.get("forcing_ps"),
+                            initial_state=initial_state,
+                            dt=args.dt,
+                            nsteps=args.nsteps,
+                            scheme=args.scheme,
+                            output_interval=args.output_interval,
+                            include_initial=args.include_initial,
+                            progress=show_progress,
+                        )
                 except RuntimeError as exc:
                     if "non-finite" in str(exc).lower():
                         print(
@@ -647,6 +1368,13 @@ def _run_command(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     return 2
+                if show_progress and args.output_interval is None:
+                    print(
+                        f"openlbm: integrated {info.iterations}/{args.nsteps} steps "
+                        f"(t={_format_sim_time(float(info.iterations * args.dt))}, "
+                        f"elapsed={info.elapsed_sec:.2f}s)",
+                        file=sys.stderr,
+                    )
                 summary = (
                     f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
                     f"dt={args.dt}s, nsteps={args.nsteps}): "
@@ -669,8 +1397,8 @@ def _run_command(args: argparse.Namespace) -> int:
                     else ""
                 )
                 print(
-                    f"Warning: {args.solver} did not converge after {info.iterations} iterations "
-                    f"(rel_res={info.rel_residual:.2e}{extra}).",
+                    f"openlbm: warning: {args.solver} did not converge after {info.iterations} "
+                    f"iterations (rel_res={info.rel_residual:.2e}{extra}).",
                     file=sys.stderr,
                 )
                 if not args.allow_nonconverged:
@@ -693,10 +1421,35 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_info = sub.add_parser("info", help="Display model configuration and memory footprint")
-    p_info.add_argument("-T", "--truncation", type=int, default=21)
-    p_info.add_argument("-L", "--nlev", type=int, default=20)
+    p_info = sub.add_parser(
+        "info", help="Display model configuration/memory footprint or inspect a NetCDF4/GRIB2 file"
+    )
+    p_info.add_argument(
+        "file",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Optional NetCDF4 or GRIB2 file to inspect",
+    )
+    p_info.add_argument(
+        "-T", "--truncation", type=int, default=None, help="Spectral truncation (default: 21)"
+    )
+    p_info.add_argument(
+        "-L", "--nlev", type=int, default=None, help="Number of sigma levels (default: 20)"
+    )
     p_info.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
+    p_info.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit machine-readable JSON output",
+    )
+
+    p_prep = sub.add_parser(
+        "prepare",
+        help="Prepare a native-sigma OpenLBM basic state from pressure/hybrid NetCDF reanalysis",
+    )
+    _add_prepare_args(p_prep)
 
     p_solve = sub.add_parser("solve", help="Solve steady linear response L(x) + f = 0")
     _add_model_run_args(p_solve)
@@ -781,6 +1534,9 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    prev_formatwarning = warnings.formatwarning
+    if not args.debug:
+        warnings.formatwarning = _cli_formatwarning
     try:
         return _run_command(args)
     except KeyboardInterrupt:
@@ -793,6 +1549,8 @@ def main(argv: list[str] | None = None) -> int:
             raise
         print(f"openlbm: error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        warnings.formatwarning = prev_formatwarning
 
 
 if __name__ == "__main__":
