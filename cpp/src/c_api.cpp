@@ -161,7 +161,11 @@ void set_create_error(const char* msg) noexcept {
 }
 
 int set_err(const OpenLBMHandle* h, const char* msg) noexcept {
-    if (!h || !h->error_table) return -1;
+    if (!h) {
+        set_create_error("null handle");
+        return -1;
+    }
+    if (!h->error_table) return -1;
     const char* text = (msg && msg[0] != '\0') ? msg : "unknown error";
     auto& tbl = *h->error_table;
     auto& reg = thread_error_registry();
@@ -251,7 +255,10 @@ void clear_err(const OpenLBMHandle* h) noexcept {
 }
 
 template <typename Fn> int guard_call(const OpenLBMHandle* h, Fn&& fn) noexcept {
-    if (!h) return -1;
+    if (!h) {
+        set_create_error("null handle");
+        return -1;
+    }
     clear_err(h);
     try {
         return fn();
@@ -1246,7 +1253,7 @@ int openlbm_is_grid_quadratic(const OpenLBMHandle* h) {
 
 int openlbm_get_grid(const OpenLBMHandle* h, double* lat_deg, double* lon_deg,
                      double* gauss_weights, double* sigma) {
-    if (!h) return -1;
+    if (!h) return set_err(h, "null handle");
     clear_err(h);
     if (lat_deg) std::copy(h->grid.lat_deg.begin(), h->grid.lat_deg.end(), lat_deg);
     if (lon_deg) std::copy(h->grid.lon_deg.begin(), h->grid.lon_deg.end(), lon_deg);
@@ -1257,7 +1264,7 @@ int openlbm_get_grid(const OpenLBMHandle* h, double* lat_deg, double* lon_deg,
 
 int openlbm_get_vertical_grid(const OpenLBMHandle* h, double* sigma_half, double* dsigma,
                               double* hydro_G, double* omega_W) {
-    if (!h) return -1;
+    if (!h) return set_err(h, "null handle");
     clear_err(h);
     if (sigma_half) std::copy(h->grid.sigma_half.begin(), h->grid.sigma_half.end(), sigma_half);
     if (dsigma) std::copy(h->grid.dsigma.begin(), h->grid.dsigma.end(), dsigma);
@@ -1272,13 +1279,13 @@ int openlbm_get_num_threads(const OpenLBMHandle* h) {
 }
 
 int openlbm_get_hdiff_momentum_mode(const OpenLBMHandle* h) {
-    if (!h) return -1;
+    if (!h) return set_err(h, "null handle");
     return h->cfg.hdiff_momentum_mode;
 }
 
 int openlbm_get_damping_profiles(const OpenLBMHandle* h, double* rayleigh_vor, double* rayleigh_div,
                                  double* newtonian_T) {
-    if (!h) return -1;
+    if (!h) return set_err(h, "null handle");
     clear_err(h);
     if (rayleigh_vor)
         std::copy(h->cfg.rayleigh_vor.begin(), h->cfg.rayleigh_vor.end(), rayleigh_vor);
@@ -1288,10 +1295,65 @@ int openlbm_get_damping_profiles(const OpenLBMHandle* h, double* rayleigh_vor, d
     return 0;
 }
 
+int openlbm_get_config_v2(const OpenLBMHandle* h, OpenLBMConfigV2* out_cfg) {
+    if (!h) return set_err(h, "null handle");
+    if (!out_cfg) return set_err(h, "openlbm_get_config_v2: null out_cfg");
+    if (out_cfg->struct_size < OPENLBM_CONFIG_V2_MIN_SIZE) {
+        return set_err(
+            h, "openlbm_get_config_v2: out_cfg->struct_size must be >= OPENLBM_CONFIG_V2_MIN_SIZE");
+    }
+    clear_err(h);
+    const std::size_t caller_size = out_cfg->struct_size;
+    const std::size_t copy_size = std::min(caller_size, sizeof(OpenLBMConfigV2));
+    OpenLBMConfigV2 tmp{};
+    tmp.struct_size = copy_size;
+    tmp.abi_version = OPENLBM_CONFIG_V2_ABI_VERSION;
+    tmp.truncation = h->cfg.truncation;
+    tmp.nlat = h->cfg.nlat;
+    tmp.nlon = h->cfg.nlon;
+    tmp.nlev = h->cfg.nlev;
+    tmp.sigma = nullptr;
+    tmp.radius = h->cfg.radius;
+    tmp.omega = h->cfg.omega;
+    tmp.gravity = h->cfg.gravity;
+    tmp.r_gas = h->cfg.r_gas;
+    tmp.cp = h->cfg.cp;
+    tmp.p_ref = h->cfg.p_ref;
+    tmp.hdiff_order = h->cfg.hdiff_order;
+    tmp.hdiff_efold_sec = h->cfg.hdiff_efold_sec;
+    tmp.rayleigh_vor = nullptr;
+    tmp.rayleigh_div = nullptr;
+    tmp.newtonian_T = nullptr;
+    tmp.pi_damping = h->cfg.pi_damping;
+    tmp.num_threads = h->cfg.num_threads;
+    tmp.sigma_half = nullptr;
+    tmp.vertical_scheme = static_cast<int>(h->cfg.vertical_scheme);
+    tmp.allow_aliased_grid = 0;
+    tmp.hdiff_momentum_mode = h->cfg.hdiff_momentum_mode;
+    std::memset(out_cfg, 0, caller_size);
+    std::memcpy(out_cfg, &tmp, copy_size);
+    return 0;
+}
+
+int openlbm_is_transient_only(const OpenLBMHandle* h) {
+    if (!h) return set_err(h, "null handle");
+    return h->transient_only ? 1 : 0;
+}
+
+int openlbm_is_basic_state_rest(const OpenLBMHandle* h) {
+    if (!h) return set_err(h, "null handle");
+    if (!h->bs) return set_err(h, "is_basic_state_rest: basic state not initialized");
+    return h->bs->is_rest ? 1 : 0;
+}
+
 int openlbm_experimental_weak_ft_damping_profiles(int nlev, const double* sigma,
                                                   double* rayleigh_vor, double* rayleigh_div,
                                                   double* newtonian_T, double* hdiff_efold_sec) {
-    if (nlev <= 0 || nlev > openlbm::kMaxNlev) return -1;
+    clear_create_error();
+    if (nlev <= 0 || nlev > openlbm::kMaxNlev) {
+        set_create_error("experimental_weak_ft_damping_profiles: nlev out of valid range");
+        return -1;
+    }
     try {
         std::vector<double> sig_vec =
             sigma ? std::vector<double>(sigma, sigma + nlev) : openlbm::default_sigma_levels(nlev);
@@ -1303,7 +1365,11 @@ int openlbm_experimental_weak_ft_damping_profiles(int nlev, const double* sigma,
         if (newtonian_T) std::copy(n_T.begin(), n_T.end(), newtonian_T);
         if (hdiff_efold_sec) *hdiff_efold_sec = efold;
         return 0;
+    } catch (const std::exception& e) {
+        set_create_error(e.what());
+        return -1;
     } catch (...) {
+        set_create_error("unknown C++ exception");
         return -1;
     }
 }
@@ -1499,7 +1565,7 @@ int openlbm_set_basic_state_grid(OpenLBMHandle* h, const double* u, const double
 
 int openlbm_get_basic_state_grid(const OpenLBMHandle* h, double* u, double* v, double* T,
                                  double* ps) {
-    if (!h) return -1;
+    if (!h) return set_err(h, "null handle");
     if (!h->bs) return set_err(h, "get_basic_state_grid: basic state not initialized");
     clear_err(h);
     const auto& g = h->grid;
@@ -1832,7 +1898,7 @@ int openlbm_solve_steady_grid_with_norm(const OpenLBMHandle* h, const double* f_
                                         double* out_v, double* out_vor, double* out_div,
                                         double* out_T, double* out_ps, OpenLBMSolveInfoEx* info_ex,
                                         OpenLBMResidualDiagnostics* diag) {
-    if (!h) return -1;
+    if (!h) return set_err(h, "null handle");
     if (h->transient_only) return set_err(h, "steady solve unavailable on a transient-only handle");
     if (info_ex && info_ex->struct_size < sizeof(std::size_t)) {
         return set_err(
@@ -1872,7 +1938,7 @@ int openlbm_solve_steady_grid_ex(const OpenLBMHandle* h, const double* f_vor, co
                                  int max_iter, int restart, int solver_type, double* out_u,
                                  double* out_v, double* out_vor, double* out_div, double* out_T,
                                  double* out_ps, OpenLBMSolveInfoEx* info_ex) {
-    if (!h) return -1;
+    if (!h) return set_err(h, "null handle");
     if (h->transient_only) return set_err(h, "steady solve unavailable on a transient-only handle");
     if (info_ex && info_ex->struct_size < sizeof(std::size_t)) {
         return set_err(
@@ -1932,7 +1998,7 @@ int openlbm_integrate_grid_ex(const OpenLBMHandle* h, const double* f_vor, const
                               int nsteps, int scheme, double* out_u, double* out_v, double* out_vor,
                               double* out_div, double* out_T, double* out_ps,
                               OpenLBMSolveInfoEx* info_ex) {
-    if (!h) return -1;
+    if (!h) return set_err(h, "null handle");
     if (info_ex && info_ex->struct_size < sizeof(std::size_t)) {
         return set_err(h,
                        "openlbm_integrate_grid_ex: info_ex->struct_size must be >= sizeof(size_t)");
@@ -1941,6 +2007,36 @@ int openlbm_integrate_grid_ex(const OpenLBMHandle* h, const double* f_vor, const
         h, f_vor, f_div, f_T, f_ps, f_ps_is_pa, out_u, out_v, out_vor, out_div, out_T, out_ps,
         [&](const double* f_spec, double* x_spec) {
             return openlbm_integrate_spec_ex(h, nullptr, f_spec, dt, nsteps, scheme, x_spec,
+                                             info_ex);
+        });
+}
+
+int openlbm_integrate_grid_from_state_ex(const OpenLBMHandle* h, const double* x0_vor,
+                                         const double* x0_div, const double* x0_T,
+                                         const double* x0_ps, int x0_ps_is_pa, const double* f_vor,
+                                         const double* f_div, const double* f_T, const double* f_ps,
+                                         int f_ps_is_pa, double dt, int nsteps, int scheme,
+                                         double* out_u, double* out_v, double* out_vor,
+                                         double* out_div, double* out_T, double* out_ps,
+                                         OpenLBMSolveInfoEx* info_ex) {
+    if (!h) return set_err(h, "null handle");
+    if (info_ex && info_ex->struct_size < sizeof(std::size_t)) {
+        return set_err(h, "openlbm_integrate_grid_from_state_ex: info_ex->struct_size must be >= "
+                          "sizeof(size_t)");
+    }
+    return run_grid_spectral_pipeline(
+        h, f_vor, f_div, f_T, f_ps, f_ps_is_pa, out_u, out_v, out_vor, out_div, out_T, out_ps,
+        [&](const double* f_spec, double* x_spec) -> int {
+            const double* x0_ptr = nullptr;
+            std::vector<double> x0_spec;
+            if (x0_vor || x0_div || x0_T || x0_ps) {
+                x0_spec.assign(static_cast<std::size_t>(h->grid.state_size), 0.0);
+                const int rc = openlbm_state_grid_to_spec(h, x0_vor, x0_div, x0_T, x0_ps,
+                                                          x0_ps_is_pa, x0_spec.data());
+                if (rc != 0) return rc;
+                x0_ptr = x0_spec.data();
+            }
+            return openlbm_integrate_spec_ex(h, x0_ptr, f_spec, dt, nsteps, scheme, x_spec,
                                              info_ex);
         });
 }
