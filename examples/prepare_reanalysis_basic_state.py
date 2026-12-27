@@ -74,7 +74,11 @@ def prepare_basic_state(
     u10_var: str | None = None,
     v10_var: str | None = None,
 ) -> dict[str, object]:
-    """Run the preparation pipeline via :mod:`openlbm.cli` and print diagnostics."""
+    """Run the preparation pipeline via :mod:`openlbm.cli` and print diagnostics.
+
+    Delegates to :func:`openlbm.reanalysis.prepare_basic_state` with
+    ``return_diagnostics=True``.
+    """
     return _prepare_and_report(
         u_source=ds_u,
         v_source=ds_v,

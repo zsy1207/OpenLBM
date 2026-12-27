@@ -39,13 +39,16 @@ def test_prepare_basic_state_surface_source_auto_enables_anchors() -> None:
     ds_pl = ds_demo[["u", "v", "t", "sp"]].copy(deep=True)
     ds_sfc = ds_demo[["t2m", "u10", "v10"]].copy(deep=True)
 
-    # Without surface_source and without use_surface_anchors, underground levels fail with CLI hint.
-    with pytest.raises(ValueError, match=r"openlbm prepare --use-surface-anchors"):
+    # Without surface_source and without use_surface_anchors, underground levels fail cleanly
+    # without leaking CLI flags into core library errors.
+    with pytest.raises(ValueError, match=r"use_surface_anchors=True") as exc_info:
         prepare_basic_state(ds_pl, truncation=7, nlev=20)
+    assert "--use-surface-anchors" not in str(exc_info.value)
 
     # Passing surface_source automatically enables anchors and succeeds with zero warnings.
     ds_out = prepare_basic_state(ds_pl, surface_source=ds_sfc, truncation=7, nlev=20)
     assert isinstance(ds_out, xr.Dataset)
+    assert ds_out.attrs["reanalysis_use_surface_anchors"] == 1
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with DryLBM.from_xarray(ds_out, spectral_truncate=True) as model:
@@ -186,7 +189,174 @@ def test_cli_prepare_surface_file_auto_anchors_and_override(tmp_path: Path) -> N
     )
     assert proc_off.returncode != 0
     assert "unsupported masked points" in (proc_off.stdout + proc_off.stderr)
+    assert "openlbm prepare --use-surface-anchors" in (proc_off.stdout + proc_off.stderr)
     assert not out_disabled.exists()
+
+
+def test_cli_prepare_swapped_cf_height_order_and_no_surface_anchors(tmp_path: Path) -> None:
+    """CLI prepare selects 2 m/10 m CF anchors independent of 100 m variable order and honors --no-surface-anchors."""
+    cli = resolve_openlbm_cli()
+    env = _clean_env()
+
+    ds_base = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+    ref = prepare_basic_state(ds_base, truncation=7, nlev=20, use_surface_anchors=True)
+
+    lat_vals = ds_base["latitude"].values
+    lon_vals = ds_base["longitude"].values
+    t2m_vals = ds_base["t2m"].values
+    u10_vals = ds_base["u10"].values
+    v10_vals = ds_base["v10"].values
+    t100m_vals = t2m_vals - 20.23
+    u100m_vals = u10_vals + 15.0
+    v100m_vals = v10_vals - 12.0
+
+    # Put 100 m CF-height variables BEFORE 2 m / 10 m variables in a separate surface file.
+    pl_path = tmp_path / "pl_in.nc"
+    sfc_swapped_path = tmp_path / "sfc_swapped_2m_100m.nc"
+    ds_base[["u", "v", "t", "sp"]].to_netcdf(pl_path)
+
+    ds_sfc_swapped = xr.Dataset(
+        data_vars={
+            "temp_100m": (
+                ("latitude", "longitude"),
+                t100m_vals,
+                {
+                    "units": "K",
+                    "standard_name": "air_temperature",
+                    "coordinates": "height_100m",
+                },
+            ),
+            "wind_u_100m": (
+                ("latitude", "longitude"),
+                u100m_vals,
+                {
+                    "units": "m s-1",
+                    "standard_name": "eastward_wind",
+                    "coordinates": "height_100m",
+                },
+            ),
+            "wind_v_100m": (
+                ("latitude", "longitude"),
+                v100m_vals,
+                {
+                    "units": "m s-1",
+                    "standard_name": "northward_wind",
+                    "coordinates": "height_100m",
+                },
+            ),
+            "temp_2m": (
+                ("latitude", "longitude"),
+                t2m_vals,
+                {
+                    "units": "K",
+                    "standard_name": "air_temperature",
+                    "coordinates": "height_2m",
+                },
+            ),
+            "wind_u_10m": (
+                ("latitude", "longitude"),
+                u10_vals,
+                {
+                    "units": "m s-1",
+                    "standard_name": "eastward_wind",
+                    "coordinates": "height_10m",
+                },
+            ),
+            "wind_v_10m": (
+                ("latitude", "longitude"),
+                v10_vals,
+                {
+                    "units": "m s-1",
+                    "standard_name": "northward_wind",
+                    "coordinates": "height_10m",
+                },
+            ),
+        },
+        coords={
+            "latitude": ("latitude", lat_vals, {"units": "degrees_north"}),
+            "longitude": ("longitude", lon_vals, {"units": "degrees_east"}),
+            "height_2m": ((), 2.0, {"units": "m", "standard_name": "height", "positive": "up"}),
+            "height_10m": ((), 10.0, {"units": "m", "standard_name": "height", "positive": "up"}),
+            "height_100m": (
+                (),
+                100.0,
+                {"units": "m", "standard_name": "height", "positive": "up"},
+            ),
+        },
+    )
+    ds_sfc_swapped.to_netcdf(sfc_swapped_path)
+
+    # 1. --surface-file auto-enables anchors and picks 2 m / 10 m even though 100 m appears first.
+    out_nc = tmp_path / "swapped_out.nc"
+    proc_ok = subprocess.run(
+        [
+            *cli,
+            "prepare",
+            "--input",
+            str(pl_path),
+            "--surface-file",
+            str(sfc_swapped_path),
+            "-T",
+            "7",
+            "-L",
+            "20",
+            "--output",
+            str(out_nc),
+            "--verify",
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ok.returncode == 0, f"STDOUT:\n{proc_ok.stdout}\nSTDERR:\n{proc_ok.stderr}"
+    assert "surface_anchors=enabled" in proc_ok.stdout
+    assert "DryLBM.from_netcdf verified: T7L20" in proc_ok.stdout
+    with xr.open_dataset(out_nc) as ds_out:
+        assert int(ds_out.attrs["reanalysis_use_surface_anchors"]) == 1
+        assert int(ds_out.attrs["reanalysis_total_anchored"]) > 0
+        for name in ("u", "v", "T", "ps"):
+            np.testing.assert_allclose(
+                ds_out[name].values, ref[name].values, rtol=1e-13, atol=1e-13
+            )
+
+    # 2. Same swapped surface file with --no-surface-anchors rejects underground levels with CLI hint.
+    out_disabled = tmp_path / "swapped_disabled.nc"
+    proc_off = subprocess.run(
+        [
+            *cli,
+            "prepare",
+            "--input",
+            str(pl_path),
+            "--surface-file",
+            str(sfc_swapped_path),
+            "--no-surface-anchors",
+            "-T",
+            "7",
+            "-L",
+            "20",
+            "--output",
+            str(out_disabled),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_off.returncode != 0
+    combined = proc_off.stdout + proc_off.stderr
+    assert "unsupported masked points" in combined
+    assert "openlbm prepare --use-surface-anchors" in combined
+    assert not out_disabled.exists()
+
+    # 3. Packaged CLI must call public prepare_basic_state(..., return_diagnostics=True).
+    cli_src = (Path(__file__).resolve().parents[1] / "python" / "openlbm" / "cli.py").read_text(
+        encoding="utf-8"
+    )
+    assert "_prepare_basic_state_with_diagnostics" not in cli_src
+    assert "return_diagnostics=True" in cli_src
 
 
 def test_cli_prepare_hybrid_and_overrides(tmp_path: Path) -> None:

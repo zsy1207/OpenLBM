@@ -13,7 +13,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <type_traits>
 #include <utility>
+
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#include <immintrin.h>
+#endif
 
 #include "openlbm/portability.hpp"
 
@@ -147,16 +152,247 @@ inline void split_gemv_assign(int rows, int cols, const R* a, std::size_t ld, co
     }
 }
 
-// C += sign * A * B with A rows x inner, B inner x cols; tiled over rows of A and C.
+// 4-column micro-kernel: C(:, 0:4) += sign * A(:, 0:kb) * B(0:kb, 0:4) with kb <= kSplitBlock.
+template <typename R>
+inline void split_gemm_panel4(int len, int kb, const R* OPENLBM_RESTRICT ap, std::size_t lda,
+                              const R* OPENLBM_RESTRICT b, std::size_t ldb, R* OPENLBM_RESTRICT c,
+                              std::size_t ldc, R sign) noexcept {
+    R bp[kSplitBlock * 8];
+    const R* b0r = b;
+    const R* b0i = b + ldb;
+    const R* b1r = b + 2 * ldb;
+    const R* b1i = b + 3 * ldb;
+    const R* b2r = b + 4 * ldb;
+    const R* b2i = b + 5 * ldb;
+    const R* b3r = b + 6 * ldb;
+    const R* b3i = b + 7 * ldb;
+    for (int k = 0; k < kb; ++k) {
+        R* bk = bp + 8 * k;
+        bk[0] = sign * b0r[k];
+        bk[1] = sign * b0i[k];
+        bk[2] = sign * b1r[k];
+        bk[3] = sign * b1i[k];
+        bk[4] = sign * b2r[k];
+        bk[5] = sign * b2i[k];
+        bk[6] = sign * b3r[k];
+        bk[7] = sign * b3i[k];
+    }
+    R* OPENLBM_RESTRICT c0r = c;
+    R* OPENLBM_RESTRICT c0i = c + ldc;
+    R* OPENLBM_RESTRICT c1r = c + 2 * ldc;
+    R* OPENLBM_RESTRICT c1i = c + 3 * ldc;
+    R* OPENLBM_RESTRICT c2r = c + 4 * ldc;
+    R* OPENLBM_RESTRICT c2i = c + 5 * ldc;
+    R* OPENLBM_RESTRICT c3r = c + 6 * ldc;
+    R* OPENLBM_RESTRICT c3i = c + 7 * ldc;
+
+    int i = 0;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    if constexpr (std::is_same_v<R, float>) {
+        for (; i + 8 <= len; i += 8) {
+            __m256 cr0 = _mm256_loadu_ps(c0r + i);
+            __m256 ci0 = _mm256_loadu_ps(c0i + i);
+            __m256 cr1 = _mm256_loadu_ps(c1r + i);
+            __m256 ci1 = _mm256_loadu_ps(c1i + i);
+            __m256 cr2 = _mm256_loadu_ps(c2r + i);
+            __m256 ci2 = _mm256_loadu_ps(c2i + i);
+            __m256 cr3 = _mm256_loadu_ps(c3r + i);
+            __m256 ci3 = _mm256_loadu_ps(c3i + i);
+            const R* ak = ap + i;
+            const R* bk = bp;
+            for (int k = 0; k < kb; ++k, ak += 2 * lda, bk += 8) {
+                const __m256 ar = _mm256_loadu_ps(ak);
+                const __m256 ai = _mm256_loadu_ps(ak + lda);
+
+                __m256 br = _mm256_set1_ps(bk[0]);
+                __m256 bi = _mm256_set1_ps(bk[1]);
+                cr0 = _mm256_fmadd_ps(ar, br, cr0);
+                cr0 = _mm256_fnmadd_ps(ai, bi, cr0);
+                ci0 = _mm256_fmadd_ps(ar, bi, ci0);
+                ci0 = _mm256_fmadd_ps(ai, br, ci0);
+
+                br = _mm256_set1_ps(bk[2]);
+                bi = _mm256_set1_ps(bk[3]);
+                cr1 = _mm256_fmadd_ps(ar, br, cr1);
+                cr1 = _mm256_fnmadd_ps(ai, bi, cr1);
+                ci1 = _mm256_fmadd_ps(ar, bi, ci1);
+                ci1 = _mm256_fmadd_ps(ai, br, ci1);
+
+                br = _mm256_set1_ps(bk[4]);
+                bi = _mm256_set1_ps(bk[5]);
+                cr2 = _mm256_fmadd_ps(ar, br, cr2);
+                cr2 = _mm256_fnmadd_ps(ai, bi, cr2);
+                ci2 = _mm256_fmadd_ps(ar, bi, ci2);
+                ci2 = _mm256_fmadd_ps(ai, br, ci2);
+
+                br = _mm256_set1_ps(bk[6]);
+                bi = _mm256_set1_ps(bk[7]);
+                cr3 = _mm256_fmadd_ps(ar, br, cr3);
+                cr3 = _mm256_fnmadd_ps(ai, bi, cr3);
+                ci3 = _mm256_fmadd_ps(ar, bi, ci3);
+                ci3 = _mm256_fmadd_ps(ai, br, ci3);
+            }
+            _mm256_storeu_ps(c0r + i, cr0);
+            _mm256_storeu_ps(c0i + i, ci0);
+            _mm256_storeu_ps(c1r + i, cr1);
+            _mm256_storeu_ps(c1i + i, ci1);
+            _mm256_storeu_ps(c2r + i, cr2);
+            _mm256_storeu_ps(c2i + i, ci2);
+            _mm256_storeu_ps(c3r + i, cr3);
+            _mm256_storeu_ps(c3i + i, ci3);
+        }
+    } else if constexpr (std::is_same_v<R, double>) {
+        for (; i + 4 <= len; i += 4) {
+            __m256d cr0 = _mm256_loadu_pd(c0r + i);
+            __m256d ci0 = _mm256_loadu_pd(c0i + i);
+            __m256d cr1 = _mm256_loadu_pd(c1r + i);
+            __m256d ci1 = _mm256_loadu_pd(c1i + i);
+            __m256d cr2 = _mm256_loadu_pd(c2r + i);
+            __m256d ci2 = _mm256_loadu_pd(c2i + i);
+            __m256d cr3 = _mm256_loadu_pd(c3r + i);
+            __m256d ci3 = _mm256_loadu_pd(c3i + i);
+            const R* ak = ap + i;
+            const R* bk = bp;
+            for (int k = 0; k < kb; ++k, ak += 2 * lda, bk += 8) {
+                const __m256d ar = _mm256_loadu_pd(ak);
+                const __m256d ai = _mm256_loadu_pd(ak + lda);
+
+                __m256d br = _mm256_set1_pd(bk[0]);
+                __m256d bi = _mm256_set1_pd(bk[1]);
+                cr0 = _mm256_fmadd_pd(ar, br, cr0);
+                cr0 = _mm256_fnmadd_pd(ai, bi, cr0);
+                ci0 = _mm256_fmadd_pd(ar, bi, ci0);
+                ci0 = _mm256_fmadd_pd(ai, br, ci0);
+
+                br = _mm256_set1_pd(bk[2]);
+                bi = _mm256_set1_pd(bk[3]);
+                cr1 = _mm256_fmadd_pd(ar, br, cr1);
+                cr1 = _mm256_fnmadd_pd(ai, bi, cr1);
+                ci1 = _mm256_fmadd_pd(ar, bi, ci1);
+                ci1 = _mm256_fmadd_pd(ai, br, ci1);
+
+                br = _mm256_set1_pd(bk[4]);
+                bi = _mm256_set1_pd(bk[5]);
+                cr2 = _mm256_fmadd_pd(ar, br, cr2);
+                cr2 = _mm256_fnmadd_pd(ai, bi, cr2);
+                ci2 = _mm256_fmadd_pd(ar, bi, ci2);
+                ci2 = _mm256_fmadd_pd(ai, br, ci2);
+
+                br = _mm256_set1_pd(bk[6]);
+                bi = _mm256_set1_pd(bk[7]);
+                cr3 = _mm256_fmadd_pd(ar, br, cr3);
+                cr3 = _mm256_fnmadd_pd(ai, bi, cr3);
+                ci3 = _mm256_fmadd_pd(ar, bi, ci3);
+                ci3 = _mm256_fmadd_pd(ai, br, ci3);
+            }
+            _mm256_storeu_pd(c0r + i, cr0);
+            _mm256_storeu_pd(c0i + i, ci0);
+            _mm256_storeu_pd(c1r + i, cr1);
+            _mm256_storeu_pd(c1i + i, ci1);
+            _mm256_storeu_pd(c2r + i, cr2);
+            _mm256_storeu_pd(c2i + i, ci2);
+            _mm256_storeu_pd(c3r + i, cr3);
+            _mm256_storeu_pd(c3i + i, ci3);
+        }
+    }
+#else
+    constexpr int kChunk = std::is_same_v<R, float> ? 4 : 2;
+    for (; i + kChunk <= len; i += kChunk) {
+        R cr0[kChunk], ci0[kChunk], cr1[kChunk], ci1[kChunk];
+        R cr2[kChunk], ci2[kChunk], cr3[kChunk], ci3[kChunk];
+        for (int t = 0; t < kChunk; ++t) {
+            cr0[t] = c0r[i + t];
+            ci0[t] = c0i[i + t];
+            cr1[t] = c1r[i + t];
+            ci1[t] = c1i[i + t];
+            cr2[t] = c2r[i + t];
+            ci2[t] = c2i[i + t];
+            cr3[t] = c3r[i + t];
+            ci3[t] = c3i[i + t];
+        }
+        const R* ak = ap + i;
+        const R* bk = bp;
+        for (int k = 0; k < kb; ++k, ak += 2 * lda, bk += 8) {
+            const R b0r_k = bk[0], b0i_k = bk[1];
+            const R b1r_k = bk[2], b1i_k = bk[3];
+            const R b2r_k = bk[4], b2i_k = bk[5];
+            const R b3r_k = bk[6], b3i_k = bk[7];
+            for (int t = 0; t < kChunk; ++t) {
+                const R ar = ak[t];
+                const R ai = ak[lda + static_cast<std::size_t>(t)];
+                cr0[t] += ar * b0r_k - ai * b0i_k;
+                ci0[t] += ar * b0i_k + ai * b0r_k;
+                cr1[t] += ar * b1r_k - ai * b1i_k;
+                ci1[t] += ar * b1i_k + ai * b1r_k;
+                cr2[t] += ar * b2r_k - ai * b2i_k;
+                ci2[t] += ar * b2i_k + ai * b2r_k;
+                cr3[t] += ar * b3r_k - ai * b3i_k;
+                ci3[t] += ar * b3i_k + ai * b3r_k;
+            }
+        }
+        for (int t = 0; t < kChunk; ++t) {
+            c0r[i + t] = cr0[t];
+            c0i[i + t] = ci0[t];
+            c1r[i + t] = cr1[t];
+            c1i[i + t] = ci1[t];
+            c2r[i + t] = cr2[t];
+            c2i[i + t] = ci2[t];
+            c3r[i + t] = cr3[t];
+            c3i[i + t] = ci3[t];
+        }
+    }
+#endif
+    for (; i < len; ++i) {
+        R cr0 = c0r[i], ci0 = c0i[i];
+        R cr1 = c1r[i], ci1 = c1i[i];
+        R cr2 = c2r[i], ci2 = c2i[i];
+        R cr3 = c3r[i], ci3 = c3i[i];
+        const R* ak = ap + i;
+        const R* bk = bp;
+        for (int k = 0; k < kb; ++k, ak += 2 * lda, bk += 8) {
+            const R ar = ak[0];
+            const R ai = ak[lda];
+            cr0 += ar * bk[0] - ai * bk[1];
+            ci0 += ar * bk[1] + ai * bk[0];
+            cr1 += ar * bk[2] - ai * bk[3];
+            ci1 += ar * bk[3] + ai * bk[2];
+            cr2 += ar * bk[4] - ai * bk[5];
+            ci2 += ar * bk[5] + ai * bk[4];
+            cr3 += ar * bk[6] - ai * bk[7];
+            ci3 += ar * bk[7] + ai * bk[6];
+        }
+        c0r[i] = cr0;
+        c0i[i] = ci0;
+        c1r[i] = cr1;
+        c1i[i] = ci1;
+        c2r[i] = cr2;
+        c2i[i] = ci2;
+        c3r[i] = cr3;
+        c3i[i] = ci3;
+    }
+}
+
+// C += sign * A * B with A rows x inner, B inner x cols; tiled over rows and inner dimension.
 template <typename R>
 inline void split_gemm(int rows, int cols, int inner, const R* a, std::size_t lda, const R* b,
                        std::size_t ldb, R* c, std::size_t ldc, R sign = R(1)) noexcept {
+    if (rows <= 0 || cols <= 0 || inner <= 0) return;
     for (int i0 = 0; i0 < rows; i0 += kSplitRowTile) {
         const int len = std::min(kSplitRowTile, rows - i0);
-        for (int j = 0; j < cols; ++j) {
-            const R* bj = b + 2 * static_cast<std::size_t>(j) * ldb;
-            R* cj = c + 2 * static_cast<std::size_t>(j) * ldc + i0;
-            split_gemv(len, inner, a + i0, lda, bj, bj + ldb, cj, cj + ldc, sign);
+        for (int k0 = 0; k0 < inner; k0 += kSplitBlock) {
+            const int kb = std::min(kSplitBlock, inner - k0);
+            const R* ap = a + 2 * static_cast<std::size_t>(k0) * lda + i0;
+            int j = 0;
+            for (; j + 4 <= cols; j += 4) {
+                const R* bj = b + 2 * static_cast<std::size_t>(j) * ldb + k0;
+                R* cj = c + 2 * static_cast<std::size_t>(j) * ldc + i0;
+                split_gemm_panel4(len, kb, ap, lda, bj, ldb, cj, ldc, sign);
+            }
+            for (; j < cols; ++j) {
+                const R* bj = b + 2 * static_cast<std::size_t>(j) * ldb + k0;
+                R* cj = c + 2 * static_cast<std::size_t>(j) * ldc + i0;
+                split_gemv(len, kb, ap, lda, bj, bj + ldb, cj, cj + ldc, sign);
+            }
         }
     }
 }

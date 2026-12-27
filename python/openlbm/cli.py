@@ -10,7 +10,7 @@ import tempfile
 import warnings
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 import numpy as np
 
@@ -894,36 +894,42 @@ def _prepare_and_report(
     p0_var: str | None = None,
     p0: float | None = None,
 ) -> dict[str, Any]:
-    from .reanalysis import _prepare_basic_state_with_diagnostics
+    from .reanalysis import prepare_basic_state
 
-    _, diagnostics = _prepare_basic_state_with_diagnostics(
-        source,
-        u_source=u_source,
-        v_source=v_source,
-        t_source=t_source,
-        ps_source=ps_source,
-        surface_source=surface_source,
-        truncation=truncation,
-        nlev=nlev,
-        vertical_scheme=vertical_scheme,
-        hdiff_momentum_mode=hdiff_momentum_mode,
-        use_surface_anchors=use_surface_anchors,
-        vertical_coord=vertical_coord,  # type: ignore[arg-type]
-        output_path=output_path,
-        time_index=time_index,
-        u_var=u_var,
-        v_var=v_var,
-        t_var=t_var,
-        ps_var=ps_var,
-        t2m_var=t2m_var,
-        u10_var=u10_var,
-        v10_var=v10_var,
-        ap_var=ap_var,
-        a_var=a_var,
-        b_var=b_var,
-        p0_var=p0_var,
-        p0=p0,
-    )
+    try:
+        _, diagnostics = prepare_basic_state(
+            source,
+            u_source=u_source,
+            v_source=v_source,
+            t_source=t_source,
+            ps_source=ps_source,
+            surface_source=surface_source,
+            truncation=truncation,
+            nlev=nlev,
+            vertical_scheme=vertical_scheme,
+            hdiff_momentum_mode=hdiff_momentum_mode,
+            use_surface_anchors=use_surface_anchors,
+            vertical_coord=cast(Literal["auto", "pressure", "hybrid"], vertical_coord),
+            output_path=output_path,
+            time_index=time_index,
+            u_var=u_var,
+            v_var=v_var,
+            t_var=t_var,
+            ps_var=ps_var,
+            t2m_var=t2m_var,
+            u10_var=u10_var,
+            v10_var=v10_var,
+            ap_var=ap_var,
+            a_var=a_var,
+            b_var=b_var,
+            p0_var=p0_var,
+            p0=p0,
+            return_diagnostics=True,
+        )
+    except ValueError as exc:
+        if not use_surface_anchors and "use_surface_anchors=True" in str(exc):
+            raise ValueError(f"{exc} (CLI: pass `openlbm prepare --use-surface-anchors`)") from exc
+        raise
     src_shape = diagnostics["src_shape"]
     dst_shape = diagnostics["dst_shape"]
     target_sigma = diagnostics["target_sigma"]
