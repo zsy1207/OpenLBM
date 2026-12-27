@@ -2350,10 +2350,17 @@ def _validate_selected_time_axes(
         checked_keys.add(keys)
 
 
-def _validate_io_field_axes(data: Mapping[str, Any], selected: Collection[str]) -> None:
+def _validate_io_field_axes(
+    data: Mapping[str, Any],
+    selected: Collection[str],
+    *,
+    allow_time_axis: bool = False,
+) -> None:
     """Validate selected field labels and grid identity; do not guess axis order."""
     _validate_selected_time_axes(data, selected)
     field_dims = data.get("var_dims") or {}
+    time_dims = data.get("time_dims")
+    var_time_dims = data.get("var_time_dims") or {}
     coord_dims = data.get("coord_dims") or {}
     explicit = data.get("explicit_coord_dims") or set()
     packed = data.get("packed_fields") or set()
@@ -2383,7 +2390,18 @@ def _validate_io_field_axes(data: Mapping[str, Any], selected: Collection[str]) 
                 f"Field '{name}' has undecoded CF packing/missing-value attributes; decode CF first"
             )
         dims = field_dims.get(name)
-        if dims is None or len(dims) not in (2, 3):
+        if dims is None:
+            continue
+        if (
+            allow_time_axis
+            and len(dims) in (3, 4)
+            and (
+                _is_time_dim(dims[0], time_dims)
+                or (name in var_time_dims and dims[0] == var_time_dims[name][0])
+            )
+        ):
+            dims = dims[1:]
+        if len(dims) not in (2, 3):
             continue
         roles = ("sigma", "lat", "lon") if len(dims) == 3 else ("lat", "lon")
         attrs = var_attrs.get(name) or {}
