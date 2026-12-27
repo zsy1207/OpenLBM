@@ -2924,3 +2924,43 @@ def test_from_xarray_preserves_decoded_times_roundtrip(tmp_path: Path) -> None:
             assert np.issubdtype(xr_td["time"].dtype, np.timedelta64)
             np.testing.assert_array_equal(xr_td["time"], ds_td["time"].values)
             np.testing.assert_allclose(xr_td["time"] / np.timedelta64(1, "s"), traj["time"])
+
+
+def test_read_state_xarray_convert_units_scale_only() -> None:
+    """read_state_xarray rejects non-SI units by default and converts scale-only when opted in."""
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=5, nlev=4, num_threads=1) as model:
+        ntime = 3
+        t_pert_c = np.zeros((ntime, model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        t_pert_c[1, 0, 0, 0] = 0.0
+        t_pert_c[1, 1, 0, 0] = 2.5
+        t_pert_c[1, 2, 0, 0] = -1.5
+        ps_pert_pa = np.full((ntime, model.nlat, model.nlon), 150.0, dtype=np.float64)
+        ps_pert_pa[1, 0, 0] = 0.0
+        u_pert_ms = np.full((ntime, model.nlev, model.nlat, model.nlon), 1.0, dtype=np.float64)
+        u_pert_ms[1, 0, 0, 0] = -3.0
+
+        ds = xr.Dataset(
+            data_vars={
+                "T": (("time", "sigma", "lat", "lon"), t_pert_c, {"units": "degC"}),
+                "ps": (("time", "lat", "lon"), ps_pert_pa / 100.0, {"units": "hPa"}),
+                "u": (("time", "sigma", "lat", "lon"), u_pert_ms * 3.6, {"units": "km h-1"}),
+            },
+            coords={
+                "time": np.arange(ntime, dtype=np.float64) * 3600.0,
+                "sigma": model.sigma,
+                "lat": model.lat,
+                "lon": model.lon,
+            },
+        )
+
+        with pytest.raises(ValueError, match="convert_units=True"):
+            model.read_state_xarray(ds, time_index=1)
+
+        st = model.read_state_xarray(ds, time_index=1, convert_units=True)
+        assert st["T"] is not None and st["ps"] is not None and st["u"] is not None
+        np.testing.assert_allclose(st["T"], t_pert_c[1], rtol=1e-14, atol=1e-14)
+        assert st["T"][0, 0, 0] == 0.0
+        np.testing.assert_allclose(st["ps"], ps_pert_pa[1], rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(st["u"], u_pert_ms[1], rtol=1e-14, atol=1e-14)

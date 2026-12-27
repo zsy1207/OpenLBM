@@ -44,6 +44,7 @@ from .io import (
     METADATA_REQUIRED_FORCING_ALIASES,
     STATE_ALIASES,
     _collect_time_dims,
+    _convert_resolved_fields_to_si,
     _decode_str_attr,
     _inspect_netcdf_data_vars,
     _is_time_dim,
@@ -141,13 +142,22 @@ def _parse_damping_preset(value: Any) -> str:
 
 
 def _parse_persisted_float(value: Any, name: str, *, allow_negative: bool) -> float:
+    if isinstance(value, np.ma.MaskedArray) and np.ma.is_masked(value):
+        raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
+    if isinstance(value, (np.timedelta64, np.datetime64)):
+        raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind in ("m", "M"):
+            raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
+        if value.ndim == 0:
+            value = value.item()
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be a finite number, not bool")
-    if isinstance(value, (str, bytes, np.bytes_)):
-        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    if isinstance(value, (np.timedelta64, np.datetime64)) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
     try:
         val = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
     if not math.isfinite(val):
         raise ValueError(f"{name} must be finite, got {value!r}")
@@ -638,6 +648,7 @@ def _load_metadata_first(
     kind: str,
     allow_empty: bool,
     max_bytes: int | None,
+    convert_units: bool = False,
     metadata_required_aliases: Mapping[str, tuple[str, ...]] | None = None,
     pre_read_validate: Callable[..., None] | None = None,
     stacklevel: int = 4,
@@ -675,6 +686,7 @@ def _load_metadata_first(
             "metadata_required_aliases": metadata_required_aliases,
             "kind": kind,
             "allow_empty": allow_empty,
+            "convert_units": convert_units,
             "field_ndims": {name: len(shape) for name, shape in meta_shapes.items()},
         }
         resolved_meta = resolve_fields(
@@ -684,6 +696,11 @@ def _load_metadata_first(
             pre_read_validate(coord_lens, resolved_meta, meta_shapes, meta_dims, time_dims)
         selected_vars = tuple(key for key in resolved_meta.values() if key is not None)
         data = read_selected(ds, max_bytes=limit_bytes, variables=selected_vars)
+        if convert_units:
+            conv_fields, conv_attrs = _convert_resolved_fields_to_si(
+                data["fields"], data.get("var_attrs"), resolved_meta
+            )
+            data = {**data, "fields": conv_fields, "var_attrs": conv_attrs}
 
     resolve_fields(
         meta_shapes, alias_table, warn_unrecognized=True, stacklevel=stacklevel, **resolve_kwargs
@@ -1038,10 +1055,14 @@ def _parse_hdiff_momentum_mode(
 
 
 _PHYSICAL_CONSTANT_FIELDS = ("radius", "omega", "gravity", "r_gas", "cp", "p_ref")
+_PHYSICAL_CONSTANT_ATTR_PREFIX = "physical_constants_"
+_PHYSICAL_CONSTANT_ATTR_KEYS = {
+    field: f"{_PHYSICAL_CONSTANT_ATTR_PREFIX}{field}" for field in _PHYSICAL_CONSTANT_FIELDS
+}
 
 
 def _normalize_physical_constants(
-    value: Mapping[str, Real] | None,
+    value: Mapping[str, Real | float] | None,
 ) -> dict[str, float] | None:
     if value is None:
         return None
@@ -1054,7 +1075,9 @@ def _normalize_physical_constants(
     result = {}
     for key in _PHYSICAL_CONSTANT_FIELDS:
         raw = value[key]
-        if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, Real):
+        if isinstance(raw, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(
+            raw, Real
+        ):
             raise TypeError(f"physical_constants[{key!r}] must be a real scalar")
         try:
             val = float(raw)
@@ -1295,9 +1318,10 @@ class DryLBM:
                 raw = self._lib.openlbm_last_error(None)
                 detail = raw.decode("utf-8", errors="replace") if raw else ""
                 raise RuntimeError(f"openlbm_default_config_v2 failed: {detail}")
-        # Basic-state exports do not encode these constants. Compare explicit
-        # values with the actual native defaults before overwriting them;
-        # passing those same defaults explicitly does not need an export warning.
+        # Compare explicit values with the actual native defaults before
+        # overwriting them so NetCDF4/xarray exports persist custom constants
+        # only when non-default and GRIB2 warns only when custom constants
+        # would be dropped.
         self._has_custom_physical_constants = physical is not None and any(
             value != float(getattr(cfg, key)) for key, value in physical.items()
         )
@@ -2850,6 +2874,7 @@ class DryLBM:
         max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
         max_nlev: int | None = DEFAULT_MAX_NLEV,
         allow_empty: bool = False,
+        convert_units: bool = False,
         spectral_truncate: bool = False,
         warn_subtruncation: bool = True,
         resolved: Mapping[str, str | None] | None = None,
@@ -2870,8 +2895,15 @@ class DryLBM:
                 var_attrs=data.get("var_attrs"),
                 kind="basic-state",
                 allow_empty=allow_empty,
+                convert_units=convert_units,
                 stacklevel=4,
             )
+            if convert_units:
+                conv_fields, conv_attrs = _convert_resolved_fields_to_si(
+                    fields, data.get("var_attrs"), resolved
+                )
+                data = {**data, "fields": conv_fields, "var_attrs": conv_attrs}
+                fields = conv_fields
 
         selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
             data,
@@ -3004,6 +3036,34 @@ class DryLBM:
                     arr = np.ascontiguousarray(arr[::-1])
                 init_kwargs[pname] = arr
 
+        if "physical_constants" not in init_kwargs:
+            present_const_fields = [
+                field
+                for field in _PHYSICAL_CONSTANT_FIELDS
+                if _PHYSICAL_CONSTANT_ATTR_KEYS[field] in attrs
+            ]
+            if present_const_fields:
+                if len(present_const_fields) != len(_PHYSICAL_CONSTANT_FIELDS):
+                    missing = [
+                        _PHYSICAL_CONSTANT_ATTR_KEYS[field]
+                        for field in _PHYSICAL_CONSTANT_FIELDS
+                        if field not in present_const_fields
+                    ]
+                    raise ValueError(
+                        "Incomplete persisted physical_constants metadata; missing "
+                        f"{', '.join(missing)}. Provide all six physical_constants_* "
+                        "attributes or pass physical_constants=... explicitly."
+                    )
+                parsed_constants = {
+                    field: _parse_persisted_float(
+                        attrs[_PHYSICAL_CONSTANT_ATTR_KEYS[field]],
+                        _PHYSICAL_CONSTANT_ATTR_KEYS[field],
+                        allow_negative=True,
+                    )
+                    for field in _PHYSICAL_CONSTANT_FIELDS
+                }
+                init_kwargs["physical_constants"] = _normalize_physical_constants(parsed_constants)
+
         model = cls(
             truncation=truncation,
             nlev=nlev,
@@ -3057,6 +3117,7 @@ class DryLBM:
         max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
         max_nlev: int | None = DEFAULT_MAX_NLEV,
         allow_empty: bool = False,
+        convert_units: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file.
@@ -3066,21 +3127,24 @@ class DryLBM:
         truncation supported by both ``nlat`` and ``nlon``. Basic-state arrays
         are loaded raw by default (``spectral_truncate=False``); pass
         ``spectral_truncate=True`` to project onto truncation ``T``.
+        Pass ``convert_units=True`` to convert recognized CF units (e.g.
+        ``hPa``, ``degC``, ``km h-1``) to SI in memory; defaults to ``False``.
 
         Restores persisted ``vertical_scheme``, ``sigma_half``,
         ``hdiff_momentum_mode``, ``damping_preset``, ``hdiff_order``,
-        ``hdiff_efold_sec``, ``pi_damping``, and 1D per-level damping profiles
-        (``rayleigh_vor``, ``rayleigh_div``, ``newtonian_T``) when present.
-        Explicit keyword arguments always override persisted file attributes.
-        Physical constants are not persisted; pass ``physical_constants=...``
-        to restore non-default constants used by the producing model.
+        ``hdiff_efold_sec``, ``pi_damping``, 1D per-level damping profiles
+        (``rayleigh_vor``, ``rayleigh_div``, ``newtonian_T``), and custom
+        ``physical_constants`` (saved as ``physical_constants_*`` attributes)
+        when present. Explicit keyword arguments always override persisted
+        file attributes.
         Files without a ``vertical_scheme`` attribute default to
         :attr:`VerticalScheme.LEGACY_MIDPOINT`, files without an
         ``hdiff_momentum_mode`` attribute (e.g. legacy v0.1 NetCDF files)
         default to :attr:`HdiffMomentumMode.LEGACY` (with a :class:`UserWarning`
-        when ``vertical_scheme`` or ``hdiff_momentum_mode`` is omitted), and
-        files without damping metadata default to standard ``DryLBM`` damping
-        settings; pass ``vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE``
+        when ``vertical_scheme`` or ``hdiff_momentum_mode`` is omitted), files
+        without damping metadata default to standard ``DryLBM`` damping
+        settings, and files without ``physical_constants_*`` attributes use
+        default Earth constants; pass ``vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE``
         and/or
         ``hdiff_momentum_mode=HdiffMomentumMode.SHIFTED`` explicitly to migrate.
         """
@@ -3092,6 +3156,7 @@ class DryLBM:
             kind="basic-state",
             allow_empty=allow_empty,
             max_bytes=max_bytes,
+            convert_units=convert_units,
         )
         return cls._from_io_dict(
             data,
@@ -3114,6 +3179,7 @@ class DryLBM:
         max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
         max_nlev: int | None = DEFAULT_MAX_NLEV,
         allow_empty: bool = False,
+        convert_units: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file.
@@ -3122,6 +3188,8 @@ class DryLBM:
         supported by both ``nlat`` and ``nlon``. Basic-state arrays are loaded
         raw by default (``spectral_truncate=False``); pass
         ``spectral_truncate=True`` to project onto truncation ``T``.
+        Pass ``convert_units=True`` to convert recognized CF units to SI in
+        memory; defaults to ``False``.
 
         GRIB2 stores only full-level ``sigma`` values (not ``vertical_scheme``,
         ``sigma_half``, ``hdiff_momentum_mode``, or damping/hyper-diffusion
@@ -3140,6 +3208,7 @@ class DryLBM:
             max_truncation=max_truncation,
             max_nlev=max_nlev,
             allow_empty=allow_empty,
+            convert_units=convert_units,
             **kwargs,
         )
 
@@ -3153,6 +3222,7 @@ class DryLBM:
         max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
         max_nlev: int | None = DEFAULT_MAX_NLEV,
         allow_empty: bool = False,
+        convert_units: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``.
@@ -3168,18 +3238,18 @@ class DryLBM:
         validated from dataset metadata before materializing any lazy
         ``DataArray.values``. Restores persisted ``vertical_scheme``,
         ``sigma_half``, ``hdiff_momentum_mode``, ``damping_preset``,
-        ``hdiff_order``, ``hdiff_efold_sec``, ``pi_damping``, and 1D per-level
-        damping profiles (``rayleigh_vor``, ``rayleigh_div``, ``newtonian_T``)
-        when present. Explicit keyword arguments always override persisted
-        dataset attributes. Physical constants are not persisted; pass
-        ``physical_constants=...`` to restore non-default constants from the
-        producing model. Datasets without a ``vertical_scheme`` attribute
-        default to :attr:`VerticalScheme.LEGACY_MIDPOINT`, datasets without an
-        ``hdiff_momentum_mode`` attribute default to
+        ``hdiff_order``, ``hdiff_efold_sec``, ``pi_damping``, 1D per-level
+        damping profiles (``rayleigh_vor``, ``rayleigh_div``, ``newtonian_T``),
+        and custom ``physical_constants`` (saved as ``physical_constants_*``
+        attributes) when present. Explicit keyword arguments always override
+        persisted dataset attributes. Datasets without a ``vertical_scheme``
+        attribute default to :attr:`VerticalScheme.LEGACY_MIDPOINT`, datasets
+        without an ``hdiff_momentum_mode`` attribute default to
         :attr:`HdiffMomentumMode.LEGACY` (with a :class:`UserWarning` when
-        ``vertical_scheme`` or ``hdiff_momentum_mode`` is omitted), and
-        datasets without damping metadata default to standard ``DryLBM``
-        damping settings; pass overrides explicitly when needed.
+        ``vertical_scheme`` or ``hdiff_momentum_mode`` is omitted), datasets
+        without damping metadata default to standard ``DryLBM`` damping
+        settings, and datasets without ``physical_constants_*`` attributes use
+        default Earth constants; pass overrides explicitly when needed.
         """
         _preflight_transient_only_io(kwargs)
 
@@ -3224,6 +3294,7 @@ class DryLBM:
             kind="basic-state",
             allow_empty=allow_empty,
             max_bytes=max_bytes,
+            convert_units=convert_units,
             pre_read_validate=_validate_xarray_grid_before_read,
         )
         return cls._from_io_dict(
@@ -3324,7 +3395,9 @@ class DryLBM:
                 f"Input latitude grid does not match model Gauss-Legendre latitudes "
                 f"within {_LAT_MATCH_TOL_DEG:.3e} deg tolerance "
                 f"(max deviation {max_diff:.6g} deg); "
-                f"regrid the input onto the model's Gaussian latitudes before loading"
+                f"regrid the input onto the model's Gaussian latitudes before loading "
+                f"(e.g. via openlbm.reanalysis.regrid_horizontal_to_gaussian or "
+                f"openlbm.reanalysis.prepare_basic_state)"
             )
         return flip_lat
 
@@ -3371,7 +3444,10 @@ class DryLBM:
             raise ValueError(
                 f"Input sigma levels do not match model.sigma within "
                 f"{tol:.3e} tolerance (max deviation {max_diff:.6g}); "
-                f"interpolate the input onto model.sigma before loading"
+                f"interpolate the input onto model.sigma before loading "
+                f"(e.g. via openlbm.reanalysis.interpolate_pressure_to_sigma, "
+                f"openlbm.reanalysis.interpolate_hybrid_to_sigma, or "
+                f"openlbm.reanalysis.prepare_basic_state)"
             )
         return flip_sigma
 
@@ -3448,6 +3524,7 @@ class DryLBM:
         data: Mapping[str, Any],
         *,
         allow_empty: bool = False,
+        convert_units: bool = False,
         resolved: Mapping[str, str | None] | None = None,
     ) -> dict[str, np.ndarray | None]:
         if resolved is None:
@@ -3458,8 +3535,14 @@ class DryLBM:
                 metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
                 kind="forcing",
                 allow_empty=allow_empty,
+                convert_units=convert_units,
                 stacklevel=4,
             )
+            if convert_units:
+                conv_fields, conv_attrs = _convert_resolved_fields_to_si(
+                    data["fields"], data.get("var_attrs"), resolved
+                )
+                data = {**data, "fields": conv_fields, "var_attrs": conv_attrs}
         attrs = data.get("attrs") or {}
         attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
         selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
@@ -3492,6 +3575,7 @@ class DryLBM:
         allow_empty: bool = False,
         *,
         max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        convert_units: bool = False,
     ) -> dict[str, np.ndarray | None]:
         """Read and orient forcing fields from a NetCDF4 or GRIB2 file.
 
@@ -3500,7 +3584,9 @@ class DryLBM:
         tendency ``standard_name`` / SI ``units`` metadata. Short ambiguous
         names such as ``q``/``Q`` or ``q1`` require explicit temperature-tendency
         ``standard_name`` or SI ``units`` (``K s-1``) so metadata-free specific
-        humidity is never coerced into heating.
+        humidity is never coerced into heating. Pass ``convert_units=True`` to
+        convert recognized CF tendency units (e.g. ``K day-1``) to SI in memory;
+        defaults to ``False``.
 
         .. note::
             Legacy forcing files that used bare state names (``T``, ``vor``,
@@ -3512,7 +3598,9 @@ class DryLBM:
         p = Path(path)
         if is_grib_path(p):
             data = read_grib(p, max_bytes=max_bytes)
-            return self._read_forcing_from_io_dict(data, allow_empty=allow_empty)
+            return self._read_forcing_from_io_dict(
+                data, allow_empty=allow_empty, convert_units=convert_units
+            )
 
         data, resolved_meta, _fallback_shapes = _load_metadata_first(
             p,
@@ -3522,6 +3610,7 @@ class DryLBM:
             kind="forcing",
             allow_empty=allow_empty,
             max_bytes=max_bytes,
+            convert_units=convert_units,
         )
         return self._read_forcing_from_io_dict(
             data, allow_empty=allow_empty, resolved=resolved_meta
@@ -3533,13 +3622,16 @@ class DryLBM:
         allow_empty: bool = False,
         *,
         max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        convert_units: bool = False,
     ) -> dict[str, np.ndarray | None]:
         """Read and orient forcing fields from an ``xarray.Dataset``.
 
         Resolves variables to ``forcing_vor``, ``forcing_div``, ``forcing_T``,
         and ``forcing_ps`` using :data:`~openlbm.io.FORCING_ALIASES` and CF-1.8
         tendency ``standard_name`` / SI ``units`` metadata, applying the same
-        axis, unit, and orientation checks as :meth:`read_forcing`.
+        axis, unit, and orientation checks as :meth:`read_forcing`. Pass
+        ``convert_units=True`` to convert recognized CF tendency units (e.g.
+        ``K day-1``) to SI in memory; defaults to ``False``.
         """
         data, resolved_meta, _fallback_shapes = _load_metadata_first(
             dataset,
@@ -3549,6 +3641,7 @@ class DryLBM:
             kind="forcing",
             allow_empty=allow_empty,
             max_bytes=max_bytes,
+            convert_units=convert_units,
         )
         return self._read_forcing_from_io_dict(
             data, allow_empty=allow_empty, resolved=resolved_meta
@@ -3562,6 +3655,7 @@ class DryLBM:
         idx: int,
         allow_empty: bool,
         max_bytes: int | None,
+        convert_units: bool = False,
         stacklevel: int = 4,
     ) -> dict[str, np.ndarray | None]:
         """Resolve, time-slice lazily, validate, and orient a state from NetCDF4 or xarray."""
@@ -3600,6 +3694,7 @@ class DryLBM:
                 var_attrs=meta_attrs,
                 kind="state",
                 allow_empty=allow_empty,
+                convert_units=convert_units,
                 warn_unrecognized=False,
                 field_ndims=meta_ndims,
             )
@@ -3656,6 +3751,7 @@ class DryLBM:
             var_attrs=meta_attrs,
             kind="state",
             allow_empty=allow_empty,
+            convert_units=convert_units,
             warn_unrecognized=True,
             field_ndims=meta_ndims,
             stacklevel=stacklevel,
@@ -3663,6 +3759,14 @@ class DryLBM:
         attrs = data.get("attrs") or {}
         attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
         _validate_selected_time_axes(data, selected_vars)
+        if convert_units:
+            conv_fields, conv_attrs = _convert_resolved_fields_to_si(
+                data["fields"],
+                data.get("var_attrs"),
+                resolved,
+                scale_only=True,
+            )
+            data = {**data, "fields": conv_fields, "var_attrs": conv_attrs}
         selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
             data,
             resolved,
@@ -3696,6 +3800,7 @@ class DryLBM:
         time_index: int = -1,
         allow_empty: bool = False,
         max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        convert_units: bool = False,
     ) -> dict[str, np.ndarray | None]:
         """Read and orient a grid-space perturbation state from an ``xarray.Dataset``.
 
@@ -3704,7 +3809,10 @@ class DryLBM:
         trajectory Dataset with a leading time dimension, selects ``time_index``
         (default ``-1``, the final saved snapshot) lazily before materializing
         array values, and applies the same vertical-axis, unit, and orientation
-        checks as :meth:`read_state`.
+        checks as :meth:`read_state`. Pass ``convert_units=True`` to convert
+        recognized CF units to SI in memory using scale-only conversion for
+        perturbations (e.g. ``degC`` temperature perturbations convert 1:1 to
+        ``K`` without adding ``273.15 K``); defaults to ``False``.
         """
         idx = _require_int(time_index, "time_index")
         return self._read_state_metadata_first(
@@ -3713,6 +3821,7 @@ class DryLBM:
             idx=idx,
             allow_empty=allow_empty,
             max_bytes=max_bytes,
+            convert_units=convert_units,
             stacklevel=4,
         )
 
@@ -3723,13 +3832,18 @@ class DryLBM:
         time_index: int = -1,
         allow_empty: bool = False,
         max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        convert_units: bool = False,
     ) -> dict[str, np.ndarray | None]:
         """Read and orient a grid-space perturbation state from NetCDF4 or GRIB2.
 
         Resolves variables to ``u``, ``v``, ``vor``, ``div``, ``T``, and ``ps``
         using :data:`~openlbm.io.STATE_ALIASES`. When loading a multi-step
         NetCDF trajectory file with a leading ``time`` dimension, selects
-        ``time_index`` (default ``-1``, the final saved snapshot).
+        ``time_index`` (default ``-1``, the final saved snapshot). Pass
+        ``convert_units=True`` to convert recognized CF units to SI in memory
+        using scale-only conversion for perturbations (e.g. ``degC``
+        temperature perturbations convert 1:1 to ``K`` without adding
+        ``273.15 K``); defaults to ``False``.
         """
         idx = _require_int(time_index, "time_index")
 
@@ -3741,6 +3855,7 @@ class DryLBM:
                 idx=idx,
                 allow_empty=allow_empty,
                 max_bytes=max_bytes,
+                convert_units=convert_units,
                 stacklevel=4,
             )
 
@@ -3751,6 +3866,7 @@ class DryLBM:
             var_attrs=data.get("var_attrs"),
             kind="state",
             allow_empty=allow_empty,
+            convert_units=convert_units,
             stacklevel=3,
         )
         attrs = data.get("attrs") or {}
@@ -3789,6 +3905,14 @@ class DryLBM:
             "fields": sliced_fields,
             "var_vertical_coord_types": sliced_var_vtypes,
         }
+        if convert_units:
+            conv_fields, conv_attrs = _convert_resolved_fields_to_si(
+                sliced_data["fields"],
+                sliced_data.get("var_attrs"),
+                resolved,
+                scale_only=True,
+            )
+            sliced_data = {**sliced_data, "fields": conv_fields, "var_attrs": conv_attrs}
         selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
             sliced_data,
             resolved,
@@ -3836,6 +3960,11 @@ class DryLBM:
             "hdiff_efold_sec": float(self.hdiff_efold_sec),
             "pi_damping": float(self.pi_damping),
         }
+        if self._has_custom_physical_constants:
+            for field in _PHYSICAL_CONSTANT_FIELDS:
+                meta[_PHYSICAL_CONSTANT_ATTR_KEYS[field]] = float(
+                    self._resolved_physical_config[field]
+                )
         if result is None:
             # Projection provenance applies only to the model's actual basic-state
             # snapshot, never to caller-supplied arbitrary result mappings.
@@ -3894,16 +4023,6 @@ class DryLBM:
                         meta[key] = float(val)
         return meta
 
-    def _warn_unpersisted_physical_constants(self) -> None:
-        if self._has_custom_physical_constants:
-            warnings.warn(
-                "Model output does not persist custom physical_constants. "
-                "Keep the six SI constants from get_physical_config() and pass "
-                "physical_constants=... explicitly when importing the saved basic state.",
-                UserWarning,
-                stacklevel=3,
-            )
-
     def to_netcdf(
         self,
         path: str | Path,
@@ -3915,10 +4034,16 @@ class DryLBM:
     ) -> Path:
         """Write model output (or current basic state) to a NetCDF4 file.
 
-        Non-default ``physical_constants`` are not persisted; save the
-        complete six-constant mapping separately and pass it to :meth:`from_netcdf`.
+        Persists vertical-grid metadata (``sigma_half``, ``vertical_scheme``),
+        damping/hyper-diffusion settings (``hdiff_momentum_mode``,
+        ``damping_preset``, ``hdiff_order``, ``hdiff_efold_sec``,
+        ``pi_damping``, and 1D damping profiles), and custom
+        ``physical_constants`` (as ``physical_constants_*`` global attributes
+        for ``radius``, ``omega``, ``gravity``, ``r_gas``, ``cp``, and
+        ``p_ref``) so :meth:`from_netcdf` restores them automatically. Runtime
+        options such as ``transient_only`` and ``num_threads`` are not
+        persisted.
         """
-        self._warn_unpersisted_physical_constants()
         fields = self._extract_array_fields(result)
         time = self._extract_time_coord(result)
         meta = self._extract_result_attrs(result)
@@ -3984,20 +4109,14 @@ class DryLBM:
             if has_custom_physical_constants:
                 lost.append("custom physical_constants")
                 reimport_args.append("physical_constants=...")
-            constants_notice = (
-                " NetCDF4/xarray also do not persist custom physical_constants; keep the six "
-                "SI constants from get_physical_config() and supply them explicitly on import."
-                if has_custom_physical_constants
-                else ""
-            )
             warnings.warn(
                 f"GRIB2 output does not store {', '.join(lost)}; reloading via "
                 f"DryLBM.from_grib() defaults to VerticalScheme.LEGACY_MIDPOINT with "
-                f"arithmetic-midpoint interfaces, HdiffMomentumMode.LEGACY, and default "
-                f"damping/hyper-diffusion settings. Pass "
+                f"arithmetic-midpoint interfaces, HdiffMomentumMode.LEGACY, default "
+                f"damping/hyper-diffusion settings, and default Earth physical_constants. Pass "
                 f"{', '.join(reimport_args)} explicitly on import, or use "
-                f"to_netcdf()/to_xarray() to retain supported vertical-grid and damping metadata."
-                f"{constants_notice}",
+                f"to_netcdf()/to_xarray() to retain supported vertical-grid, "
+                f"damping/hyper-diffusion, and custom physical_constants metadata.",
                 UserWarning,
                 stacklevel=3,
             )
@@ -4013,14 +4132,14 @@ class DryLBM:
 
         Emits a :class:`UserWarning` when the model uses a non-legacy
         ``vertical_scheme``, non-midpoint ``sigma_half`` interfaces, a
-        non-legacy ``hdiff_momentum_mode``, or non-default damping or
-        hyper-diffusion settings, since GRIB2 stores only full-level ``sigma``
-        values. Also warns when exporting transient results (which drop custom
-        transient metadata and, for multi-step trajectories, write only the
-        final snapshot). Pass those options explicitly to :meth:`from_grib`, or
-        use :meth:`to_netcdf` / :meth:`to_xarray` to retain supported vertical-grid,
-        damping and transient metadata. All three formats omit non-default
-        ``physical_constants``; save the mapping separately and pass it on import.
+        non-legacy ``hdiff_momentum_mode``, non-default damping or
+        hyper-diffusion settings, or custom ``physical_constants``, since GRIB2
+        stores only full-level ``sigma`` values. Also warns when exporting
+        transient results (which drop custom transient metadata and, for
+        multi-step trajectories, write only the final snapshot). Pass those
+        options explicitly to :meth:`from_grib`, or use :meth:`to_netcdf` /
+        :meth:`to_xarray` to retain supported vertical-grid, damping,
+        physical-constant, and transient metadata.
         """
         self._warn_if_grib_nonroundtrippable()
         fields = self._extract_array_fields(result)
@@ -4065,10 +4184,16 @@ class DryLBM:
     ):
         """Convert model output (or current basic state) to an ``xarray.Dataset``.
 
-        Non-default ``physical_constants`` are not persisted; save the
-        complete six-constant mapping separately and pass it to :meth:`from_xarray`.
+        Persists vertical-grid metadata (``sigma_half``, ``vertical_scheme``),
+        damping/hyper-diffusion settings (``hdiff_momentum_mode``,
+        ``damping_preset``, ``hdiff_order``, ``hdiff_efold_sec``,
+        ``pi_damping``, and 1D damping profiles), and custom
+        ``physical_constants`` (as ``physical_constants_*`` dataset attributes
+        for ``radius``, ``omega``, ``gravity``, ``r_gas``, ``cp``, and
+        ``p_ref``) so :meth:`from_xarray` restores them automatically. Runtime
+        options such as ``transient_only`` and ``num_threads`` are not
+        persisted.
         """
-        self._warn_unpersisted_physical_constants()
         fields = self._extract_array_fields(result)
         time = self._extract_time_coord(result)
         meta = self._extract_result_attrs(result)
