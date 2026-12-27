@@ -1537,7 +1537,7 @@ class DryLBM:
             assert isinstance(cfg, OpenLBMConfigV2)  # noqa: S101
             if has_hdiff_mode:
                 cfg.hdiff_momentum_mode = int(hdiff_mom_enum)
-            if has_grid_sizing_mode:
+            if has_hdiff_mode and has_grid_sizing_mode:
                 cfg.grid_sizing_mode = int(grid_sizing_enum)
             create_v2 = (
                 self._lib.openlbm_create_v2_transient

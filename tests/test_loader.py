@@ -71,10 +71,10 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 61, (
-        f"Expected 61 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 62, (
+        f"Expected 62 C API declarations, found {len(all_decls)}: {all_decls}"
     )
-    assert len(set(all_decls)) == 61
+    assert len(set(all_decls)) == 62
     for expected_fn in (
         "openlbm_avx2_analysis_packed_enabled",
         "openlbm_avx2_analysis_panels_enabled",
@@ -87,6 +87,7 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         "openlbm_get_vertical_grid",
         "openlbm_get_num_threads",
         "openlbm_get_hdiff_momentum_mode",
+        "openlbm_get_grid_sizing_mode",
         "openlbm_get_config_v2",
         "openlbm_is_grid_quadratic",
         "openlbm_is_transient_only",
@@ -1118,7 +1119,7 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
     legacy_v2_size = core.OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
     if ctypes.sizeof(ctypes.c_void_p) == 8:
         assert legacy_v2_size == 160
-        assert ctypes.sizeof(core.OpenLBMConfigV2) == 168
+        assert ctypes.sizeof(core.OpenLBMConfigV2) == 176
 
     class _Old160ByteV2Proxy:
         """Proxy faithfully modeling the released 160-byte #34 V2 native library."""
@@ -1177,7 +1178,7 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
             return self._wrapped.openlbm_last_error(handle)
 
         def __getattr__(self, name: str) -> object:
-            if name == "openlbm_get_hdiff_momentum_mode":
+            if name in ("openlbm_get_hdiff_momentum_mode", "openlbm_get_grid_sizing_mode"):
                 raise AttributeError(f"function '{name}' not found")
             return getattr(self._wrapped, name)
 
@@ -1313,7 +1314,8 @@ def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
     if ctypes.sizeof(ctypes.c_void_p) == 8:
         assert base_size == 144
         assert coord160_size == 160
-        assert full_size == 168
+        assert core.OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE == 168
+        assert full_size == 176
 
     efold_sec = 86400.0
     expected_rate = 1.0 / efold_sec

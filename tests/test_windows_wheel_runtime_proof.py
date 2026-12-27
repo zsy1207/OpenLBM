@@ -348,6 +348,7 @@ openlbm_get_basic_state_grid
 openlbm_get_config_v2
 openlbm_get_damping_profiles
 openlbm_get_grid
+openlbm_get_grid_sizing_mode
 openlbm_get_hdiff_momentum_mode
 openlbm_get_nlat
 openlbm_get_nlev
@@ -396,7 +397,7 @@ openlbm_vordiv_to_uv""".split()
 
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 61
+    assert len(EXPECTED_C_EXPORTS) == 62
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 

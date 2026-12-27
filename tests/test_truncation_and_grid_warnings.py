@@ -68,7 +68,7 @@ def test_linear_grid_t14_warns_with_quadratic_minimum() -> None:
     assert len(record) == 1
     msg = str(record[0].message)
     assert "(16, 32)" in msg
-    assert "(22, 64)" in msg
+    assert "(22, 48)" in msg
     assert "T14" in msg
 
 
@@ -299,7 +299,7 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
     assert len(record) == 1
     msg = str(record[0].message)
     assert "(16, 32)" in msg
-    assert "(22, 64)" in msg
+    assert "(22, 48)" in msg
     assert "T14" in msg
 
     # 4. Quadratic boundary checks via Python fallback
