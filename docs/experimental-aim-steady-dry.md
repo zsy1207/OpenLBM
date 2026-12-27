@@ -46,9 +46,48 @@ solver instance or external concurrent mutation is unsupported.
 
 ## Example
 
-The two AS models below are already constructed and configured identically
-(except their basic states may differ deliberately). The input forcing is
+Construct a single `DryLBM` model with `VerticalScheme.ARAKAWA_SUAREZ`,
+`hdiff_momentum_mode="historical_shifted"`, `pi_damping=0.0`, and a quadratic
+grid, and set its basic state first. Then use `LegacyAIMSteadyDry.from_model`
+in a `with` block; it clones the matching zonal `DryLBM`, applies
+`scalar_zonal_basic_state(full_model)` with `spectral_truncate=False` and
+`warn_subtruncation=False`, wraps both models in `LegacyAIMDry` with a shared
+`fast_reference_temperature`, and closes only its internal zonal `DryLBM`
+handle on exit (leaving `full_model` open and unmodified). The input forcing is
 in the standard packed spectral tendency layout and has no pressure source.
+
+```python
+from openlbm.legacy_aim_steady import LegacyAIMSteadyDry
+
+with LegacyAIMSteadyDry.from_model(
+    full_model,
+    delta=2400,
+    classic_omit_cross_ke=True,
+    subtract_arithmetic_temperature_mean=True,
+    vor_tau_days=1000,
+    div_tau_days=1000,
+    temperature_tau_days=1000,
+    nstp=1,
+    degree_band=2,
+    max_block_bytes=384 * 1024**2,
+    max_workspace_bytes=320 * 1024**2,
+) as solver:
+    # Explicit projection: this removes n=0 in *every* row. Inspect or retain
+    # original forcing first if global-mean forcing is scientifically relevant.
+    f = solver.project(f_spec)
+    result = solver.solve(f, tol=1e-10, restart=128, max_iter=512)
+    if not result.converged:
+        raise RuntimeError(result.termination)
+    print(result.relative_projected_discrete_residual)
+    print(result.relative_unprojected_modern_residual)
+    response = solver.grid_response(result.state_spec)  # physical pressure anomaly Pa
+```
+
+### Manual two-model setup (advanced)
+
+Advanced callers who want direct references to both `LegacyAIMDry` instances or
+explicit ownership of both `DryLBM` models can still construct them manually
+(with identical physical configuration, damping profiles, and grid):
 
 ```python
 from openlbm.legacy_aim import LegacyAIMDry
@@ -86,7 +125,7 @@ if not result.converged:
 print(result.relative_projected_discrete_residual)
 print(result.relative_unprojected_modern_residual)
 response = full.grid_response(result.state_spec)  # physical pressure anomaly Pa
-solver.clear_factors()  # optional cache release; does not mutate either model
+solver.close()  # releases cached factors; leaves full_model and zone_model open
 ```
 
 The solver rejects degree-zero source coefficients and pressure forcing;

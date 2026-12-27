@@ -10,9 +10,11 @@ import math
 from dataclasses import dataclass
 from numbers import Integral, Real
 from threading import Lock
+from typing import Any
 
 import numpy as np
 
+from .core import HdiffMomentumMode, VerticalScheme
 from .legacy_aim import LegacyAIMDry
 from .legacy_history import _copy_f64, _readonly
 from .legacy_tintgr import _revision
@@ -191,7 +193,7 @@ class LegacyAIMSteadyDry:
         max_block_bytes: int = 384 * 1024**2,
         max_workspace_bytes: int = 320 * 1024**2,
         preconditioner_shift: float = 0.0,
-    ):
+    ) -> None:
         if not isinstance(full, LegacyAIMDry) or not isinstance(zonal, LegacyAIMDry):
             raise TypeError("require two LegacyAIMDry diagnostics")
         if isinstance(nstp, (bool, np.bool_)) or not isinstance(nstp, Integral) or nstp != 1:
@@ -221,13 +223,15 @@ class LegacyAIMSteadyDry:
         self._mapping_estimate = (4 * grid_elements + 4 * self._N) * 8 + self._metadata_estimate
         if self._mapping_estimate > self._block_cap:
             raise ValueError(
-                f"estimated AIM scalar mapping bytes {self._mapping_estimate} "
-                f"exceed cap {self._block_cap}"
+                f"estimated AIM scalar mapping bytes ({self._mapping_estimate}) exceed "
+                f"max_block_bytes cap ({self._block_cap}); increase max_block_bytes "
+                f"(at least {self._mapping_estimate}) or use a smaller grid/truncation"
             )
         if self._build_estimate > self._block_cap:
             raise ValueError(
-                f"estimated AIM banded factor-build bytes {self._build_estimate} "
-                f"exceed cap {self._block_cap}"
+                f"estimated AIM banded factor-build bytes ({self._build_estimate}) exceed "
+                f"max_block_bytes cap ({self._block_cap}) for degree_band={self._band}; "
+                f"increase max_block_bytes (at least {self._build_estimate}) or reduce degree_band"
             )
 
         if not full.shares_fast_split(zonal):
@@ -272,13 +276,160 @@ class LegacyAIMSteadyDry:
         )
         if self._metadata_bytes > self._metadata_estimate:
             raise RuntimeError("unexpected solver index storage")
-        self._factors = None
-        self._lapack_functions = None
-        self._factor_bytes = 0
-        self._setup_calls = 0
-        self._calls = 0
-        self._literal_target = False
-        self._lock = Lock()
+        self._factors: tuple[tuple[np.ndarray, np.ndarray, int], ...] | None = None
+        self._lapack_functions: tuple | None = None
+        self._factor_bytes: int = 0
+        self._setup_calls: int = 0
+        self._calls: int = 0
+        self._literal_target: bool = False
+        self._lock: Lock = Lock()
+        self._owned_zonal_model: DryLBM | None = None
+        self._closed: bool = False
+
+    @classmethod
+    def from_model(
+        cls,
+        model: DryLBM,
+        *,
+        delta: float,
+        classic_omit_cross_ke: bool,
+        subtract_arithmetic_temperature_mean: bool,
+        fast_reference_temperature=None,
+        vor_tau_days=None,
+        div_tau_days=None,
+        temperature_tau_days=None,
+        max_factor_bytes: int = 64 * 1024**2,
+        nstp: int = 1,
+        degree_band: int = 2,
+        max_block_bytes: int = 384 * 1024**2,
+        max_workspace_bytes: int = 320 * 1024**2,
+        preconditioner_shift: float = 0.0,
+    ) -> LegacyAIMSteadyDry:
+        """Create a solver from one configured DryLBM by cloning its zonal reference.
+
+        Clones a matching zonal ``DryLBM`` from ``model.get_physical_config()``,
+        ``model.get_damping_profiles()``, and native grid dimensions, applies
+        ``scalar_zonal_basic_state(model)`` with ``spectral_truncate=False`` and
+        ``warn_subtruncation=False``, wraps both models in ``LegacyAIMDry`` with a
+        shared ``fast_reference_temperature``, and returns a ready solver.
+
+        The returned solver owns only its internal zonal ``DryLBM`` handle and
+        closes it when ``close()`` or a ``with`` block exits. The caller-owned
+        ``model`` is never closed or modified.
+        """
+        if not isinstance(model, DryLBM):
+            raise TypeError("require an actual DryLBM model")
+        aim_options = dict(
+            delta=delta,
+            classic_omit_cross_ke=classic_omit_cross_ke,
+            subtract_arithmetic_temperature_mean=subtract_arithmetic_temperature_mean,
+            vor_tau_days=vor_tau_days,
+            div_tau_days=div_tau_days,
+            temperature_tau_days=temperature_tau_days,
+            max_factor_bytes=max_factor_bytes,
+        )
+        full = LegacyAIMDry(
+            model,
+            fast_reference_temperature=fast_reference_temperature,
+            **aim_options,
+        )
+        zonal_basic = scalar_zonal_basic_state(model)
+        cfg = model.get_physical_config()
+        damping = model.get_damping_profiles()
+        geometry = model._read_native_geometry()
+        physical_constants: dict[str, Any] = {
+            k: float(cfg[k]) for k in ("radius", "omega", "gravity", "r_gas", "cp", "p_ref")
+        }
+        core = getattr(model, "_core", None)
+        lib_path = getattr(core, "path", None)
+        num_threads = getattr(model, "_requested_num_threads", model.num_threads)
+        zonal_model = DryLBM(
+            truncation=model.truncation,
+            nlev=model.nlev,
+            nlat=model.nlat,
+            nlon=model.nlon,
+            sigma=geometry["sigma"],
+            sigma_half=geometry["sigma_half"],
+            vertical_scheme=VerticalScheme(int(cfg["vertical_scheme"])),
+            hdiff_order=int(cfg["hdiff_order"]),
+            hdiff_efold_sec=float(cfg["hdiff_efold_sec"]),
+            hdiff_momentum_mode=HdiffMomentumMode(int(cfg["hdiff_momentum_mode"])),
+            rayleigh_vor=damping["rayleigh_vor"],
+            rayleigh_div=damping["rayleigh_div"],
+            newtonian_T=damping["newtonian_T"],
+            pi_damping=float(cfg["pi_damping"]),
+            num_threads=int(num_threads),
+            transient_only=bool(cfg["transient_only"]),
+            physical_constants=physical_constants,
+            lib_path=lib_path,
+        )
+        try:
+            zonal_model.set_basic_state(
+                **zonal_basic,
+                spectral_truncate=False,
+                warn_subtruncation=False,
+            )
+            zonal = LegacyAIMDry(
+                zonal_model,
+                fast_reference_temperature=full.reference_temperature,
+                **aim_options,
+            )
+            solver = cls(
+                full,
+                zonal,
+                nstp=nstp,
+                degree_band=degree_band,
+                max_block_bytes=max_block_bytes,
+                max_workspace_bytes=max_workspace_bytes,
+                preconditioner_shift=preconditioner_shift,
+            )
+            solver._owned_zonal_model = zonal_model
+            return solver
+        except BaseException:
+            zonal_model.close()
+            raise
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("LegacyAIMSteadyDry solver is closed")
+
+    def project(self, value):
+        """Explicitly project a packed state or forcing vector (removes degree-zero modes)."""
+        self._require_open()
+        return self._full.project(value)
+
+    def grid_response(self, state_spec):
+        """Decode a projected spectral state into grid fields (u, v, T, ps_Pa)."""
+        self._require_open()
+        return self._full.grid_response(state_spec)
+
+    def close(self) -> None:
+        """Release cached factors and close any internally owned zonal DryLBM handle.
+
+        Caller-owned ``DryLBM`` models passed to ``__init__`` or ``from_model``
+        are never closed. Calling ``close()`` multiple times is safe.
+        """
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("cannot close solver during an AIM solve")
+        try:
+            self._factors = None
+            self._lapack_functions = None
+            self._factor_bytes = 0
+            self._setup_calls = 0
+            zonal_model = self._owned_zonal_model
+            self._owned_zonal_model = None
+            self._closed = True
+            if zonal_model is not None:
+                zonal_model.close()
+        finally:
+            self._lock.release()
+
+    def __enter__(self) -> LegacyAIMSteadyDry:  # noqa: PYI034
+        self._require_open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def _dims_for_m(self, m):
         n = self._fields * (self._T if m == 0 else self._T - m + 1)
@@ -549,6 +700,7 @@ class LegacyAIMSteadyDry:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("concurrent solves on one AIM solver are unsupported")
         try:
+            self._require_open()
             with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
                 return self._solve(forcing_spec, tol, restart, max_iter)
         finally:
@@ -581,7 +733,9 @@ class LegacyAIMSteadyDry:
         workspace = min(packed_workspace, dense_workspace)
         if workspace > self._work_cap:
             raise ValueError(
-                f"estimated AIM workspace bytes {workspace} exceed cap {self._work_cap}"
+                f"estimated AIM workspace bytes ({workspace}) exceed "
+                f"max_workspace_bytes cap ({self._work_cap}) for restart={restart}; "
+                f"increase max_workspace_bytes (at least {workspace}) or reduce restart"
             )
         self._require_fixed()
         source = np.asarray(forcing_spec)
