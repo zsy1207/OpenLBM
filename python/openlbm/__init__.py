@@ -34,7 +34,7 @@ if TYPE_CHECKING:
         regrid_horizontal_to_gaussian,
     )
 
-__version__ = "0.3.0"
+__version__ = "1.0.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "DryLBM": (".model", "DryLBM"),

@@ -430,6 +430,9 @@ def _checked_var_bytes(
 
 
 # Standard dry-LBM variable metadata
+# Optional historical diagnostics, not required prognostic model fields.
+_DRY_DIAGNOSTIC_FIELDS = frozenset({"psi", "chi", "W", "Z"})
+
 FIELD_META: dict[str, dict[str, Any]] = {
     "u": {
         "long_name": "zonal wind",
@@ -478,6 +481,30 @@ FIELD_META: dict[str, dict[str, Any]] = {
         "units": "1",
         "ndim": 2,
         "grib2": (0, 3, 193),
+    },
+    "psi": {
+        "long_name": "historical dry streamfunction perturbation",
+        "units": "m2 s-1",
+        "ndim": 3,
+        "grib2": (0, 2, 4),
+    },
+    "chi": {
+        "long_name": "historical dry velocity potential perturbation",
+        "units": "m2 s-1",
+        "ndim": 3,
+        "grib2": (0, 2, 5),
+    },
+    "W": {
+        "long_name": "historical dry full-level pressure velocity perturbation",
+        "units": "Pa s-1",
+        "ndim": 3,
+        "grib2": (0, 2, 8),
+    },
+    "Z": {
+        "long_name": "historical dry geopotential height perturbation",
+        "units": "m",
+        "ndim": 3,
+        "grib2": (0, 3, 9),
     },
     "forcing_vor": {
         "long_name": "vorticity forcing",
@@ -2913,6 +2940,11 @@ def _validate_io_field_axes(
     mappings = data.get("grid_mapping_types") or {}
     refs_by_name = data.get("var_coordinate_refs") or {}
     snapshots = data.get("var_snapshots") or {}
+    duplicates = set(selected) & (data.get("var_diagnostic_duplicate_conflicts") or set())
+    if duplicates:
+        raise ValueError(
+            f"Selected GRIB diagnostic fields {sorted(duplicates)} have competing records"
+        )
     conflict = set(selected) & (data.get("var_snapshot_conflicts") or set())
     if conflict:
         raise ValueError(
@@ -5646,6 +5678,7 @@ def read_grib(
     level_snapshots: dict[tuple[int, str, tuple[str, float]], tuple[Any, ...]] = {}
     var_snapshots: dict[str, tuple[Any, ...]] = {}
     var_snapshot_conflicts: set[str] = set()
+    var_diagnostic_duplicate_conflicts: set[str] = set()
     lat_out: np.ndarray | None = None
     lon_out: np.ndarray | None = None
     first_j_scans_pos: int | None = None
@@ -5661,7 +5694,11 @@ def read_grib(
         if previous is not None:
             if np.array_equal(previous, vals, equal_nan=True):
                 return  # identical copy: preserve the first record's identity
-            if FIELD_META.get(name, {}).get("ndim") == ndim:
+            if name in _DRY_DIAGNOSTIC_FIELDS and ndim == 3:
+                # Optional diagnostics must not block unrelated core fields
+                # before sigma/time selection, but ambiguity is not usable.
+                var_diagnostic_duplicate_conflicts.add(name)
+            elif FIELD_META.get(name, {}).get("ndim") == ndim:
                 conflicts.append((name, key))
         target[name][key] = vals
         level_snapshots[(id(target), name, key)] = snapshot
@@ -5992,7 +6029,10 @@ def read_grib(
         group = raw_3d if name in raw_3d else raw_2d
         times = {level_snapshots[(id(group), name, key)] for key in group[name]}
         if len(times) > 1:
-            if FIELD_META.get(name, {}).get("ndim") == field.ndim:
+            if (
+                name not in _DRY_DIAGNOSTIC_FIELDS
+                and FIELD_META.get(name, {}).get("ndim") == field.ndim
+            ):
                 raise ValueError(
                     f"GRIB field '{name}' has different snapshot times, forecast steps or members across levels"  # noqa: E501
                 )
@@ -6000,6 +6040,17 @@ def read_grib(
         elif times:
             var_snapshots[name] = next(iter(times))
 
+    ambiguous_diagnostics = var_diagnostic_duplicate_conflicts | (
+        var_snapshot_conflicts & _DRY_DIAGNOSTIC_FIELDS
+    )
+    if ambiguous_diagnostics:
+        warnings.warn(
+            f"Optional GRIB diagnostic fields {sorted(ambiguous_diagnostics)} "
+            "contain competing records or inconsistent snapshot times; do not use them "
+            "without selecting a consistent subset",
+            UserWarning,
+            stacklevel=2,
+        )
     result: dict[str, Any] = {
         "fields": fields,
         "sigma": sigma_out,
@@ -6009,6 +6060,7 @@ def read_grib(
         "var_attrs": {},
         "var_snapshots": var_snapshots,
         "var_snapshot_conflicts": var_snapshot_conflicts,
+        "var_diagnostic_duplicate_conflicts": var_diagnostic_duplicate_conflicts,
         "var_vertical_coord_types": var_vertical_coord_types,
         "vertical_coord_type_derived": vertical_coord_type_derived,
         "var_sigma": var_sigma,
@@ -6155,7 +6207,11 @@ def _inspect_grib_metadata(
 
     sigma_vals: list[float] = []
     nlev: int | None = None
-    for name, lvls in raw_3d_levels.items():
+    # Prefer primary sigma-level fields over the optional diagnostics for
+    # the file's representative axis, regardless of message ordering.
+    ordered_3d = sorted(raw_3d_levels, key=lambda name: name in _DRY_DIAGNOSTIC_FIELDS)
+    for name in ordered_3d:
+        lvls = raw_3d_levels[name]
         vtypes = var_vertical_types.get(name, set())
         vdim = "sigma" if vtypes == {"sigma"} else "level"
         count = len(lvls)

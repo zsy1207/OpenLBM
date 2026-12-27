@@ -283,3 +283,119 @@ def test_truncated_member_never_published(writer, experiment, tmp_path, monkeypa
     with pytest.raises(OSError, match=r"incomplete.*spool"):
         writer.write_daily_npz(stepper, total_days=1, axes=axes, destination=tmp_path / "no")
     assert not list(tmp_path.iterdir())
+
+
+def test_diagnostics_stream_exact_schema_resume(writer, experiment, tmp_path):
+    stepper, axes = experiment
+    days = list(stepper.days(total_days=3, diagnostics=True))
+    additional = {
+        "w_Pa_s": "W",
+        "z_m": "Z",
+        "psi_m2_s": "psi",
+        "chi_m2_s": "chi",
+    }
+
+    def check(dest, selected):
+        reference = {
+            name: np.stack([getattr(day, attr)[..., ::-1, :] for day in selected])
+            for name, attr in {
+                **{k: k for k in ("u", "v", "T", "ps_Pa")},
+                **additional,
+            }.items()
+        }
+        reference.update(axes)
+        reference.update(
+            day_sample_count=[d.sample_count for d in selected],
+            day_duration_seconds=[d.duration_seconds for d in selected],
+            time_midpoint_seconds=[d.nominal_midpoint_seconds for d in selected],
+            psi_chi_sample_count=[d.psi_chi_sample_count for d in selected],
+            psi_chi_duration_seconds=[d.psi_chi_duration_seconds for d in selected],
+        )
+        expected = dest.with_suffix(".expect.npz")
+        np.savez(expected, **reference)
+        assert expected.read_bytes() == dest.read_bytes()
+
+    saved = None
+    for name, selected, total, resume in [
+        ("full-diagnostics", days, 3, False),
+        ("first-diagnostics", days[:1], 1, False),
+        ("tail-diagnostics", days[1:], 3, True),
+    ]:
+        out = tmp_path / (name + ".npz")
+        cp = writer.write_daily_npz(
+            stepper,
+            total_days=total,
+            axes=axes,
+            destination=out,
+            resume=saved if resume else None,
+            diagnostics=True,
+        )
+        check(out, selected)
+        expected_cp = stepper.checkpoint(selected[-1].terminal_history)
+        for key in (
+            "current_spec",
+            "previous_spec",
+            "current_pressure_anomaly_pa",
+            "previous_pressure_anomaly_pa",
+        ):
+            np.testing.assert_array_equal(getattr(cp, key), getattr(expected_cp, key))
+        if name == "first-diagnostics":
+            saved = cp
+    assert not list(tmp_path.glob(".openlbm-*"))
+
+
+def test_diagnostics_stream_preflight_and_bad_clock(writer, experiment, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    stepper, axes = experiment
+    k, y, x = map(len, (axes["sigma"], axes["lat_north_to_south"], axes["lon"]))
+    target = tmp_path / "diagnostics.npz"
+    with monkeypatch.context() as patch:
+
+        def check_space(_dest, _spool, minimum):
+            assert minimum == 8 * 2 * (7 * k + 1) * y * x
+            raise OSError(errno.ENOSPC, "expected preflight refusal")
+
+        patch.setattr(writer, "_check_space", check_space)
+        patch.setattr(
+            stepper, "days", lambda **_: pytest.fail("integration started before preflight")
+        )
+        with pytest.raises(OSError, match="preflight refusal"):
+            writer.write_daily_npz(
+                stepper, total_days=2, axes=axes, destination=target, diagnostics=True
+            )
+    original = stepper.days
+
+    def corrupt(**options):
+        for row in original(**options):
+            attrs = {
+                k: getattr(row, k)
+                for k in (
+                    "u",
+                    "v",
+                    "T",
+                    "ps_Pa",
+                    "W",
+                    "Z",
+                    "psi",
+                    "chi",
+                    "sample_count",
+                    "duration_seconds",
+                    "day_index",
+                    "nominal_midpoint_seconds",
+                    "terminal_history",
+                    "psi_chi_sample_count",
+                    "psi_chi_duration_seconds",
+                )
+            }
+            attrs["psi_chi_sample_count"] += 1
+            yield SimpleNamespace(**attrs)
+
+    monkeypatch.setattr(stepper, "days", corrupt)
+    with pytest.raises(ValueError, match="psi/chi sampling"):
+        writer.write_daily_npz(
+            stepper, total_days=1, axes=axes, destination=target, diagnostics=True
+        )
+    with pytest.raises(ValueError, match="diagnostics must be a bool"):
+        writer.write_daily_npz(stepper, total_days=1, axes=axes, destination=target, diagnostics=1)
+    assert not target.exists() and not list(tmp_path.glob(".openlbm-*"))

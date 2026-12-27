@@ -4,7 +4,7 @@
 India (PNWI) thermal perturbation, zero humidity and other forcing, 30-day dry
 integration. The heating is an independent numerical reconstruction from Fu et
 al. (2024)'s public figure, **not the authors' raw forcing**. June 2022 is one
-real monthly mean, **not the authors' 1979–2022 June climatology**; this is not
+real monthly mean, **not the June climatological basic state used by Fu et al. (exact averaging years not confirmed)**; this is not
 a forecast, exact paper reproduction, or attribution study. We also used a
 different archived NCEP summer climatology for a controlled background
 sensitivity. There is no implication that the NCEP case is June.
@@ -153,6 +153,18 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python examples/june2022_dry.py run \
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python examples/june2022_dry.py run \
   --prepared june2022-input --days 30 --output june2022-run
 ```
+
+To include all eight dry daily fields, append `--diagnostics` to the
+`run` command. The default four-field archive remains unchanged. The
+additional per-day NPZ members `w_Pa_s`, `z_m`, `psi_m2_s`, and
+`chi_m2_s` are native full-level historical dry diagnostic perturbations;
+W is pressure velocity (not geometrical m/s), Z uses configured gravity,
+and psi/chi average the current and retained previous wind fields at each
+accepted sample. The run receipt records their doubled contribution count
+and normalization weight. For the exact definitions, sampling and standard
+I/O conventions, see [full dry historical daily outputs](legacy-tintgr-dry.md#full-dry-historical-daily-outputs-opt-in).
+The old restart contains both physical core slots but no terminal W/Z/psi/chi
+observations; the terminal archives remain unchanged.
 
 Use a fresh output directory for each run. The standard OpenLBM model remains
 strict linear dry; this comparison **explicitly** requests historical
