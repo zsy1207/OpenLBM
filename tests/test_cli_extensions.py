@@ -1,0 +1,589 @@
+"""Tests for openlbm prepare, file-aware openlbm info, --convert-units, and surface_source anchors."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+import xarray as xr
+from conftest import resolve_openlbm_cli
+from openlbm import DryLBM, prepare_basic_state, reanalysis
+from openlbm.io import read_netcdf, write_grib, write_netcdf
+
+
+def _clean_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+
+def _make_pressure_and_surface_files(tmp_path: Path) -> tuple[Path, Path]:
+    """Write separate pressure-level and surface-anchor NetCDF4 files (with non-SI units)."""
+    ds_demo = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+    pl_path = tmp_path / "era5_pl.nc"
+    sfc_path = tmp_path / "era5_sfc.nc"
+
+    ds_pl = ds_demo[["u", "v", "t"]].copy(deep=True)
+    ds_sfc = ds_demo[["sp", "t2m", "u10", "v10"]].copy(deep=True)
+    ds_pl.to_netcdf(pl_path)
+    ds_sfc.to_netcdf(sfc_path)
+    return pl_path, sfc_path
+
+
+def test_prepare_basic_state_surface_source_auto_enables_anchors() -> None:
+    """Passing surface_source auto-enables anchors unless use_surface_anchors=False is explicit."""
+    ds_demo = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+    ds_pl = ds_demo[["u", "v", "t", "sp"]].copy(deep=True)
+    ds_sfc = ds_demo[["t2m", "u10", "v10"]].copy(deep=True)
+
+    # Without surface_source and without use_surface_anchors, underground levels fail with CLI hint.
+    with pytest.raises(ValueError, match=r"openlbm prepare --use-surface-anchors"):
+        prepare_basic_state(ds_pl, truncation=7, nlev=20)
+
+    # Passing surface_source automatically enables anchors and succeeds with zero warnings.
+    ds_out = prepare_basic_state(ds_pl, surface_source=ds_sfc, truncation=7, nlev=20)
+    assert isinstance(ds_out, xr.Dataset)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_xarray(ds_out, spectral_truncate=True) as model:
+            assert (model.truncation, model.nlev) == (7, 20)
+    assert not caught, f"Unexpected warnings: {[str(w.message) for w in caught]}"
+
+    # Explicitly setting use_surface_anchors=False disables anchors even when surface_source is passed.
+    with pytest.raises(ValueError, match="unsupported masked points"):
+        prepare_basic_state(
+            ds_pl,
+            surface_source=ds_sfc,
+            use_surface_anchors=False,
+            truncation=7,
+            nlev=20,
+        )
+
+
+def test_cli_prepare_demo_and_no_anchors(tmp_path: Path) -> None:
+    """openlbm prepare --demo succeeds, writes verifiable output, and respects --no-surface-anchors."""
+    cli = resolve_openlbm_cli()
+    env = _clean_env()
+
+    # 1. --demo without --output uses a temp file and verifies reload cleanly.
+    proc_tmp = subprocess.run(
+        [*cli, "prepare", "--demo", "-T", "7", "-L", "5"],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_tmp.returncode == 0, f"STDOUT:\n{proc_tmp.stdout}\nSTDERR:\n{proc_tmp.stderr}"
+    assert "Prepared T7L5 basic state" in proc_tmp.stdout
+    assert "surface_anchors=enabled" in proc_tmp.stdout
+    assert "DryLBM.from_netcdf verified: T7L5" in proc_tmp.stdout
+
+    # 2. --demo with explicit --output writes a NetCDF4 file that reloads with zero warnings.
+    out_nc = tmp_path / "demo_t7l20.nc"
+    proc_out = subprocess.run(
+        [*cli, "prepare", "--demo", "-T", "7", "-L", "20", "-o", str(out_nc)],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_out.returncode == 0, f"STDOUT:\n{proc_out.stdout}\nSTDERR:\n{proc_out.stderr}"
+    assert out_nc.exists()
+    assert "Near-surface anchor coverage:" in proc_out.stdout
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(out_nc, spectral_truncate=True) as model:
+            assert (model.truncation, model.nlev) == (7, 20)
+    assert not caught
+
+    # 3. --demo --no-surface-anchors fails with actionable openlbm prepare hint.
+    proc_no_anc = subprocess.run(
+        [*cli, "prepare", "--demo", "--no-surface-anchors", "-T", "7", "-L", "20"],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_no_anc.returncode != 0
+    combined = proc_no_anc.stdout + proc_no_anc.stderr
+    assert "unsupported masked points" in combined
+    assert "openlbm prepare --use-surface-anchors" in combined
+
+
+def test_cli_prepare_surface_file_auto_anchors_and_override(tmp_path: Path) -> None:
+    """--surface-file auto-enables anchors, while --no-surface-anchors explicitly disables them."""
+    cli = resolve_openlbm_cli()
+    env = _clean_env()
+    pl_path, sfc_path = _make_pressure_and_surface_files(tmp_path)
+    out_nc = tmp_path / "basic_t7l20.nc"
+
+    # --surface-file without --use-surface-anchors enables anchors automatically.
+    proc_auto = subprocess.run(
+        [
+            *cli,
+            "prepare",
+            "--input",
+            str(pl_path),
+            "--ps-file",
+            str(sfc_path),
+            "--surface-file",
+            str(sfc_path),
+            "-T",
+            "7",
+            "-L",
+            "20",
+            "--vertical-scheme",
+            "simmons_burridge",
+            "--hdiff-momentum-mode",
+            "shifted",
+            "--output",
+            str(out_nc),
+            "--verify",
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_auto.returncode == 0, f"STDOUT:\n{proc_auto.stdout}\nSTDERR:\n{proc_auto.stderr}"
+    assert "surface_anchors=enabled" in proc_auto.stdout
+    assert "Near-surface anchor coverage:" in proc_auto.stdout
+    assert "DryLBM.from_netcdf verified: T7L20" in proc_auto.stdout
+    assert out_nc.exists()
+
+    # --surface-file paired with --no-surface-anchors disables anchors explicitly.
+    out_disabled = tmp_path / "basic_disabled.nc"
+    proc_off = subprocess.run(
+        [
+            *cli,
+            "prepare",
+            "--input",
+            str(pl_path),
+            "--ps-file",
+            str(sfc_path),
+            "--surface-file",
+            str(sfc_path),
+            "--no-surface-anchors",
+            "-T",
+            "7",
+            "-L",
+            "20",
+            "--output",
+            str(out_disabled),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_off.returncode != 0
+    assert "unsupported masked points" in (proc_off.stdout + proc_off.stderr)
+    assert not out_disabled.exists()
+
+
+def test_cli_prepare_hybrid_and_overrides(tmp_path: Path) -> None:
+    """openlbm prepare supports hybrid-sigma-pressure coordinates and hybrid overrides."""
+    cli = resolve_openlbm_cli()
+    env = _clean_env()
+
+    ds_hyb = reanalysis.make_synthetic_hybrid_dataset(n_lat=37, n_lon=72, use_a_p0=True)
+    hyb_path = tmp_path / "hybrid_in.nc"
+    ds_hyb.to_netcdf(hyb_path)
+    out_nc = tmp_path / "hybrid_out.nc"
+
+    proc = subprocess.run(
+        [
+            *cli,
+            "prepare",
+            "--input",
+            str(hyb_path),
+            "--vertical-coord",
+            "hybrid",
+            "--a-var",
+            "a",
+            "--b-var",
+            "b",
+            "--p0",
+            "100000",
+            "-T",
+            "7",
+            "-L",
+            "5",
+            "--output",
+            str(out_nc),
+            "--verify",
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "DryLBM.from_netcdf verified: T7L5" in proc.stdout
+    assert out_nc.exists()
+
+
+def test_cli_info_file_netcdf_and_non_si_advisories(tmp_path: Path) -> None:
+    """openlbm info <file.nc> inspects metadata, sigma range, persisted attrs, and non-SI units."""
+    cli = resolve_openlbm_cli()
+    env = _clean_env()
+
+    with DryLBM(truncation=5, nlev=4, pi_damping=1e-6) as model:
+        bs = model.get_basic_state()
+        nc_path = tmp_path / "non_si_basic.nc"
+        write_netcdf(
+            nc_path,
+            {
+                "u": bs["u"] * 3.6,
+                "v": bs["v"],
+                "T": bs["T"] - 273.15,
+                "ps": bs["ps"] / 100.0,
+            },
+            sigma=model.sigma,
+            sigma_half=model.sigma_half,
+            lat=model.lat,
+            lon=model.lon,
+            attrs={
+                "truncation": 5,
+                "vertical_coord_type": "sigma",
+                "vertical_scheme": "simmons_burridge",
+                "hdiff_momentum_mode": "shifted",
+                "pi_damping": 1e-6,
+            },
+            var_attrs={
+                "u": {"units": "km h-1"},
+                "v": {"units": "m s-1"},
+                "T": {"units": "degC", "standard_name": "air_temperature"},
+                "ps": {"units": "hPa", "standard_name": "surface_air_pressure"},
+            },
+        )
+
+    # Human-readable text output
+    proc_txt = subprocess.run(
+        [*cli, "info", str(nc_path)],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_txt.returncode == 0, f"STDOUT:\n{proc_txt.stdout}\nSTDERR:\n{proc_txt.stderr}"
+    assert "NetCDF4" in proc_txt.stdout
+    assert "T5" in proc_txt.stdout
+    assert "sigma=" in proc_txt.stdout
+    assert "simmons_burridge" in proc_txt.stdout
+    assert "degC" in proc_txt.stdout
+    assert "hPa" in proc_txt.stdout
+    assert "--convert-units" in proc_txt.stdout
+
+    # JSON output
+    proc_json = subprocess.run(
+        [*cli, "info", str(nc_path), "--json"],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_json.returncode == 0, f"STDOUT:\n{proc_json.stdout}\nSTDERR:\n{proc_json.stderr}"
+    payload = json.loads(proc_json.stdout)
+    assert payload["format"] == "NetCDF4"
+    assert payload["inferred_truncation"] == 5
+    assert payload["saved_truncation"] == 5
+    assert payload["vertical_coord_type"] == "sigma"
+    assert payload["has_sigma_half"] is True
+    assert len(payload["sigma_range"]) == 2
+    assert payload["persisted_metadata"]["vertical_scheme"] == "simmons_burridge"
+    assert payload["persisted_metadata"]["hdiff_momentum_mode"] == "shifted"
+    assert payload["variables"]["T"]["units"] == "degC"
+    assert payload["variables"]["T"]["requires_convert_units"] is True
+    assert payload["variables"]["ps"]["units"] == "hPa"
+    assert payload["variables"]["ps"]["requires_convert_units"] is True
+    assert payload["variables"]["v"]["requires_convert_units"] is False
+    assert len(payload["non_si_advisories"]) == 3  # u, T, ps
+
+    # Reject incompatible -T or -L flags with file path
+    for flag in (["-T", "5"], ["-L", "4"]):
+        proc_bad = subprocess.run(
+            [*cli, "info", str(nc_path), *flag],
+            check=False,
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_bad.returncode != 0
+        assert "Cannot specify -T/--truncation or -L/--nlev" in proc_bad.stderr
+
+
+@pytest.mark.grib
+def test_cli_info_file_grib2(tmp_path: Path) -> None:
+    """openlbm info <file.grib2> reports GRIB2 metadata and valid JSON."""
+    pytest.importorskip("eccodes")
+    cli = resolve_openlbm_cli()
+    env = _clean_env()
+
+    with DryLBM(truncation=5, nlev=4) as model:
+        bs = model.get_basic_state()
+        grib_path = tmp_path / "basic.grib2"
+        write_grib(grib_path, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    proc_txt = subprocess.run(
+        [*cli, "info", str(grib_path)],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_txt.returncode == 0, f"STDOUT:\n{proc_txt.stdout}\nSTDERR:\n{proc_txt.stderr}"
+    assert "GRIB2" in proc_txt.stdout
+    assert "sigma=" in proc_txt.stdout
+
+    proc_json = subprocess.run(
+        [*cli, "info", str(grib_path), "--json"],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_json.returncode == 0, f"STDOUT:\n{proc_json.stdout}\nSTDERR:\n{proc_json.stderr}"
+    payload = json.loads(proc_json.stdout)
+    assert payload["format"] == "GRIB2"
+    assert payload["vertical_coord_type"] == "sigma"
+    assert payload["grid"]["nlev"] == 4
+    assert payload["variables"]["T"]["units"] == "K"
+    assert payload["non_si_advisories"] == []
+
+
+def test_cli_info_synthetic_backward_compat_and_lazy_import(tmp_path: Path) -> None:
+    """openlbm info -T 21 -L 20 preserves existing single-line output and avoids importing reanalysis."""
+    cli = resolve_openlbm_cli()
+    env = _clean_env()
+
+    proc = subprocess.run(
+        [*cli, "info", "-T", "21", "-L", "20"],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    line = proc.stdout.strip()
+    assert line.startswith("OpenLBM v")
+    assert "T21L20 (32x64 Gaussian grid, 484 modes, state_size=29524" in line
+    assert "\n" not in line
+
+    # Verify openlbm/cli.py lazy-imports openlbm.reanalysis and xarray (no top-level imports)
+    import ast
+
+    cli_source = Path(__file__).resolve().parent.parent / "python" / "openlbm" / "cli.py"
+    tree = ast.parse(cli_source.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith(("xarray", "openlbm.reanalysis")), (
+                    f"Unexpected top-level import {alias.name!r} in cli.py"
+                )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert "reanalysis" not in mod and not mod.startswith("xarray"), (
+                f"Unexpected top-level import from {mod!r} in cli.py"
+            )
+
+
+def test_cli_solve_and_integrate_convert_units(tmp_path: Path) -> None:
+    """--convert-units converts non-SI basic state, forcing, and initial state while default stays strict."""
+    cli = resolve_openlbm_cli()
+    env = _clean_env()
+
+    with DryLBM(truncation=5, nlev=4) as ref:
+        bs_si = ref.get_basic_state()
+        heating_si = np.zeros((ref.nlev, ref.nlat, ref.nlon), dtype=np.float64)
+        heating_si[2, ref.nlat // 2, 0] = 2.0 / 86400.0
+        init_t = np.zeros((ref.nlev, ref.nlat, ref.nlon), dtype=np.float64)
+        init_t[1, ref.nlat // 2, 0] = 1.5
+        init_ps = np.full((ref.nlat, ref.nlon), 100.0, dtype=np.float64)
+
+        bs_si_nc = tmp_path / "bs_si.nc"
+        bs_non_si_nc = tmp_path / "bs_non_si.nc"
+        f_si_nc = tmp_path / "f_si.nc"
+        f_non_si_nc = tmp_path / "f_non_si.nc"
+        init_si_nc = tmp_path / "init_si.nc"
+        init_non_si_nc = tmp_path / "init_non_si.nc"
+
+        ref.to_netcdf(bs_si_nc)
+        write_netcdf(
+            bs_non_si_nc,
+            {
+                "u": bs_si["u"] * 3.6,
+                "v": bs_si["v"],
+                "T": bs_si["T"] - 273.15,
+                "ps": bs_si["ps"] / 100.0,
+            },
+            sigma=ref.sigma,
+            sigma_half=ref.sigma_half,
+            lat=ref.lat,
+            lon=ref.lon,
+            attrs={
+                "truncation": 5,
+                "vertical_coord_type": "sigma",
+                "vertical_scheme": "simmons_burridge",
+                "hdiff_momentum_mode": "shifted",
+            },
+            var_attrs={
+                "u": {"units": "km h-1"},
+                "v": {"units": "m s-1"},
+                "T": {"units": "degC", "standard_name": "air_temperature"},
+                "ps": {"units": "hPa", "standard_name": "surface_air_pressure"},
+            },
+        )
+        write_netcdf(
+            f_si_nc,
+            {"forcing_T": heating_si},
+            sigma=ref.sigma,
+            lat=ref.lat,
+            lon=ref.lon,
+        )
+        write_netcdf(
+            f_non_si_nc,
+            {"forcing_T": heating_si * 86400.0},
+            sigma=ref.sigma,
+            lat=ref.lat,
+            lon=ref.lon,
+            var_attrs={"forcing_T": {"units": "K day-1"}},
+        )
+        write_netcdf(
+            init_si_nc,
+            {"T": init_t, "ps": init_ps},
+            sigma=ref.sigma,
+            lat=ref.lat,
+            lon=ref.lon,
+        )
+        write_netcdf(
+            init_non_si_nc,
+            {"T": init_t, "ps": init_ps / 100.0},
+            sigma=ref.sigma,
+            lat=ref.lat,
+            lon=ref.lon,
+            var_attrs={"T": {"units": "degC"}, "ps": {"units": "hPa"}},
+        )
+
+    # 1. Strict default (without --convert-units) rejects non-SI inputs for both solve and integrate.
+    for cmd_args in (
+        [
+            "solve",
+            "--basic-state",
+            str(bs_non_si_nc),
+            "--forcing",
+            str(f_non_si_nc),
+            "--output",
+            str(tmp_path / "fail_solve.nc"),
+        ],
+        [
+            "integrate",
+            "--basic-state",
+            str(bs_non_si_nc),
+            "--forcing",
+            str(f_non_si_nc),
+            "--initial-state",
+            str(init_non_si_nc),
+            "--output",
+            str(tmp_path / "fail_int.nc"),
+            "--nsteps",
+            "2",
+        ],
+    ):
+        proc_fail = subprocess.run(
+            [*cli, *cmd_args],
+            check=False,
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_fail.returncode != 0
+        assert "units" in proc_fail.stderr.lower()
+
+    # 2. Solve with --convert-units matches SI reference solve.
+    out_solve_si = tmp_path / "solve_si.nc"
+    out_solve_conv = tmp_path / "solve_conv.nc"
+    for bs_p, f_p, out_p, extra in (
+        (bs_si_nc, f_si_nc, out_solve_si, []),
+        (bs_non_si_nc, f_non_si_nc, out_solve_conv, ["--convert-units"]),
+    ):
+        proc = subprocess.run(
+            [
+                *cli,
+                "solve",
+                "--basic-state",
+                str(bs_p),
+                "--forcing",
+                str(f_p),
+                "--output",
+                str(out_p),
+                "--tol",
+                "1e-10",
+                *extra,
+            ],
+            check=False,
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+    res_si = read_netcdf(out_solve_si)["fields"]
+    res_conv = read_netcdf(out_solve_conv)["fields"]
+    for key in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(res_conv[key], res_si[key], rtol=1e-10, atol=1e-12)
+
+    # 3. Integrate with --convert-units (non-SI basic state, forcing, and initial state) matches SI.
+    out_int_si = tmp_path / "int_si.nc"
+    out_int_conv = tmp_path / "int_conv.nc"
+    for bs_p, f_p, init_p, out_p, extra in (
+        (bs_si_nc, f_si_nc, init_si_nc, out_int_si, []),
+        (bs_non_si_nc, f_non_si_nc, init_non_si_nc, out_int_conv, ["--convert-units"]),
+    ):
+        proc = subprocess.run(
+            [
+                *cli,
+                "integrate",
+                "--basic-state",
+                str(bs_p),
+                "--forcing",
+                str(f_p),
+                "--initial-state",
+                str(init_p),
+                "--output",
+                str(out_p),
+                "--dt",
+                "1800",
+                "--nsteps",
+                "4",
+                *extra,
+            ],
+            check=False,
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+    int_si = read_netcdf(out_int_si)["fields"]
+    int_conv = read_netcdf(out_int_conv)["fields"]
+    for key in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(int_conv[key], int_si[key], rtol=1e-10, atol=1e-12)

@@ -5,7 +5,7 @@
 OpenLBM applies its linear operator without assembling a dense matrix. It provides steady-state GMRES/BiCGSTAB solvers, transient semi-implicit/RK4 integration, a C ABI, and a Python command-line interface. The scientific model is a **dry linear baroclinic model**, not a nonlinear general circulation model or an operational forecasting system.
 
 - **Matrix-free steady solves** with spectral preconditioning for resting, zonal, and zonally asymmetric basic states.
-- **C++20 + OpenMP dynamical core** with a Python `DryLBM` API and `openlbm` CLI (`info`, `solve`, `integrate`, `convert`).
+- **C++20 + OpenMP dynamical core** with a Python `DryLBM` API and `openlbm` CLI (`info`, `prepare`, `solve`, `integrate`, `convert`).
 - **NetCDF4, xarray, and GRIB2 I/O** via `netCDF4`, `xarray`, and the official `eccodes` Python package.
 
 ## Installation
@@ -135,18 +135,29 @@ If integration produces a non-finite state, residual, or output field, `openlbm 
 
 ### Development-Source CLI Options (`main`)
 
-When installed from a local development checkout (`python -m pip install -e '.[dev]'`), `openlbm solve` and `openlbm integrate` additionally accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode historical_shifted`, `--hdiff-order`, `--hdiff-efold-sec` (`<= 0` disables), and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary (these flags are not yet in the published `v0.2.0` wheel). Steady-state preconditioner budgeting via `--precond-max-bytes` applies only to `openlbm solve`. `openlbm integrate` constructs a `transient_only=True` model when supported by the loaded native library (falling back to a standard model on older native libraries) and additionally supports multi-step trajectory output and restarts via `--output-interval`, `--initial-state`, `--time-index`, `--include-initial` / `--no-include-initial`, and `--time-origin` (NetCDF4 output only):
+When installed from a local development checkout (`python -m pip install -e '.[dev]'`), the CLI additionally provides:
+
+- `openlbm prepare` to regrid pressure-level or hybrid-sigma-pressure reanalysis NetCDF files onto native OpenLBM sigma and Gaussian grids (providing `--surface-file` enables 2 m / 10 m near-surface anchors automatically unless `--no-surface-anchors` is passed; `--demo` runs an in-memory self-check).
+- File-aware `openlbm info <file>` (with optional `--json`) to inspect NetCDF4 or GRIB2 grid dimensions, vertical coordinates, sigma range, persisted physics metadata, and non-SI unit advisories without constructing a solver.
+- `--convert-units` on `openlbm solve` and `openlbm integrate` to opt into automatic CF unit conversion (e.g. `hPa`, `degC`, `K day-1`) for `--basic-state`, `--forcing`, and `--initial-state`.
+
+`openlbm solve` and `openlbm integrate` also accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode historical_shifted`, `--hdiff-order`, `--hdiff-efold-sec` (`<= 0` disables), and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary (these flags are not yet in the published `v0.2.0` wheel). Steady-state preconditioner budgeting via `--precond-max-bytes` applies only to `openlbm solve`. `openlbm integrate` constructs a `transient_only=True` model when supported by the loaded native library (falling back to a standard model on older native libraries) and additionally supports multi-step trajectory output and restarts via `--output-interval`, `--initial-state`, `--time-index`, `--include-initial` / `--no-include-initial`, and `--time-origin` (NetCDF4 output only):
 
 ```bash
-# Development source (main) only — override vertical physics, hyper-diffusion, preconditioner budget, or pi damping
+# Development source (main) only — prepare a native-sigma basic state (demo mode) and inspect NetCDF4 metadata
+openlbm prepare --demo -T 21 -L 20 --output prepared_demo.nc
+openlbm info prepared_demo.nc
+openlbm info forcing.nc --json
+
+# Override vertical physics, hyper-diffusion, preconditioner budget, pi damping, or opt into CF unit conversion
 openlbm solve --basic-state basic_state.nc --forcing forcing.nc --output response.nc \
   --vertical-scheme simmons_burridge --hdiff-momentum-mode shifted \
-  --hdiff-order 2 --hdiff-efold-sec 86400 --precond-max-bytes 268435456 --pi-damping 1e-6
+  --hdiff-order 2 --hdiff-efold-sec 86400 --precond-max-bytes 268435456 --pi-damping 1e-6 --convert-units
 
 # Record a multi-step NetCDF4 trajectory (excluding t=0) with CF-1.8 time origin and explicit hyper-diffusion
 openlbm integrate --basic-state basic_state.nc --forcing forcing.nc --output trajectory.nc \
   --dt 1800 --nsteps 16 --output-interval 4 --no-include-initial \
-  --time-origin "2000-01-01 00:00:00" --hdiff-order 2 --hdiff-efold-sec 86400
+  --time-origin "2000-01-01 00:00:00" --hdiff-order 2 --hdiff-efold-sec 86400 --convert-units
 
 # Restart a free-decay integration from a saved trajectory snapshot
 openlbm integrate --basic-state basic_state.nc --initial-state trajectory.nc --time-index -1 \
@@ -211,7 +222,7 @@ See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#vertical-discretization
 - [Independent Gaussian harmonic diagnostics for dry-model comparison](validation/legacy_alignment/README.md) — NumPy-only diagnostic suite for strictly dry daily anomaly archives on native Gaussian grids.
 - [Historical LBM comparison: dry-only protocol](examples/legacy_comparison/README.md) — Dry heating-only comparison templates, provenance rules, and a [measured historical dry TINTGR snapshot](examples/legacy_comparison/measured-historical-dry-e0355b10.md).
 - [Matsuno-Gill quickstart example](examples/matsuno_gill_quickstart.py) — Source-checkout example (not packaged in binary wheels) running a self-contained steady-state and transient experiment with `numpy` and `openlbm`, with optional `--write-forcing`, `--write-basic-state`, and `--write-response` NetCDF4 exports.
-- [Reanalysis basic-state preparation example](examples/prepare_reanalysis_basic_state.py) — Converts pressure-level ERA5/NCEP NetCDF inputs (`u`, `v`, `T`, true surface pressure `ps`, and optional 2 m `T` / 10 m `u`/`v` anchors) onto native OpenLBM sigma and Gaussian grids using only `numpy`, `xarray`, and `openlbm` (supports `--demo`).
+- [Reanalysis basic-state preparation example](examples/prepare_reanalysis_basic_state.py) — Thin source-checkout wrapper around the packaged `openlbm prepare` CLI subcommand and `openlbm.reanalysis` module (converts pressure-level or hybrid ERA5/NCEP/CMIP NetCDF inputs onto native OpenLBM sigma and Gaussian grids; supports `--demo`).
 - [T42L20 reanalysis transient example](examples/reanalysis_transient.py) — Runnable transient integration script for user-supplied native-sigma reanalysis data.
 - [Fu et al. (2024) heating reconstruction example](examples/reconstruct_fu_forcing.py) — Constrained heating candidate digitization script from user-supplied Fig. S8 EPS.
 
