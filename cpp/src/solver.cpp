@@ -972,9 +972,10 @@ inline double project_out_recycled(const SlabBasis& V, int k, double* r, std::si
     return norm1;
 }
 
-// Compute M_cross = W_{m+1}^T * [V_tilde_k, V_{0..j-1}] ((m+1) x m) in fixed tile-summation order.
+// Compute M_cross = W_{m+1}^T * [V_tilde_k, V_{0..j-1}] ((m+1) x m) in one OpenMP region
+// with thread-local tiled accumulation and fixed thread-order reduction.
 inline void build_cross_matrix(const SlabBasis& V, const FloatSlabBasis& V_tilde, int k_old,
-                               int j_cur, std::size_t N, std::ptrdiff_t nblk, int num_threads,
+                               int j_cur, std::size_t N, std::ptrdiff_t nblk, int budgeted_nthreads,
                                DenseMatrix& M_cross, std::vector<double>& partial) {
     const int m = k_old + j_cur;
     M_cross = DenseMatrix(m + 1, m, 0.0);
@@ -984,30 +985,46 @@ inline void build_cross_matrix(const SlabBasis& V, const FloatSlabBasis& V_tilde
     }
     if (k_old <= 0) return;
 
+    const int n_v_cols = m + 1;
+    const std::size_t m_rows = static_cast<std::size_t>(n_v_cols);
     const std::size_t ku = static_cast<std::size_t>(k_old);
-    const std::size_t nblk_u = static_cast<std::size_t>(nblk);
-    const std::size_t needed = detail::checked_mul_size(nblk_u, ku);
+    const int nthreads = (N >= 4096) ? std::max(1, budgeted_nthreads) : 1;
+    const std::size_t nt = static_cast<std::size_t>(nthreads);
+    const std::size_t slice_elems =
+        detail::checked_align_up(detail::checked_mul_size(m_rows, ku), detail::kAlignDoubles);
+    const std::size_t needed = detail::checked_mul_size(nt, slice_elems);
     if (partial.size() < needed) {
         throw std::logic_error("build_cross_matrix: preallocated scratch capacity exceeded");
     }
 
-    [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads);
-    for (int i = 0; i < m + 1; ++i) {
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 4096)
+    double* const partial_base = partial.data();
+    std::fill_n(partial_base, needed, 0.0);
+
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1 && N >= 4096)
+    {
+#ifdef _OPENMP
+        const std::size_t tid = static_cast<std::size_t>(omp_get_thread_num());
+#else
+        const std::size_t tid = 0;
+#endif
+        double* const local_acc = partial_base + tid * slice_elems;
+
+#pragma omp for schedule(static)
         for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
             const std::size_t blk_u = static_cast<std::size_t>(blk);
             const std::size_t b = blk_u * kBasisTileSize;
             const std::size_t len = std::min(kBasisTileSize, N - b);
-            detail::dispatch_gcrodr_cross_dot_tile(V.col(i) + b, V_tilde, k_old, b, len,
-                                                   partial.data() + blk_u * ku);
+            detail::dispatch_gcrodr_cross_dot_tile(V, n_v_cols, V_tilde, k_old, b, len, local_acc);
         }
-        for (int r = 0; r < k_old; ++r) {
-            double s = 0.0;
-            const std::size_t ru = static_cast<std::size_t>(r);
-            for (std::size_t blk_u = 0; blk_u < nblk_u; ++blk_u) {
-                s += partial[blk_u * ku + ru];
+    }
+
+    for (std::size_t t = 0; t < nt; ++t) {
+        const double* const src = partial_base + t * slice_elems;
+        for (int i = 0; i < n_v_cols; ++i) {
+            const double* const src_row = src + static_cast<std::size_t>(i) * ku;
+            for (int r = 0; r < k_old; ++r) {
+                M_cross(i, r) += src_row[static_cast<std::size_t>(r)];
             }
-            M_cross(i, r) = s;
         }
     }
 }
@@ -2093,8 +2110,8 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
             }
 
             DenseMatrix M_cross;
-            build_cross_matrix(V, *V_tilde, k_cur, j, N, nblk, op_num_threads, M_cross,
-                               rec_scratch.cross_partial);
+            build_cross_matrix(V, *V_tilde, k_cur, j, N, nblk, static_cast<int>(recycle_nthreads),
+                               M_cross, rec_scratch.cross_partial);
 
             HarmonicRitzResult hr;
             if (detail::compute_harmonic_ritz_update(G_m, M_cross, k_target, k_max_allowed, hr)) {

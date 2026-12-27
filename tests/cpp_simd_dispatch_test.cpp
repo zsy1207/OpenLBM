@@ -332,11 +332,13 @@ void test_gcrodr_restart_tile_kernel_parity() {
         int j_cur;
         int k_new;
     };
-    // Cover k_old == 0, k_old/k_new not divisible by 4, partial tails (len < 8 and len % 8 != 0),
-    // full tile (512), and multi-tile grids with partial tail (515 = 512 + 3, 649 = 512 + 137).
+    // Cover k_old == 0, k_old/k_new/(m+1) not divisible by 4, partial tails (len < 4, len < 8,
+    // and len % 8 != 0), full tile (512), and multi-tile grids with partial tail
+    // (515 = 512 + 3, 649 = 512 + 137).
     const Case cases[] = {
-        {5, 0, 7, 3},  {7, 3, 5, 1},   {19, 0, 9, 5},  {64, 3, 6, 5},  {65, 3, 6, 5},
-        {67, 4, 7, 6}, {137, 7, 6, 5}, {512, 5, 7, 7}, {515, 4, 6, 6}, {649, 9, 8, 11},
+        {3, 2, 1, 1},   {5, 0, 7, 3},   {7, 3, 5, 1},    {9, 1, 2, 1},  {19, 0, 9, 5},
+        {64, 3, 6, 5},  {65, 3, 6, 5},  {66, 6, 5, 4},   {67, 4, 7, 6}, {137, 7, 6, 5},
+        {512, 5, 7, 7}, {515, 4, 6, 6}, {649, 9, 8, 11},
     };
 
     for (const Case& c : cases) {
@@ -396,28 +398,22 @@ void test_gcrodr_restart_tile_kernel_parity() {
             FloatSlabBasis V_tilde(c.n, std::max(c.k_old, c.k_new), std::max(c.k_old, c.k_new));
             make_bases(V, Z, V_tilde);
 
-            cross_out.assign(static_cast<std::size_t>(m + 1) * static_cast<std::size_t>(c.k_old),
-                             0.0);
+            const std::size_t cross_elems =
+                static_cast<std::size_t>(m + 1) * static_cast<std::size_t>(c.k_old);
+            cross_out.assign(cross_elems, 0.0);
+            constexpr double guard = -0x1p82;
             if (c.k_old > 0) {
-                std::vector<double> partial(nblk * static_cast<std::size_t>(c.k_old), 0.0);
-                for (int i = 0; i <= m; ++i) {
-                    for (std::size_t blk = 0; blk < nblk; ++blk) {
-                        const std::size_t b = blk * kBasisTileSize;
-                        const std::size_t len = std::min(kBasisTileSize, c.n - b);
-                        dispatch_gcrodr_cross_dot_tile(V.col(i) + b, V_tilde, c.k_old, b, len,
-                                                       partial.data() +
-                                                           blk * static_cast<std::size_t>(c.k_old));
-                    }
-                    for (int r = 0; r < c.k_old; ++r) {
-                        double s = 0.0;
-                        for (std::size_t blk = 0; blk < nblk; ++blk) {
-                            s += partial[blk * static_cast<std::size_t>(c.k_old) +
-                                         static_cast<std::size_t>(r)];
-                        }
-                        cross_out[static_cast<std::size_t>(i) * static_cast<std::size_t>(c.k_old) +
-                                  static_cast<std::size_t>(r)] = s;
-                    }
+                std::vector<double> cross_buf(cross_elems + 2, 0.0);
+                cross_buf.front() = guard;
+                cross_buf.back() = guard;
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, c.n - b);
+                    dispatch_gcrodr_cross_dot_tile(V, m + 1, V_tilde, c.k_old, b, len,
+                                                   cross_buf.data() + 1);
+                    CHECK(cross_buf.front() == guard && cross_buf.back() == guard);
                 }
+                std::copy(cross_buf.begin() + 1, cross_buf.end() - 1, cross_out.begin());
             }
 
             const std::size_t slot =
@@ -425,7 +421,6 @@ void test_gcrodr_restart_tile_kernel_parity() {
             const std::size_t pack_slot = openlbm::detail::checked_align_up(
                 openlbm::detail::kRecycleSubTileSize * static_cast<std::size_t>(m + 1),
                 openlbm::detail::kAlignDoubles);
-            constexpr double guard = -0x1p82;
             std::vector<double> scratch[3];
             for (auto& panel : scratch)
                 panel.assign(slot + 2, guard);

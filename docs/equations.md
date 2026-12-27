@@ -641,9 +641,16 @@ No additional packing transform of π is needed when the coefficients
 already represent dimensionless log-pressure.
 
 The native minimum sampling is an even latitude count at least N+1 and
-power-of-two longitude count at least 2N+2. A quadratic-product grid has
-$2N_\varphi\ge 3N+1$ and $N_\lambda\ge 3N+1$; the default is chosen
-accordingly and the Python API warns for a smaller aliased grid.
+a 5-smooth longitude count ($N_\lambda = 2^a 3^b 5^c \ge 4$) at least
+2N+2 (older `v0.1`/`v0.2.0` native libraries require a power-of-two
+longitude count). A quadratic-product grid has $2N_\varphi\ge 3N+1$ and
+$N_\lambda\ge 3N+1$; on `main` (post-`0.2.0`), the default
+`GridSizingMode.SMOOTH` chooses the smallest even 5-smooth
+$N_\lambda\ge 3N+1$ (minimum 8) and smallest even $N_\varphi\ge\lceil(3N+1)/2\rceil$
+(e.g., T31 `48x96`, T63 `96x192`, while T21 `32x64`, T42 `64x128`, and
+T85 `128x256` are unchanged; pass `grid_sizing="legacy_pow2"` for
+`v0.1`/`v0.2.0` power-of-two defaults such as T31 `64x128` or T63
+`128x256`), and the Python API warns for a smaller aliased grid.
 For independent nonlinear cubic-product finite differences use a common
 oversampled grid initially satisfying $2N_\varphi\ge4N+1$ and
 $N_\lambda\ge4N+1$, then check doubling it. Products involving

@@ -49,6 +49,7 @@ def test_package_exports() -> None:
         "SolverType",
         "TimeScheme",
         "VerticalScheme",
+        "GridSizingMode",
         "OPENLBM_CONFIG_V2_ABI_VERSION",
         "OpenLBMConfig",
         "OpenLBMConfigV2",
@@ -380,10 +381,18 @@ def test_vertical_config_defaults_and_validation() -> None:
 
     lib = get_lib().lib
 
-    # 1. v0.1 OpenLBMConfig ABI must remain unchanged (128 bytes on LP64) and unified V2 layout (168 bytes)
+    # 1. v0.1 OpenLBMConfig ABI must remain unchanged (128 bytes on LP64) alongside
+    #    preserved 160-byte (pre-hdiff), 168-byte (pre-grid_sizing), and 176-byte (current) V2 layouts
     if ctypes.sizeof(ctypes.c_void_p) == 8 and ctypes.sizeof(ctypes.c_int) == 4:
+        from openlbm.core import (
+            OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE,
+            OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE,
+        )
+
         assert ctypes.sizeof(OpenLBMConfig) == 128
-        assert ctypes.sizeof(OpenLBMConfigV2) == 168
+        assert OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE == 160
+        assert OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE == 168
+        assert ctypes.sizeof(OpenLBMConfigV2) == 176
 
     cfg_v1 = OpenLBMConfig()
     lib.openlbm_default_config(ctypes.byref(cfg_v1), 3, 20)
@@ -1588,9 +1597,9 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch, capsys) -> N
             "nlat=15 must be even and >= T + 1 (5)",
         ),
         (
-            {"truncation": 4, "nlev": 5, "nlon": 30},
+            {"truncation": 4, "nlev": 5, "nlon": 14},
             ValueError,
-            "nlon=30 must be a power of 2 and >= 2*T + 2 (10)",
+            "nlon=14 must be 5-smooth (2^a * 3^b * 5^c), >= 4, and >= 2*T + 2 (10)",
         ),
         (
             {"truncation": 4, "nlev": 2, "sigma": np.array([0.0, 1.0])},
@@ -1631,7 +1640,7 @@ def _assert_native_dimension_failure(lib, kwargs: dict[str, int]) -> None:
     [
         ({"truncation": 0}, f"truncation must be in [1, {MAX_TRUNCATION}]".encode()),
         ({"nlat": 15}, b"nlat must be even and >= T + 1"),
-        ({"nlon": 30}, b"nlon must be a power of 2 and >= 2*T + 2"),
+        ({"nlon": 14}, b"nlon must be 5-smooth (2^a * 3^b * 5^c), >= 4, and >= 2*T + 2"),
     ],
 )
 def test_native_dimension_creation_error_propagation(
@@ -2862,9 +2871,21 @@ def test_cli_integrate_falls_back_on_older_native_libraries(tmp_io_dir: Path, mo
     with DryLBM(
         truncation=3,
         nlev=5,
+        grid_sizing="legacy_pow2",
         vertical_scheme="legacy_midpoint",
         hdiff_momentum_mode="legacy",
     ) as legacy_model:
+        Q_v1 = make_gill_heating(
+            legacy_model.lat, legacy_model.lon, legacy_model.sigma, amplitude_k_per_day=1.0
+        )
+        forcing_v1_nc = tmp_io_dir / "forcing_v1_older_native.nc"
+        write_netcdf(
+            forcing_v1_nc,
+            {"forcing_T": Q_v1},
+            sigma=legacy_model.sigma,
+            lat=legacy_model.lat,
+            lon=legacy_model.lon,
+        )
         bs_v1_nc = tmp_io_dir / "bs_v1_older_native.nc"
         legacy_model.to_netcdf(bs_v1_nc)
         # Strip sigma_half so the v1-only library can reload it without V2 config.
@@ -2881,7 +2902,7 @@ def test_cli_integrate_falls_back_on_older_native_libraries(tmp_io_dir: Path, mo
                 "hdiff_momentum_mode": "legacy",
             },
         )
-        ref_v1_res = legacy_model.integrate(forcing_T=Q, dt=1800.0, nsteps=2)
+        ref_v1_res = legacy_model.integrate(forcing_T=Q_v1, dt=1800.0, nsteps=2)
 
     def _make_proxy_core(hidden_symbols: set[str]) -> core_mod.OpenLBMLib:
         class _OlderLibProxy:
@@ -2977,6 +2998,7 @@ def test_cli_integrate_falls_back_on_older_native_libraries(tmp_io_dir: Path, mo
             "openlbm_create_v2_transient",
             "openlbm_get_vertical_grid",
             "openlbm_get_hdiff_momentum_mode",
+            "openlbm_get_grid_sizing_mode",
             "openlbm_set_basic_state_grid_checked",
             "openlbm_integrate_spec_ex",
             "openlbm_integrate_grid_ex",
@@ -3000,7 +3022,7 @@ def test_cli_integrate_falls_back_on_older_native_libraries(tmp_io_dir: Path, mo
             "--hdiff-momentum-mode",
             "legacy",
             "--forcing",
-            str(forcing_nc),
+            str(forcing_v1_nc),
             "--output",
             str(v1_out),
             "--dt",
@@ -3023,7 +3045,7 @@ def test_cli_integrate_falls_back_on_older_native_libraries(tmp_io_dir: Path, mo
             "--basic-state",
             str(bs_v1_nc),
             "--forcing",
-            str(forcing_nc),
+            str(forcing_v1_nc),
             "--output",
             str(v1_bs_out),
             "--dt",
@@ -3324,11 +3346,21 @@ def test_cli_integrate_no_include_initial_and_time_origin(tmp_io_dir: Path) -> N
 
 @pytest.mark.parametrize("import_stmt", ["import openlbm", "import openlbm.cli"])
 def test_import_defers_optional_io_and_reanalysis(import_stmt: str) -> None:
-    """Importing openlbm or openlbm.cli must not eagerly load xarray, pandas, netCDF4, cftime, or reanalysis."""
+    """Importing openlbm or openlbm.cli must not eagerly load numpy, model, io, reanalysis, or optional deps."""
     script = (
         "import json, sys\n"
         f"{import_stmt}\n"
-        "forbidden = ('xarray', 'pandas', 'netCDF4', 'cftime', 'eccodes', 'openlbm.reanalysis')\n"
+        "forbidden = (\n"
+        "    'numpy',\n"
+        "    'openlbm.model',\n"
+        "    'openlbm.io',\n"
+        "    'openlbm.reanalysis',\n"
+        "    'xarray',\n"
+        "    'pandas',\n"
+        "    'netCDF4',\n"
+        "    'cftime',\n"
+        "    'eccodes',\n"
+        ")\n"
         "loaded = [name for name in forbidden if name in sys.modules]\n"
         "print(json.dumps(loaded))\n"
     )
@@ -3339,8 +3371,111 @@ def test_import_defers_optional_io_and_reanalysis(import_stmt: str) -> None:
         text=True,
     )
     assert proc.stdout.strip() == "[]", (
-        f"{import_stmt!r} eagerly loaded optional modules: {proc.stdout.strip()}"
+        f"{import_stmt!r} eagerly loaded deferred modules: {proc.stdout.strip()}"
     )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--help"],
+        ["--version"],
+        ["info", "--help"],
+        ["prepare", "--help"],
+        ["integrate", "--help"],
+    ],
+)
+def test_cli_help_and_version_defer_heavy_imports(argv: list[str]) -> None:
+    """CLI --help (top-level and subcommands) and --version defer heavy imports."""
+    script = (
+        "import io, json, sys\n"
+        "from contextlib import redirect_stdout\n"
+        "for mod in ('numpy', 'xarray', 'pandas', 'netCDF4', 'cftime', 'eccodes'):\n"
+        "    sys.modules[mod] = None\n"
+        "from openlbm.cli import main\n"
+        "buf = io.StringIO()\n"
+        "try:\n"
+        "    with redirect_stdout(buf):\n"
+        f"        main({argv!r})\n"
+        "except SystemExit as exc:\n"
+        "    assert exc.code == 0, f'unexpected exit code: {exc.code}'\n"
+        "else:\n"
+        "    raise AssertionError('Expected SystemExit(0)')\n"
+        "assert 'openlbm' in buf.getvalue().lower()\n"
+        "loaded = [\n"
+        "    name for name in ('openlbm.model', 'openlbm.io', 'openlbm.reanalysis')\n"
+        "    if name in sys.modules\n"
+        "]\n"
+        "print(json.dumps(loaded))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.stdout.strip() == "[]", (
+        f"openlbm {' '.join(argv)} eagerly loaded deferred modules: {proc.stdout.strip()}"
+    )
+
+
+def test_cli_info_defers_optional_io_and_reanalysis() -> None:
+    """CLI info must run without loading xarray, pandas, netCDF4, cftime, eccodes, or reanalysis."""
+    script = (
+        "import io, json, sys\n"
+        "from contextlib import redirect_stdout\n"
+        "for mod in ('xarray', 'pandas', 'netCDF4', 'cftime', 'eccodes'):\n"
+        "    sys.modules[mod] = None\n"
+        "from openlbm.cli import main\n"
+        "buf = io.StringIO()\n"
+        "with redirect_stdout(buf):\n"
+        "    rc = main(['info', '-T', '7', '-L', '5'])\n"
+        "assert rc == 0, f'unexpected return code: {rc}'\n"
+        "assert 'T7L5' in buf.getvalue()\n"
+        "loaded = [name for name in ('openlbm.reanalysis',) if name in sys.modules]\n"
+        "print(json.dumps(loaded))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.stdout.strip() == "[]"
+
+
+@pytest.mark.parametrize("access_first", [True, False])
+def test_lazy_reanalysis_module_identity(access_first: bool) -> None:
+    """openlbm.reanalysis must preserve module identity regardless of access/import order."""
+    if access_first:
+        order_code = (
+            "import openlbm\n"
+            "via_attr = openlbm.reanalysis\n"
+            "import openlbm.reanalysis as via_import\n"
+        )
+    else:
+        order_code = (
+            "import openlbm\n"
+            "import openlbm.reanalysis as via_import\n"
+            "via_attr = openlbm.reanalysis\n"
+        )
+    script = (
+        "import sys\n"
+        "for mod in ('xarray', 'pandas', 'netCDF4', 'cftime'):\n"
+        "    sys.modules[mod] = None\n"
+        f"{order_code}"
+        "assert via_attr is via_import\n"
+        "assert openlbm.reanalysis is via_import\n"
+        "assert openlbm.prepare_basic_state is via_import.prepare_basic_state\n"
+        "print('OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.stdout.strip() == "OK"
 
 
 def test_drylbm_and_pure_numpy_reanalysis_work_without_xarray_or_netcdf4() -> None:

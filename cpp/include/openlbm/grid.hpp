@@ -15,6 +15,12 @@ enum class VerticalScheme : int {
     ArakawaSuarez = 2    // AS Exner hydrostatics and temperature faces, historical top face
 };
 
+/** Automatic Gaussian grid sizing convention when nlat == 0 or nlon == 0. */
+enum class GridSizingMode : int {
+    Smooth = 0,    // Minimal even quadratic nlat and even 5-smooth nlon (2^a * 3^b * 5^c)
+    LegacyPow2 = 1 // Legacy v0.1/v0.2 power-of-two nlon and nlat = nlon / 2
+};
+
 // Explicit upper bounds on grid dimensions to prevent 32-bit integer overflow
 // and excessive memory allocation while supporting high-resolution scientific runs.
 inline constexpr int kMaxTruncation = 256;
@@ -38,8 +44,9 @@ OPENLBM_API int checked_mul_int(std::size_t a, std::size_t b, const char* contex
 
 // Validate grid dimensions against upper bounds and checked 32-bit/64-bit products.
 // Throws std::invalid_argument on invalid or overflowing dimensions.
-OPENLBM_API ValidatedGridDimensions validate_grid_dimensions(int truncation, int nlat_in,
-                                                             int nlon_in, int nlev_in);
+OPENLBM_API ValidatedGridDimensions
+validate_grid_dimensions(int truncation, int nlat_in, int nlon_in, int nlev_in,
+                         GridSizingMode grid_sizing_mode = GridSizingMode::Smooth);
 
 /**
  * Horizontal Gaussian grid, triangular spectral truncation indexing,
@@ -60,7 +67,7 @@ struct Grid {
     // Horizontal dimensions
     int T = 21;    // Triangular spectral truncation (e.g., 21, 42)
     int nlat = 32; // Number of Gaussian latitudes (even)
-    int nlon = 64; // Number of longitudes (power of 2)
+    int nlon = 64; // Number of longitudes (5-smooth: 2^a * 3^b * 5^c)
     int nlev = 20; // Number of vertical sigma levels
 
     // Spectral mode counts
@@ -185,11 +192,12 @@ struct Grid {
     std::vector<double> eps_table; // precomputed eps(m, n)
 
     // Construct and validate grid. Throws std::invalid_argument on bad inputs.
-    OPENLBM_API static Grid
-    create(int truncation, int nlat_in, int nlon_in, int nlev_in, const double* custom_sigma,
-           double radius, double omega, double gravity, double r_gas, double cp, double p_ref,
-           const double* custom_sigma_half = nullptr,
-           VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge);
+    OPENLBM_API static Grid create(int truncation, int nlat_in, int nlon_in, int nlev_in,
+                                   const double* custom_sigma, double radius, double omega,
+                                   double gravity, double r_gas, double cp, double p_ref,
+                                   const double* custom_sigma_half = nullptr,
+                                   VerticalScheme vertical_scheme = VerticalScheme::SimmonsBurridge,
+                                   GridSizingMode grid_sizing_mode = GridSizingMode::Smooth);
 
     // In canonical order, each layer contributes this normalized hydrostatic
     // interval to every row above it. It is a log interval for SB/midpoint,

@@ -3394,6 +3394,165 @@ def test_prepare_basic_state_whole_request_preflight_denies_before_any_field_dec
     assert reads_split_hyb == []
 
 
+def test_cli_convert_pushes_variables_and_time_slices_and_handles_over_512mib_trajectory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI convert pushes variable filtering and single-step time_slices into _read_netcdf_dataset."""
+    import warnings
+
+    import openlbm.io as io_mod
+    from openlbm.cli import main as cli_main
+    from openlbm.io import read_grib
+
+    # 1. Verify with a spy that convert --time-index and GRIB2 skip non-sigma reads and pass time_slices
+    small_nc = tmp_path / "small_traj_with_diag.nc"
+    ntime_s, nlev_s, nlat_s, nlon_s = 4, 2, 4, 8
+    sigma_s = np.array([0.8, 0.2], dtype=np.float64)
+    lat_s = np.linspace(-60.0, 60.0, nlat_s, dtype=np.float64)
+    lon_s = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon_s), nlon_s, dtype=np.float64)
+    t_s = np.stack(
+        [np.full((nlev_s, nlat_s, nlon_s), 250.0 + k, dtype=np.float64) for k in range(ntime_s)]
+    )
+    ps_s = np.stack(
+        [np.full((nlat_s, nlon_s), 101000.0 + 10.0 * k, dtype=np.float64) for k in range(ntime_s)]
+    )
+    with netCDF4.Dataset(str(small_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", ntime_s)
+        ds.createDimension("sigma", nlev_s)
+        ds.createDimension("plev", 3)
+        ds.createDimension("lat", nlat_s)
+        ds.createDimension("lon", nlon_s)
+        vt = ds.createVariable("time", "f8", ("time",))
+        vt.units = "seconds since 2000-01-01 00:00:00"
+        vt[:] = np.arange(ntime_s, dtype=np.float64) * 3600.0
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma_s
+        vp = ds.createVariable("plev", "f8", ("plev",))
+        vp.units = "hPa"
+        vp.standard_name = "air_pressure"
+        vp[:] = [850.0, 500.0, 200.0]
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat_s
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon_s
+        vT = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+        vT.units = "K"
+        vT[:] = t_s
+        vps = ds.createVariable("ps", "f8", ("time", "lat", "lon"))
+        vps.units = "Pa"
+        vps[:] = ps_s
+        vz = ds.createVariable("z_p", "f8", ("time", "plev", "lat", "lon"))
+        vz.units = "m"
+        vz[:] = 5000.0
+
+    calls: list[dict[str, object]] = []
+    orig_read_ds = io_mod._read_netcdf_dataset
+
+    def _spy_read_ds(
+        ds, *, max_bytes=io_mod.DEFAULT_MAX_IO_BYTES, variables=None, time_slices=None
+    ):
+        calls.append(
+            {
+                "variables": tuple(variables) if variables is not None else None,
+                "time_slices": dict(time_slices) if time_slices is not None else None,
+            }
+        )
+        return orig_read_ds(ds, max_bytes=max_bytes, variables=variables, time_slices=time_slices)
+
+    monkeypatch.setattr(io_mod, "_read_netcdf_dataset", _spy_read_ds)
+
+    spy = _NetCDFDatasetSpy()
+    monkeypatch.setattr(netCDF4, "Dataset", spy.dataset_cls)
+
+    snap_nc = tmp_path / "small_snap1.nc"
+    with warnings.catch_warnings(record=True) as caught_nc:
+        warnings.simplefilter("always")
+        assert cli_main(["convert", str(small_nc), str(snap_nc), "--time-index", "1"]) == 0
+    assert spy.open_count == 2  # 1 read (small_nc) + 1 write (snap_nc)
+    assert "z_p" not in spy.reads
+    assert calls[-1] == {"variables": ("T", "ps"), "time_slices": {"T": 1, "ps": 1}}
+    assert any("z_p" in str(w.message) for w in caught_nc)
+    loaded_snap = read_netcdf(snap_nc)
+    np.testing.assert_array_equal(loaded_snap["fields"]["T"], t_s[1])
+    np.testing.assert_array_equal(loaded_snap["fields"]["ps"], ps_s[1])
+
+    spy.reset()
+    snap_grib = tmp_path / "small_final.grib2"
+    with warnings.catch_warnings(record=True) as caught_grib:
+        warnings.simplefilter("always")
+        assert cli_main(["convert", str(small_nc), str(snap_grib)]) == 0
+    assert spy.open_count == 1
+    assert "z_p" not in spy.reads
+    assert calls[-1] == {"variables": ("T", "ps"), "time_slices": {"T": 3, "ps": 3}}
+    assert any("z_p" in str(w.message) for w in caught_grib)
+    assert any(
+        "multi-step trajectories (4 time steps)" in str(w.message) and "t=10800s" in str(w.message)
+        for w in caught_grib
+    )
+
+    monkeypatch.undo()
+
+    # 2. Multi-step trajectory exceeding 512 MiB uncompressed (50-step T63L20, ~705 MiB)
+    large_nc = tmp_path / "t63l20_50step.nc"
+    ntime, nlev, nlat, nlon = 50, 20, 96, 192
+    sigma = np.linspace(0.95, 0.05, nlev, dtype=np.float64)
+    lat = np.linspace(-87.0, 87.0, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon, dtype=np.float64)
+    with netCDF4.Dataset(str(large_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", ntime)
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("lat", nlat)
+        ds.createDimension("lon", nlon)
+        vt = ds.createVariable("time", "f8", ("time",))
+        vt.units = "seconds since 2000-01-01 00:00:00"
+        vt[:] = np.arange(ntime, dtype=np.float64) * 3600.0
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        for name, base, units in (
+            ("u", 10.0, "m s-1"),
+            ("v", -2.0, "m s-1"),
+            ("T", 250.0, "K"),
+            ("vor", 1e-5, "s-1"),
+            ("div", -1e-6, "s-1"),
+        ):
+            v = ds.createVariable(
+                name, "f8", ("time", "sigma", "lat", "lon"), zlib=True, complevel=1
+            )
+            v.units = units
+            v[0] = np.full((nlev, nlat, nlon), base, dtype=np.float64)
+            v[-1] = np.full((nlev, nlat, nlon), base + 1.0, dtype=np.float64)
+        vps = ds.createVariable("ps", "f8", ("time", "lat", "lon"), zlib=True, complevel=1)
+        vps.units = "Pa"
+        vps[0] = np.full((nlat, nlon), 101325.0, dtype=np.float64)
+        vps[-1] = np.full((nlat, nlon), 101375.0, dtype=np.float64)
+
+    # Confirm full read exceeds the default 512 MiB cap
+    with pytest.raises(ValueError, match="max_bytes"):
+        read_netcdf(large_nc)
+
+    # Single-snapshot NetCDF4 conversion succeeds within default 512 MiB cap
+    large_snap_nc = tmp_path / "t63l20_snap0.nc"
+    assert cli_main(["convert", str(large_nc), str(large_snap_nc), "--time-index", "0"]) == 0
+    loaded_large_nc = read_netcdf(large_snap_nc)
+    assert loaded_large_nc["time"] is None
+    assert loaded_large_nc["fields"]["T"].shape == (nlev, nlat, nlon)
+    np.testing.assert_array_equal(loaded_large_nc["fields"]["T"], 250.0)
+    np.testing.assert_array_equal(loaded_large_nc["fields"]["ps"], 101325.0)
+
+    # Single-snapshot GRIB2 conversion succeeds within default 512 MiB cap
+    large_snap_grib = tmp_path / "t63l20_final.grib2"
+    with warnings.catch_warnings(record=True) as caught_large:
+        warnings.simplefilter("always")
+        assert cli_main(["convert", str(large_nc), str(large_snap_grib)]) == 0
+    assert any(
+        "multi-step trajectories (50 time steps)" in str(w.message)
+        and "t=176400s" in str(w.message)
+        for w in caught_large
+    )
+    loaded_large_grib = read_grib(large_snap_grib)
+    np.testing.assert_allclose(loaded_large_grib["fields"]["T"], 251.0, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(loaded_large_grib["fields"]["ps"], 101375.0, rtol=1e-4, atol=1.0)
+
+
 def test_integrate_trajectory_rejects_over_budget_before_allocation() -> None:
     """Over-budget multi-step trajectories raise ValueError in O(1) before any allocation."""
     with DryLBM(truncation=21, nlev=20, num_threads=1) as model:
