@@ -11,7 +11,7 @@ import math
 import warnings
 from collections.abc import Iterable, Mapping
 from numbers import Integral, Real
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -30,6 +30,9 @@ from .legacy_tintgr import (
     historical_dry_rates,
 )
 from .model import DryLBM
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
 
 __all__ = [
     "LegacyAIMDry",
@@ -94,7 +97,7 @@ class _LegacyGridResponse(dict[str, np.ndarray]):
             return super().setdefault("ps", default)
         return super().setdefault(key, default)
 
-    def update(self, other: Any = (), /, **kwargs: Any) -> None:
+    def _update_from(self, other: Any, *, stacklevel: int) -> None:
         items: Iterable[tuple[Any, Any]]
         if isinstance(other, Mapping):
             items = other.items()
@@ -104,16 +107,38 @@ class _LegacyGridResponse(dict[str, np.ndarray]):
             items = other
         for k, v in items:
             if k == "ps_Pa" and not super().__contains__("ps_Pa"):
-                self._warn_ps_pa()
+                self._warn_ps_pa(stacklevel=stacklevel)
                 super().__setitem__("ps", v)
             else:
                 super().__setitem__(k, v)
+
+    def update(self, other: Any = (), /, **kwargs: Any) -> None:
+        self._update_from(other, stacklevel=4)
         for k, v in kwargs.items():
             if k == "ps_Pa" and not super().__contains__("ps_Pa"):
                 self._warn_ps_pa()
                 super().__setitem__("ps", v)
             else:
                 super().__setitem__(k, v)
+
+    def __or__(self, other: Any, /) -> Any:
+        if not isinstance(other, dict):
+            return NotImplemented
+        merged = self.copy()
+        merged._update_from(other, stacklevel=4)
+        return merged
+
+    def __ror__(self, other: Any, /) -> Any:
+        if not isinstance(other, dict):
+            return NotImplemented
+        merged = _LegacyGridResponse()
+        merged._update_from(other, stacklevel=4)
+        merged._update_from(self, stacklevel=4)
+        return merged
+
+    def __ior__(self, other: Any, /) -> Self:  # type: ignore[override]
+        self._update_from(other, stacklevel=4)
+        return self
 
     def copy(self) -> _LegacyGridResponse:
         return _LegacyGridResponse(super().copy())

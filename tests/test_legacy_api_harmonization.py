@@ -228,6 +228,115 @@ def test_legacy_aim_grid_response_io_and_ps_alias(tmp_path) -> None:
             np.testing.assert_allclose(loaded_grib["fields"][key], out[key], rtol=1e-4, atol=1e-5)
 
 
+def test_legacy_aim_grid_response_dict_union_alias_consistency() -> None:
+    with _make_legacy_model() as model:
+        aim = LegacyAIMDry(
+            model,
+            dt=2400.0,
+            classic_omit_cross_ke=True,
+            subtract_arithmetic_temperature_mean=True,
+        )
+        out = aim.grid_response(_projected_state(model, seed=7))
+        out2 = aim.grid_response(_projected_state(model, seed=13))
+        orig_ps = out["ps"]
+        ps_a = orig_ps * 2.0
+        ps_b = orig_ps * 3.0
+        extra = np.zeros_like(orig_ps)
+
+        # In-place union (|=) with legacy alias updates canonical "ps" without creating "ps_Pa"
+        mut = out.copy()
+        with pytest.warns(DeprecationWarning, match="ps"):
+            mut |= {"ps_Pa": ps_a}
+        assert list(mut) == ["u", "v", "T", "ps"]
+        assert mut["ps"] is ps_a
+        with pytest.warns(DeprecationWarning, match="ps"):
+            assert mut["ps_Pa"] is ps_a
+
+        # In-place union (|=) with iterable of pairs
+        with pytest.warns(DeprecationWarning, match="ps"):
+            mut |= [("ps_Pa", ps_b), ("extra", extra)]
+        assert "ps_Pa" not in list(mut)
+        assert mut["ps"] is ps_b
+        assert mut["extra"] is extra
+
+        # In-place union (|=) overwrite precedence when both canonical and legacy keys appear
+        with pytest.warns(DeprecationWarning, match="ps"):
+            mut |= {"ps": ps_a, "ps_Pa": ps_b}
+        assert "ps_Pa" not in list(mut)
+        assert mut["ps"] is ps_b
+        with pytest.warns(DeprecationWarning, match="ps"):
+            mut |= {"ps_Pa": ps_a, "ps": ps_b}
+        assert "ps_Pa" not in list(mut)
+        assert mut["ps"] is ps_b
+
+        # Non-mutating union (|) with legacy alias updates canonical "ps" and preserves alias access
+        with pytest.warns(DeprecationWarning, match="ps"):
+            merged = out | {"ps_Pa": ps_a}
+        assert isinstance(merged, dict)
+        assert out["ps"] is orig_ps
+        assert list(merged) == ["u", "v", "T", "ps"]
+        assert merged["ps"] is ps_a
+        with pytest.warns(DeprecationWarning, match="ps"):
+            assert merged["ps_Pa"] is ps_a
+
+        # Non-mutating union (|) overwrite precedence when both canonical and legacy keys appear
+        with pytest.warns(DeprecationWarning, match="ps"):
+            merged_alias_last = out | {"ps": ps_a, "ps_Pa": ps_b}
+        assert "ps_Pa" not in list(merged_alias_last)
+        assert merged_alias_last["ps"] is ps_b
+        with pytest.warns(DeprecationWarning, match="ps"):
+            merged_canonical_last = out | {"ps_Pa": ps_a, "ps": ps_b}
+        assert "ps_Pa" not in list(merged_canonical_last)
+        assert merged_canonical_last["ps"] is ps_b
+
+        # Reflected union (dict | out): RHS canonical "ps" takes precedence over LHS "ps_Pa"
+        with pytest.warns(DeprecationWarning, match="ps"):
+            reflected = {"ps_Pa": ps_a, "extra": extra} | out
+        assert isinstance(reflected, dict)
+        assert "ps_Pa" not in list(reflected)
+        assert reflected["ps"] is orig_ps
+        assert reflected["extra"] is extra
+        with pytest.warns(DeprecationWarning, match="ps"):
+            assert reflected["ps_Pa"] is orig_ps
+
+        # Reflected union when RHS lacks "ps": LHS "ps_Pa" populates canonical "ps"
+        without_ps = out.copy()
+        del without_ps["ps"]
+        with pytest.warns(DeprecationWarning, match="ps"):
+            reflected_fallback = {"ps_Pa": ps_a} | without_ps
+        assert "ps_Pa" not in list(reflected_fallback)
+        assert reflected_fallback["ps"] is ps_a
+        with pytest.warns(DeprecationWarning, match="ps"):
+            assert reflected_fallback["ps_Pa"] is ps_a
+
+        # Canonical unions emit no DeprecationWarning and respect RHS precedence
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            canon_r = out | {"ps": ps_a}
+            canon_l = {"ps": ps_a, "extra": extra} | out
+            canon_both = out | out2
+            canon_inplace = out.copy()
+            canon_inplace |= out2
+        assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert canon_r["ps"] is ps_a
+        assert canon_l["ps"] is orig_ps
+        assert canon_l["extra"] is extra
+        assert canon_both["ps"] is out2["ps"]
+        assert canon_inplace["ps"] is out2["ps"]
+
+        # Merged output exports cleanly via to_xarray with updated canonical ps
+        ds = to_xarray(merged, sigma=model.sigma, lat=model.lat, lon=model.lon)
+        assert "ps" in ds.data_vars
+        assert "ps_Pa" not in ds.data_vars
+        np.testing.assert_array_equal(ds["ps"].values, ps_a)
+
+        # Unsupported operand types match dict union behavior
+        with pytest.raises(TypeError):
+            _ = out | 123  # type: ignore[operator]
+        with pytest.raises(TypeError):
+            _ = 123 | out  # type: ignore[operator]
+
+
 def test_legacy_dry_day_ps_to_grid_dict_and_io(tmp_path) -> None:
     with _make_legacy_model() as model:
         f_spec = _projected_forcing(model)
