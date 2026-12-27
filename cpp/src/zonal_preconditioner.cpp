@@ -4,13 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <condition_variable>
-#include <cstdint>
 #include <cstring>
-#include <limits>
-#include <mutex>
-#include <new>
-#include <type_traits>
 
 #include "damping_floor.hpp"
 #include "flush_denormals.hpp"
@@ -22,13 +16,6 @@
 #include <omp.h>
 #endif
 
-#if defined(__unix__) || defined(__APPLE__)
-#include <sys/mman.h>
-#ifndef MAP_ANONYMOUS
-#define MAP_ANONYMOUS MAP_ANON
-#endif
-#endif
-
 namespace openlbm::detail {
 
 namespace {
@@ -37,69 +24,12 @@ inline std::size_t usz(int v) noexcept {
     return static_cast<std::size_t>(v);
 }
 
-// Limit for the transient build scratch memory of all build threads and the dense pool together.
-constexpr std::size_t kMaxBuildScratchBytes = std::size_t{256} << 20;
-constexpr int kMaxDensePoolSlots = 2;
-
-#if defined(__unix__) || defined(__APPLE__)
-// Large buffers (>= 1 MiB) are mapped directly via anonymous mmap so releasing them
-// returns physical pages to the OS immediately rather than pinning holes in the glibc brk heap
-// once glibc raises its dynamic mmap_threshold.
-constexpr std::size_t kMmapThresholdBytes = std::size_t{1} << 20;
-#endif
 // First total wavenumber of m that is not covered by the dense Schur block.
 inline int tail_start(int m, int n_schur) noexcept {
     return (m <= n_schur) ? n_schur + 1 : m;
 }
 
 } // namespace
-
-template <typename T> void ZonalPreconditioner::UninitBuffer<T>::allocate(std::size_t n) {
-    if (n == 0) {
-        reset();
-        return;
-    }
-    if (n > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
-        throw std::bad_alloc();
-    }
-    T* next = nullptr;
-#if defined(__unix__) || defined(__APPLE__)
-    const std::size_t bytes = n * sizeof(T);
-    if (bytes >= kMmapThresholdBytes) {
-        void* p =
-            ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) {
-            throw std::bad_alloc();
-        }
-        next = static_cast<T*>(p);
-    } else
-#endif
-    {
-        next = new T[n];
-    }
-    reset();
-    ptr = next;
-    count = n;
-}
-
-template <typename T> void ZonalPreconditioner::UninitBuffer<T>::reset() noexcept {
-    if (ptr != nullptr) {
-#if defined(__unix__) || defined(__APPLE__)
-        const std::size_t bytes = count * sizeof(T);
-        if (bytes >= kMmapThresholdBytes) {
-            ::munmap(ptr, bytes);
-        } else
-#endif
-        {
-            delete[] ptr;
-        }
-        ptr = nullptr;
-        count = 0;
-    }
-}
-
-template struct ZonalPreconditioner::UninitBuffer<float>;
-template struct ZonalPreconditioner::UninitBuffer<double>;
 
 struct ZonalPreconditioner::BuildInput {
     const SpectralTransform& spec;
@@ -121,64 +51,6 @@ struct ZonalPreconditioner::BuildScratch {
     std::vector<double> coef;
     std::vector<double> blk_diag, blk_upper, blk_lower, blk_prev_lower, blk_seam, blk_tmp;
     std::vector<int> perm;
-};
-
-struct ZonalPreconditioner::DenseScratchPool {
-    std::mutex mutex;
-    std::condition_variable cv;
-    std::vector<UninitBuffer<double>> slots;
-    std::vector<std::uint8_t> in_use;
-
-    void allocate(int n_slots, int B, int n_schur) {
-        slots.clear();
-        in_use.clear();
-        if (n_slots <= 0 || n_schur <= 0) return;
-        slots.resize(usz(n_slots));
-        in_use.assign(usz(n_slots), 0);
-        for (int s = 0; s < n_slots; ++s) {
-            const int dim = B * (n_schur - s);
-            slots[usz(s)].allocate(split_size(dim, dim));
-        }
-    }
-
-    double* acquire(std::size_t min_elements) noexcept {
-        std::unique_lock<std::mutex> lock(mutex);
-        std::size_t chosen = slots.size();
-        cv.wait(lock, [&]() noexcept {
-            // Prefer the smallest fitting slot (higher index) so m >= 2 leaves slot 0 for m = 1.
-            for (std::size_t s = slots.size(); s > 0; --s) {
-                const std::size_t idx = s - 1;
-                if (!in_use[idx] && slots[idx].size() >= min_elements) {
-                    chosen = idx;
-                    return true;
-                }
-            }
-            return false;
-        });
-        in_use[chosen] = 1;
-        return slots[chosen].data();
-    }
-
-    void release(double* buf) noexcept {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            for (std::size_t s = 0; s < slots.size(); ++s) {
-                if (slots[s].data() == buf) {
-                    in_use[s] = 0;
-                    break;
-                }
-            }
-        }
-        cv.notify_all();
-    }
-
-    static double* acquire_hook(void* pool, std::size_t min_elements) noexcept {
-        return static_cast<DenseScratchPool*>(pool)->acquire(min_elements);
-    }
-
-    static void release_hook(void* pool, double* buf) noexcept {
-        static_cast<DenseScratchPool*>(pool)->release(buf);
-    }
 };
 
 // Calls visit(m, parity, block, floats) for every tail group in storage order; the offsets of
@@ -267,40 +139,9 @@ void ZonalPreconditioner::CutoffChangePlanDeleter::operator()(CutoffChangePlan* 
 
 namespace {
 
-int choose_dense_pool_slots(int nthreads, int B, int n_schur) noexcept {
-    if (n_schur <= 0 || nthreads <= 0) return 0;
-    const int max_slots = std::min({nthreads, kMaxDensePoolSlots, n_schur});
-    if (max_slots <= 1) return max_slots;
-    const int dim0 = B * n_schur;
-    const int dim1 = B * (n_schur - 1);
-    const std::size_t two_slot_bytes =
-        (split_size(dim0, dim0) + split_size(dim1, dim1)) * sizeof(double);
-    return (two_slot_bytes <= kMaxBuildScratchBytes) ? 2 : 1;
-}
-
 int choose_build_threads(int K, int B, int T, int n_schur, int cfg_num_threads) noexcept {
     const int team = SpectralTransform::active_team_size(T, cfg_num_threads);
-    if (team <= 1) return 1;
-    const std::size_t ld = usz(split_ld(T));
-    const std::size_t level_mat = 2 * ld * usz(T);
-    const std::size_t blk = split_size(2 * B, 2 * B);
-    const std::size_t dim_max = usz(B) * usz(n_schur);
-    const std::size_t worker_doubles =
-        3 * usz(T) * usz(T) + 3 * level_mat + 3 * usz(K) * level_mat +
-        std::max(4 * ld, 4 * usz(split_ld(2 * B))) + usz(K) * usz(K) + 2 * dim_max + 6 * blk;
-    const std::size_t worker_bytes =
-        worker_doubles * sizeof(double) + usz(std::max(T, 2 * B)) * sizeof(int);
-    const int pool_slots = choose_dense_pool_slots(team, B, n_schur);
-    std::size_t pool_bytes = 0;
-    for (int s = 0; s < pool_slots; ++s) {
-        const int dim = B * (n_schur - s);
-        pool_bytes += split_size(dim, dim) * sizeof(double);
-    }
-    const std::size_t remaining =
-        (pool_bytes < kMaxBuildScratchBytes) ? (kMaxBuildScratchBytes - pool_bytes) : 0;
-    const std::size_t max_workers =
-        std::max<std::size_t>(1, remaining / std::max<std::size_t>(1, worker_bytes));
-    return static_cast<int>(std::min<std::size_t>(max_workers, usz(team)));
+    return choose_zonal_build_threads(team, K, B, T, n_schur);
 }
 
 } // namespace

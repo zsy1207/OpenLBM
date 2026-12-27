@@ -1341,59 +1341,110 @@ def test_zonal_build_parity_and_cutoff_transitions():
 
 @pytest.mark.skipif(
     sys.platform != "linux",
-    reason="Linux /proc/self/status VmHWM/VmRSS transient RSS check",
+    reason="Linux /proc/self/status VmHWM isolated peak-memory regression check",
 )
-def test_zonal_build_pooled_dense_scratch_bounds_transient_rss():
-    """Pooled mmap-backed FP64 dense scratch must keep multi-threaded transient RSS spike bounded."""
+def test_zonal_build_pooled_dense_scratch_bounds_peak_memory():
+    """Paired isolated peak-memory regression: 4-thread build must share the 2-slot dense pool.
+
+    Comparing VmHWM deltas strictly across solve_steady_spec() in isolated 1-, 2-, and 4-thread
+    subprocesses cancels Python/NumPy/allocator startup and retained-table differences. With the
+    2-slot tiered dense scratch pool:
+      - 4t vs 2t adds only 2 non-dense per-worker BuildScratch buffers (~4 MiB) and 0 extra FP64
+        dense buffers (unpooled would add 2 * ~11.9 MiB = ~24 MiB -> ~28 MiB total).
+      - 4t vs 1t adds only 1 tiered dense slot (~11.4 MiB) + 3 non-dense BuildScratch (~6.5 MiB)
+        = ~18 MiB (unpooled would add 3 * ~11.9 MiB = ~36 MiB -> ~42 MiB total).
+      - Retained native handle memory_bytes delta stays unchanged across thread counts aside from
+        small per-worker spectral scratch (< 1 MiB).
+    """
     worker = r"""
 import json
+import sys
 import numpy as np
 import openlbm
 
-def proc_status_mib():
-    out = {}
+num_threads = int(sys.argv[1])
+
+def read_hwm_mib() -> float:
     with open("/proc/self/status", encoding="utf-8") as f:
         for line in f:
-            if line.startswith(("VmHWM:", "VmRSS:")):
-                k, v = line.split(":", 1)
-                out[k] = int(v.strip().split()[0]) / 1024.0
-    return out
+            if line.startswith("VmHWM:"):
+                return int(line.split(":", 1)[1].strip().split()[0]) / 1024.0
+    raise RuntimeError("VmHWM not found in /proc/self/status")
 
-model = openlbm.DryLBM(truncation=42, nlev=20, num_threads=4)
-lat = np.deg2rad(model.lat)
-sigma = model.sigma
-nlev, nlat, nlon = len(sigma), len(lat), len(model.lon)
-u = np.zeros((nlev, nlat, nlon), dtype=np.float64)
-v = np.zeros((nlev, nlat, nlon), dtype=np.float64)
-T = np.zeros((nlev, nlat, nlon), dtype=np.float64)
-ps = np.full((nlat, nlon), 100000.0, dtype=np.float64)
-for k, s in enumerate(sigma):
-    vert = np.sin(np.pi * s)
-    for j, phi in enumerate(lat):
-        u[k, j, :] = 25.0 * vert * (np.sin(2.0 * phi) ** 2)
-        T[k, j, :] = 260.0 - 15.0 * (np.sin(phi) ** 2)
-model.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
-forcing = np.zeros((nlev, nlat, nlon), dtype=np.float64)
-forcing[nlev // 2, nlat // 2, 0] = 1e-6
-model.solve_steady(forcing_T=forcing, solver="gmres", tol=1e-2, max_iter=1, restart=1)
-st = proc_status_mib()
-print(json.dumps({"spike_mib": st["VmHWM"] - st["VmRSS"]}))
+with openlbm.DryLBM(truncation=42, nlev=20, num_threads=num_threads) as model:
+    lat = np.deg2rad(model.lat)
+    sigma = model.sigma
+    nlev, nlat, nlon = len(sigma), len(lat), len(model.lon)
+    u = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    v = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    T = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    ps = np.full((nlat, nlon), 100000.0, dtype=np.float64)
+    for k, s in enumerate(sigma):
+        vert = np.sin(np.pi * s)
+        for j, phi in enumerate(lat):
+            u[k, j, :] = 25.0 * vert * (np.sin(2.0 * phi) ** 2)
+            T[k, j, :] = 260.0 - 15.0 * (np.sin(phi) ** 2)
+    model.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+    f = np.zeros(model.state_size, dtype=np.float64)
+    f[2 * model.nlev * model.nmodes + 5] = 1e-6
+
+    hwm_before = read_hwm_mib()
+    mem_before = model.memory_bytes
+    model.solve_steady_spec(f, solver="gmres", tol=1e-2, max_iter=1, restart=1)
+    hwm_after = read_hwm_mib()
+    mem_after = model.memory_bytes
+
+print(
+    json.dumps(
+        {
+            "hwm_delta_mib": hwm_after - hwm_before,
+            "mem_delta_mib": (mem_after - mem_before) / (1024.0 * 1024.0),
+        }
+    )
+)
 """
-    env = os.environ.copy()
-    env.pop("OPENLBM_SCHUR_CUTOFF", None)
-    existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{_PYTHON_DIR}{os.pathsep}{existing}" if existing else _PYTHON_DIR
-    proc = subprocess.run(
-        [sys.executable, "-c", worker],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    data = json.loads(proc.stdout.strip().splitlines()[-1])
-    # Pre-pooling 4-thread T42L20 spiked by +46.4 MiB (4 * 12 MiB FP64 dense buffers);
-    # with the 2-slot mmap-backed pool released before LU, transient spike stays ~23 MiB.
-    assert data["spike_mib"] < 36.0, (
-        f"Expected bounded transient RSS spike (< 36 MiB) on 4-thread T42L20 build, "
-        f"got {data['spike_mib']:.1f} MiB"
-    )
+
+    def _measure(simd: str, num_threads: int) -> dict[str, float]:
+        env = os.environ.copy()
+        env["OPENLBM_SIMD"] = simd
+        env.pop("OPENLBM_SCHUR_CUTOFF", None)
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{_PYTHON_DIR}{os.pathsep}{existing}" if existing else _PYTHON_DIR
+        proc = subprocess.run(
+            [sys.executable, "-c", worker, str(num_threads)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    for simd in ("auto", "sse2"):
+        m1 = _measure(simd, 1)
+        m2 = _measure(simd, 2)
+        m4 = _measure(simd, 4)
+
+        # Retained native memory must match across thread counts (only small worker scratch differs).
+        assert abs(m4["mem_delta_mib"] - m1["mem_delta_mib"]) < 1.0, (
+            f"simd={simd}: retained memory_bytes delta drifted between 1t and 4t: "
+            f"1t={m1['mem_delta_mib']:.2f} MiB, 4t={m4['mem_delta_mib']:.2f} MiB"
+        )
+        assert abs(m4["mem_delta_mib"] - m2["mem_delta_mib"]) < 1.0, (
+            f"simd={simd}: retained memory_bytes delta drifted between 2t and 4t: "
+            f"2t={m2['mem_delta_mib']:.2f} MiB, 4t={m4['mem_delta_mib']:.2f} MiB"
+        )
+
+        # 4t vs 2t must NOT add per-thread FP64 dense buffers (~4.2 MiB actual vs ~28 MiB unpooled).
+        delta_4_vs_2 = m4["hwm_delta_mib"] - m2["hwm_delta_mib"]
+        assert delta_4_vs_2 < 14.0, (
+            f"simd={simd}: 4t vs 2t isolated VmHWM delta={delta_4_vs_2:.2f} MiB >= 14.0 MiB "
+            f"(2t={m2['hwm_delta_mib']:.2f}, 4t={m4['hwm_delta_mib']:.2f})"
+        )
+
+        # 4t vs 1t must stay bounded by 1 extra tiered dense slot + 3 worker scratches
+        # (~18 MiB actual vs ~42 MiB unpooled).
+        delta_4_vs_1 = m4["hwm_delta_mib"] - m1["hwm_delta_mib"]
+        assert delta_4_vs_1 < 28.0, (
+            f"simd={simd}: 4t vs 1t isolated VmHWM delta={delta_4_vs_1:.2f} MiB >= 28.0 MiB "
+            f"(1t={m1['hwm_delta_mib']:.2f}, 4t={m4['hwm_delta_mib']:.2f})"
+        )

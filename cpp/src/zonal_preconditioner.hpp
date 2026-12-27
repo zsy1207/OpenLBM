@@ -3,13 +3,12 @@
 
 #include <cstddef>
 #include <memory>
-#include <type_traits>
-#include <utility>
 #include <vector>
 
 #include "openlbm/grid.hpp"
 #include "openlbm/spectral.hpp"
 #include "openlbm/state.hpp"
+#include "zonal_dense_scratch_pool.hpp"
 
 namespace openlbm::detail {
 
@@ -114,54 +113,11 @@ private:
     struct CutoffStageTag {};
     struct BuildInput;
     struct BuildScratch;
-    struct DenseScratchPool;
     struct LevelTables;
 
     ZonalPreconditioner(CutoffStageTag, const Grid& grid,
                         std::shared_ptr<const LevelTables> level_tables, int schur_cutoff);
 
-    // Uninitialized buffer for large tables and transient dense scratch written by
-    // build_wavenumber(). Avoids single-threaded zero-fill, enables OpenMP parallel first-touch,
-    // and maps large allocations directly via anonymous mmap on POSIX so releasing them returns
-    // pages to the OS immediately rather than pinning holes in the glibc brk heap.
-    template <typename T> struct UninitBuffer {
-        static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
-        using value_type = T;
-        T* ptr = nullptr;
-        std::size_t count = 0;
-
-        UninitBuffer() = default;
-        ~UninitBuffer() { reset(); }
-        UninitBuffer(const UninitBuffer&) = delete;
-        UninitBuffer& operator=(const UninitBuffer&) = delete;
-        UninitBuffer(UninitBuffer&& other) noexcept : ptr(other.ptr), count(other.count) {
-            other.ptr = nullptr;
-            other.count = 0;
-        }
-        UninitBuffer& operator=(UninitBuffer&& other) noexcept {
-            if (this != &other) {
-                reset();
-                ptr = other.ptr;
-                count = other.count;
-                other.ptr = nullptr;
-                other.count = 0;
-            }
-            return *this;
-        }
-
-        void allocate(std::size_t n);
-        void reset() noexcept;
-        void swap(UninitBuffer& other) noexcept {
-            std::swap(ptr, other.ptr);
-            std::swap(count, other.count);
-        }
-        T* data() noexcept { return ptr; }
-        const T* data() const noexcept { return ptr; }
-        T& operator[](std::size_t i) noexcept { return ptr[i]; }
-        const T& operator[](std::size_t i) const noexcept { return ptr[i]; }
-        std::size_t size() const noexcept { return count; }
-        std::size_t capacity() const noexcept { return count; }
-    };
     using UninitFloatBuffer = UninitBuffer<float>;
 
     void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in) const;
