@@ -186,6 +186,9 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
     const int K = grid.nlev;
     const std::size_t level_stride = ctx.level_stride;
     constexpr std::size_t TILE = kApplyTile;
+    constexpr std::size_t BS_LEVEL_STRIDE = 7 * TILE;
+    const double* OPENLBM_RESTRICT bs_tile =
+        ctx.bs_packed + (i0 / TILE) * static_cast<std::size_t>(K) * BS_LEVEL_STRIDE;
 
     double S_p[TILE];
     for (int t = 0; t < len; ++t)
@@ -196,22 +199,23 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
     const double* OPENLBM_RESTRICT dpx_p = ctx.dpi_p_dx + i0;
     const double* OPENLBM_RESTRICT dpy_p = ctx.dpi_p_dy + i0;
 
-    for (int k = 0; k < K; ++k) {
+    for (int p = 0; p < K; ++p) {
+        const int k = grid.top_to_bot[p];
         const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
-        const double* OPENLBM_RESTRICT ub = ctx.bs_u + base;
-        const double* OPENLBM_RESTRICT vb = ctx.bs_v + base;
+        const double* OPENLBM_RESTRICT bs_p =
+            bs_tile + static_cast<std::size_t>(p) * BS_LEVEL_STRIDE;
         const double* OPENLBM_RESTRICT up = ctx.u_p + base;
         const double* OPENLBM_RESTRICT vp = ctx.v_p + base;
         const double* OPENLBM_RESTRICT dp = ctx.div_p + base;
-        double* OPENLBM_RESTRICT ak = A_p_buf + static_cast<std::size_t>(k) * TILE;
-        double* OPENLBM_RESTRICT dak = DA_p_buf + static_cast<std::size_t>(k) * TILE;
+        double* OPENLBM_RESTRICT ap = A_p_buf + static_cast<std::size_t>(p) * TILE;
+        double* OPENLBM_RESTRICT dap = DA_p_buf + static_cast<std::size_t>(p) * TILE;
         const double ds = grid.dsigma[k];
         for (int t = 0; t < len; ++t) {
-            const double a =
-                ub[t] * dpx_p[t] + vb[t] * dpy_p[t] + up[t] * dpx_b[t] + vp[t] * dpy_b[t];
+            const double a = bs_p[0 * TILE + t] * dpx_p[t] + bs_p[1 * TILE + t] * dpy_p[t] +
+                             up[t] * dpx_b[t] + vp[t] * dpy_b[t];
             const double da = dp[t] + a;
-            ak[t] = a;
-            dak[t] = da;
+            ap[t] = a;
+            dap[t] = da;
             S_p[t] += ds * da;
         }
     }
@@ -230,17 +234,17 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
     for (int p = 0; p < K; ++p) {
         const int k = grid.top_to_bot[p];
         const auto& layer = grid.mass_flux_tb[p];
-        const std::size_t off = static_cast<std::size_t>(k) * TILE;
-        const double* OPENLBM_RESTRICT dak = DA_p_buf + off;
-        const double* OPENLBM_RESTRICT ak = A_p_buf + off;
-        double* OPENLBM_RESTRICT ok = omega_p_buf + off;
+        const std::size_t off = static_cast<std::size_t>(p) * TILE;
+        const double* OPENLBM_RESTRICT dap = DA_p_buf + off;
+        const double* OPENLBM_RESTRICT ap = A_p_buf + off;
+        double* OPENLBM_RESTRICT op = omega_p_buf + off;
         double* OPENLBM_RESTRICT sdn = sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
         const bool as = grid.uses_as();
         const double pressure_factor = grid.pressure_factor(k);
         for (int t = 0; t < len; ++t) {
-            const double a = as ? pressure_factor * ak[t] : ak[t];
-            ok[t] = a - (layer.omega_weight * above[t] + grid.alpha_tb[p] * dak[t]);
-            above[t] = layer.advance(above[t], dak[t]);
+            const double a = as ? pressure_factor * ap[t] : ap[t];
+            op[t] = a - (layer.omega_weight * above[t] + grid.alpha_tb[p] * dap[t]);
+            above[t] = layer.advance(above[t], dap[t]);
             if (p + 1 < K) sdn[t] = S_p[t] - above[t];
         }
     }
@@ -254,6 +258,7 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
     double upper_vadv_T[TILE] = {};
     const bool as = grid.uses_as();
     const double kappa = grid.kappa;
+    const double vadv_T_scale = as ? 1.0 : 0.5;
     for (int p = 0; p < K; ++p) {
         const int k = grid.top_to_bot[p];
         const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
@@ -264,19 +269,15 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
         const double r_gas = grid.pressure_r(k);
         const double T0_k = ctx.T0[k];
 
-        const double* OPENLBM_RESTRICT ub = ctx.bs_u + base;
-        const double* OPENLBM_RESTRICT vb = ctx.bs_v + base;
-        const double* OPENLBM_RESTRICT etab = ctx.bs_abs_vor + base;
-        const double* OPENLBM_RESTRICT db = ctx.bs_div + base;
-        const double* OPENLBM_RESTRICT Tb = ctx.bs_T + base;
-        const double* OPENLBM_RESTRICT opb = ctx.bs_op + base;
+        const double* OPENLBM_RESTRICT bs_p =
+            bs_tile + static_cast<std::size_t>(p) * BS_LEVEL_STRIDE;
 
         double* OPENLBM_RESTRICT u_fu = ctx.u_p + base;
         double* OPENLBM_RESTRICT v_fv = ctx.v_p + base;
         double* OPENLBM_RESTRICT vor_ke = ctx.vor_p + base;
         double* OPENLBM_RESTRICT div_tsr = ctx.div_p + base;
         double* OPENLBM_RESTRICT T_fx = ctx.T_p + base;
-        const double* OPENLBM_RESTRICT ok = omega_p_buf + static_cast<std::size_t>(k) * TILE;
+        const double* OPENLBM_RESTRICT ok = omega_p_buf + static_cast<std::size_t>(p) * TILE;
 
         double vadv_u_buf[TILE], vadv_v_buf[TILE], vadv_T_buf[TILE];
         const double* OPENLBM_RESTRICT vadv_u = upper_vadv_u;
@@ -285,14 +286,10 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
         if (p + 1 < K) {
             const int k_dn = grid.top_to_bot[p + 1];
             const std::size_t bdn = static_cast<std::size_t>(k_dn) * level_stride + i0;
-            const double* OPENLBM_RESTRICT ubd = ctx.bs_u + bdn;
-            const double* OPENLBM_RESTRICT vbd = ctx.bs_v + bdn;
-            const double* OPENLBM_RESTRICT Tbd = ctx.bs_T + bdn;
+            const double* OPENLBM_RESTRICT bs_dn = bs_p + BS_LEVEL_STRIDE;
             const double* OPENLBM_RESTRICT upd = ctx.u_p + bdn;
             const double* OPENLBM_RESTRICT vpd = ctx.v_p + bdn;
             const double* OPENLBM_RESTRICT Tpd = ctx.T_p + bdn;
-            const double* OPENLBM_RESTRICT sdb =
-                ctx.bs_sd + static_cast<std::size_t>(p + 1) * level_stride + i0;
             const double* OPENLBM_RESTRICT sdp =
                 sigdot_p_tb_buf + static_cast<std::size_t>(p + 1) * TILE;
             const double next_upper_scale = grid.mass_flux_tb[p + 1].upper_scale;
@@ -302,48 +299,50 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
                 const auto temperature_face = grid.temperature_face(p + 1);
                 for (int t = 0; t < len; ++t) {
                     const double sdp_t = sdp[t];
-                    const double sdb_t = sdb[t];
+                    const double sdb_t = bs_p[6 * TILE + t];
                     const double dp_dn = lower_scale * sdp_t;
                     const double db_dn = lower_scale * sdb_t;
                     const double dp_up = next_upper_scale * sdp_t;
                     const double db_up = next_upper_scale * sdb_t;
 
-                    const double du_b = ubd[t] - ub[t];
+                    const double du_b = bs_dn[0 * TILE + t] - bs_p[0 * TILE + t];
                     const double du_p = upd[t] - u_fu[t];
                     vadv_u_buf[t] = (dp_dn * du_b + db_dn * du_p) + upper_vadv_u[t];
                     upper_vadv_u[t] = dp_up * du_b + db_up * du_p;
 
-                    const double dv_b = vbd[t] - vb[t];
+                    const double dv_b = bs_dn[1 * TILE + t] - bs_p[1 * TILE + t];
                     const double dv_p = vpd[t] - v_fv[t];
                     vadv_v_buf[t] = (dp_dn * dv_b + db_dn * dv_p) + upper_vadv_v[t];
                     upper_vadv_v[t] = dp_up * dv_b + db_up * dv_p;
 
-                    const double lo_T = dp_dn * temperature_face.upper_jump(Tb[t], Tbd[t]) +
+                    const double Tb_t = bs_p[4 * TILE + t];
+                    const double Tbd_t = bs_dn[4 * TILE + t];
+                    const double lo_T = dp_dn * temperature_face.upper_jump(Tb_t, Tbd_t) +
                                         db_dn * temperature_face.upper_jump(T_fx[t], Tpd[t]);
                     vadv_T_buf[t] = lo_T + upper_vadv_T[t];
-                    upper_vadv_T[t] = dp_up * temperature_face.lower_jump(Tb[t], Tbd[t]) +
+                    upper_vadv_T[t] = dp_up * temperature_face.lower_jump(Tb_t, Tbd_t) +
                                       db_up * temperature_face.lower_jump(T_fx[t], Tpd[t]);
                 }
             } else {
                 for (int t = 0; t < len; ++t) {
                     const double sdp_t = sdp[t];
-                    const double sdb_t = sdb[t];
+                    const double sdb_t = bs_p[6 * TILE + t];
                     const double dp_dn = lower_scale * sdp_t;
                     const double db_dn = lower_scale * sdb_t;
                     const double dp_up = next_upper_scale * sdp_t;
                     const double db_up = next_upper_scale * sdb_t;
 
-                    const double du_b = ubd[t] - ub[t];
+                    const double du_b = bs_dn[0 * TILE + t] - bs_p[0 * TILE + t];
                     const double du_p = upd[t] - u_fu[t];
                     vadv_u_buf[t] = (dp_dn * du_b + db_dn * du_p) + upper_vadv_u[t];
                     upper_vadv_u[t] = dp_up * du_b + db_up * du_p;
 
-                    const double dv_b = vbd[t] - vb[t];
+                    const double dv_b = bs_dn[1 * TILE + t] - bs_p[1 * TILE + t];
                     const double dv_p = vpd[t] - v_fv[t];
                     vadv_v_buf[t] = (dp_dn * dv_b + db_dn * dv_p) + upper_vadv_v[t];
                     upper_vadv_v[t] = dp_up * dv_b + db_up * dv_p;
 
-                    const double dT_b = Tbd[t] - Tb[t];
+                    const double dT_b = bs_dn[4 * TILE + t] - bs_p[4 * TILE + t];
                     const double dT_p = Tpd[t] - T_fx[t];
                     vadv_T_buf[t] = (dp_dn * dT_b + db_dn * dT_p) + upper_vadv_T[t];
                     upper_vadv_T[t] = dp_up * dT_b + db_up * dT_p;
@@ -358,28 +357,34 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
 
         // Disjointness invariant for ivdep (see ApplyScratch::allocate,
         // pack_basic_state_into_existing, and LinearOperator::apply): basic-state
-        // arrays, scratch buffers, per-worker tile buffers (omega_p_buf), and stack
+        // tile buffer, scratch buffers, per-worker tile buffers (omega_p_buf), and stack
         // arrays (vadv_{u,v,T}) are pairwise-disjoint allocations. In-place outputs
         // (u_fu, v_fv, vor_ke, div_tsr, T_fx) each read index t before writing index t
         // through a single pointer with no cross-iteration dependencies.
         OPENLBM_SIMD_IVDEP
         for (int t = 0; t < len; ++t) {
+            const double ub_t = bs_p[0 * TILE + t];
+            const double vb_t = bs_p[1 * TILE + t];
+            const double etab_t = bs_p[2 * TILE + t];
+            const double db_t = bs_p[3 * TILE + t];
+            const double Tb_t = bs_p[4 * TILE + t];
+            const double opb_t = bs_p[5 * TILE + t];
             const double up_t = u_fu[t];
             const double vp_t = v_fv[t];
             const double zp_t = vor_ke[t];
             const double dp_t = div_tsr[t];
             const double Tp_t = T_fx[t];
-            const double tab = Tb[t] - T0_k;
-            u_fu[t] = etab[t] * vp_t + zp_t * vb[t] - 0.5 * vadv_u[t] -
+            const double tab = Tb_t - T0_k;
+            u_fu[t] = etab_t * vp_t + zp_t * vb_t - 0.5 * vadv_u[t] -
                       r_gas * (Tp_t * dpx_b[t] + tab * dpx_p[t]);
-            v_fv[t] = -etab[t] * up_t - zp_t * ub[t] - 0.5 * vadv_v[t] -
+            v_fv[t] = -etab_t * up_t - zp_t * ub_t - 0.5 * vadv_v[t] -
                       r_gas * (Tp_t * dpy_b[t] + tab * dpy_p[t]);
-            vor_ke[t] = ub[t] * up_t + vb[t] * vp_t;
-            T_fx[t] = ub[t] * Tp_t + up_t * tab;
-            Tfy_k[t] = vb[t] * Tp_t + vp_t * tab;
-            const double vertical_T = as ? vadv_T[t] : 0.5 * vadv_T[t];
+            vor_ke[t] = ub_t * up_t + vb_t * vp_t;
+            T_fx[t] = ub_t * Tp_t + up_t * tab;
+            Tfy_k[t] = vb_t * Tp_t + vp_t * tab;
+            const double vertical_T = vadv_T_scale * vadv_T[t];
             div_tsr[t] =
-                Tp_t * db[t] + tab * dp_t - vertical_T + kappa * (Tb[t] * ok[t] + Tp_t * opb[t]);
+                Tp_t * db_t + tab * dp_t - vertical_T + kappa * (Tb_t * ok[t] + Tp_t * opb_t);
         }
     }
 }
