@@ -3312,3 +3312,466 @@ def test_cli_integrate_trajectory_memory_budget(tmp_path: Path) -> None:
         assert proc_bad.returncode == 1
         assert "openlbm: error:" in proc_bad.stderr
         assert "max_bytes" in proc_bad.stderr
+
+
+def test_prepare_basic_state_rejects_over_budget_before_read_with_spies(
+    tmp_path: Path,
+) -> None:
+    """prepare_basic_state rejects over-budget inputs pre-read using small files and metadata spies."""
+    import openlbm
+    import xarray as xr
+
+    # 1. Small controlled compressed NetCDF4 file with a test-local budget and NetCDF4 read spy.
+    nc_path = tmp_path / "reanalysis_small_compressed.nc"
+    nlev_in, nlat_in, nlon_in = 4, 8, 16
+    plev = np.linspace(100.0, 1000.0, nlev_in, dtype=np.float64)
+    lat = np.linspace(90.0, -90.0, nlat_in, dtype=np.float64)
+    lon = np.linspace(0.0, 360.0, nlon_in, endpoint=False, dtype=np.float64)
+
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("level", nlev_in)
+        ds.createDimension("latitude", nlat_in)
+        ds.createDimension("longitude", nlon_in)
+
+        v_lev = ds.createVariable("level", "f8", ("level",))
+        v_lev.units = "hPa"
+        v_lev[:] = plev
+        v_lat = ds.createVariable("latitude", "f8", ("latitude",))
+        v_lat.units = "degrees_north"
+        v_lat[:] = lat
+        v_lon = ds.createVariable("longitude", "f8", ("longitude",))
+        v_lon.units = "degrees_east"
+        v_lon[:] = lon
+
+        for name, units, val in (
+            ("u", "m s-1", 10.0),
+            ("v", "m s-1", 0.0),
+            ("t", "K", 260.0),
+        ):
+            v = ds.createVariable(
+                name,
+                "f4",
+                ("level", "latitude", "longitude"),
+                zlib=True,
+            )
+            v.units = units
+            v[:] = val
+
+        v_ps = ds.createVariable(
+            "sp",
+            "f4",
+            ("latitude", "longitude"),
+            zlib=True,
+        )
+        v_ps.units = "Pa"
+        v_ps[:] = 101325.0
+
+    # Cumulative float64 size of u, v, t is 3 * (4 * 8 * 16 * 8) = 12,288 bytes (+ sp = 13,312 B).
+    from xarray.backends.netCDF4_ import NetCDF4ArrayWrapper
+
+    single_3d_bytes = nlev_in * nlat_in * nlon_in * 8
+    nc_reads: list[str] = []
+    real_getitem = NetCDF4ArrayWrapper.__getitem__
+
+    def _spy_getitem(self, key):
+        nc_reads.append(self.variable_name)
+        return real_getitem(self, key)
+
+    # Budget fits two 3D fields but not the full request (late-stage sp / 3rd field pushes over):
+    # whole-request preflight must deny before reading ANY data variable.
+    with mock.patch.object(NetCDF4ArrayWrapper, "__getitem__", _spy_getitem):
+        with pytest.raises(ValueError, match="max_bytes"):
+            openlbm.prepare_basic_state(
+                nc_path, truncation=7, nlev=5, max_bytes=2 * single_3d_bytes
+            )
+    assert not ({"u", "v", "t", "sp"} & set(nc_reads))
+
+    # Budget fits all 3D fields + coords, but late-stage `sp` pushes cumulative size over budget:
+    # whole-request preflight must still deny before reading ANY of u/v/t/sp.
+    nc_reads.clear()
+    coords_bytes = (nlev_in + nlat_in + nlon_in) * 8
+    with mock.patch.object(NetCDF4ArrayWrapper, "__getitem__", _spy_getitem):
+        with pytest.raises(ValueError, match="max_bytes"):
+            openlbm.prepare_basic_state(
+                nc_path,
+                truncation=7,
+                nlev=5,
+                max_bytes=3 * single_3d_bytes + coords_bytes + 64,
+            )
+    assert not ({"u", "v", "t", "sp"} & set(nc_reads))
+
+    # Sanity-check that the spy observes reads when the budget is sufficient.
+    nc_reads.clear()
+    with mock.patch.object(NetCDF4ArrayWrapper, "__getitem__", _spy_getitem):
+        openlbm.prepare_basic_state(nc_path, truncation=7, nlev=5, max_bytes=64 * 1024)
+    assert {"u", "v", "t", "sp"}.issubset(set(nc_reads))
+
+    with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+        openlbm.prepare_basic_state(nc_path, truncation=7, nlev=5, max_bytes=0)
+
+    with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+        openlbm.prepare_basic_state(nc_path, truncation=7, nlev=5, max_bytes=True)
+
+    # 2. Metadata-only lazy xarray spy verifying DEFAULT_MAX_IO_BYTES (512 MiB) with 0 allocation.
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    spy_reads: list[str] = []
+
+    class _MetadataOnlySpyArray(BackendArray):
+        def __init__(self, name: str, shape: tuple[int, ...], dtype: np.dtype) -> None:
+            self._name = name
+            self.shape = shape
+            self.dtype = dtype
+
+        def __getitem__(self, key):
+            spy_reads.append(self._name)
+            raise AssertionError(f"Unexpected data read on '{self._name}' during preflight")
+
+    big_shape = (12, 1024, 2048)  # 3 * 192 MiB + 16 MiB = 592 MiB float64 > 512 MiB default
+    f4 = np.dtype(np.float32)
+    ds_big_meta = xr.Dataset(
+        data_vars={
+            "u": xr.Variable(
+                ("level", "latitude", "longitude"),
+                indexing.LazilyIndexedArray(_MetadataOnlySpyArray("u", big_shape, f4)),
+                {"units": "m s-1"},
+            ),
+            "v": xr.Variable(
+                ("level", "latitude", "longitude"),
+                indexing.LazilyIndexedArray(_MetadataOnlySpyArray("v", big_shape, f4)),
+                {"units": "m s-1"},
+            ),
+            "t": xr.Variable(
+                ("level", "latitude", "longitude"),
+                indexing.LazilyIndexedArray(_MetadataOnlySpyArray("t", big_shape, f4)),
+                {"units": "K"},
+            ),
+            "sp": xr.Variable(
+                ("latitude", "longitude"),
+                indexing.LazilyIndexedArray(_MetadataOnlySpyArray("sp", (1024, 2048), f4)),
+                {"units": "Pa"},
+            ),
+        },
+        coords={
+            "level": ("level", np.linspace(100.0, 1000.0, 12), {"units": "hPa"}),
+            "latitude": ("latitude", np.linspace(90.0, -90.0, 1024)),
+            "longitude": ("longitude", np.linspace(0.0, 360.0, 2048, endpoint=False)),
+        },
+    )
+    with pytest.raises(ValueError, match="max_bytes"):
+        openlbm.prepare_basic_state(ds_big_meta, truncation=21, nlev=5)
+    assert spy_reads == []
+
+
+def test_prepare_basic_state_max_bytes_override_and_none(tmp_path: Path) -> None:
+    """prepare_basic_state enforces tight max_bytes and allows explicit higher limit or None."""
+    import openlbm
+    from openlbm.reanalysis import make_synthetic_reanalysis_dataset
+
+    nc_path = tmp_path / "small_reanalysis.nc"
+    ds_syn = make_synthetic_reanalysis_dataset(n_lat=19, n_lon=36)
+    ds_syn.to_netcdf(nc_path)
+
+    with pytest.raises(ValueError, match="max_bytes"):
+        openlbm.prepare_basic_state(nc_path, truncation=7, nlev=5, max_bytes=1024)
+
+    out_override = openlbm.prepare_basic_state(
+        nc_path, truncation=7, nlev=5, max_bytes=8 * 1024 * 1024
+    )
+    assert set(out_override.data_vars) >= {"u", "v", "T", "ps"}
+
+    out_unbounded = openlbm.prepare_basic_state(nc_path, truncation=7, nlev=5, max_bytes=None)
+    np.testing.assert_allclose(out_override["u"].values, out_unbounded["u"].values)
+
+
+def test_prepare_basic_state_rejects_vlen_compound_and_non_numeric_before_read(
+    tmp_path: Path,
+) -> None:
+    """prepare_basic_state rejects VLType, CompoundType, and non-numeric variables pre-read."""
+    import openlbm
+    import xarray as xr
+    from xarray.backends.netCDF4_ import NetCDF4ArrayWrapper
+
+    nc_reads: list[str] = []
+    real_getitem = NetCDF4ArrayWrapper.__getitem__
+
+    def _spy_getitem(self, key):
+        nc_reads.append(self.variable_name)
+        return real_getitem(self, key)
+
+    # 1. NetCDF4 VLType variable 'u'
+    vlen_path = tmp_path / "reanalysis_vlen.nc"
+    with netCDF4.Dataset(str(vlen_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("level", 2)
+        ds.createDimension("latitude", 4)
+        ds.createDimension("longitude", 4)
+        v_lev = ds.createVariable("level", "f8", ("level",))
+        v_lev.units = "hPa"
+        v_lev[:] = [200.0, 1000.0]
+        v_lat = ds.createVariable("latitude", "f8", ("latitude",))
+        v_lat[:] = np.linspace(90.0, -90.0, 4)
+        v_lon = ds.createVariable("longitude", "f8", ("longitude",))
+        v_lon[:] = np.linspace(0.0, 270.0, 4)
+        vlen_t = ds.createVLType(np.float64, "vlen_f64")
+        v_u = ds.createVariable("u", vlen_t, ("level", "latitude", "longitude"))
+        v_u[0, 0, 0] = np.array([1.0, 2.0])
+        v_v = ds.createVariable("v", "f8", ("level", "latitude", "longitude"))
+        v_v[:] = 0.0
+        v_t = ds.createVariable("t", "f8", ("level", "latitude", "longitude"))
+        v_t.units = "K"
+        v_t[:] = 260.0
+        v_ps = ds.createVariable("sp", "f8", ("latitude", "longitude"))
+        v_ps.units = "Pa"
+        v_ps[:] = 101325.0
+
+    with mock.patch.object(NetCDF4ArrayWrapper, "__getitem__", _spy_getitem):
+        with pytest.raises(ValueError, match="variable-length"):
+            openlbm.prepare_basic_state(vlen_path, truncation=7, nlev=5)
+    assert not ({"u", "v", "t", "sp"} & set(nc_reads))
+
+    # 2. NetCDF4 CompoundType variable on late-stage 'sp' must fail before reading u/v/t/sp
+    compound_path = tmp_path / "reanalysis_compound.nc"
+    with netCDF4.Dataset(str(compound_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("level", 2)
+        ds.createDimension("latitude", 4)
+        ds.createDimension("longitude", 4)
+        v_lev = ds.createVariable("level", "f8", ("level",))
+        v_lev.units = "hPa"
+        v_lev[:] = [200.0, 1000.0]
+        v_lat = ds.createVariable("latitude", "f8", ("latitude",))
+        v_lat[:] = np.linspace(90.0, -90.0, 4)
+        v_lon = ds.createVariable("longitude", "f8", ("longitude",))
+        v_lon[:] = np.linspace(0.0, 270.0, 4)
+        v_u = ds.createVariable("u", "f8", ("level", "latitude", "longitude"))
+        v_u[:] = 10.0
+        v_v = ds.createVariable("v", "f8", ("level", "latitude", "longitude"))
+        v_v[:] = 0.0
+        v_t = ds.createVariable("t", "f8", ("level", "latitude", "longitude"))
+        v_t.units = "K"
+        v_t[:] = 260.0
+        comp_dtype = np.dtype([("a", "f8"), ("b", "f8")])
+        comp_t = ds.createCompoundType(comp_dtype, "pair_t")
+        v_ps = ds.createVariable("sp", comp_t, ("latitude", "longitude"))
+        v_ps.units = "Pa"
+        v_ps[:] = np.zeros((4, 4), dtype=comp_dtype)
+
+    nc_reads.clear()
+    with mock.patch.object(NetCDF4ArrayWrapper, "__getitem__", _spy_getitem):
+        with pytest.raises(ValueError, match="compound"):
+            openlbm.prepare_basic_state(compound_path, truncation=7, nlev=5)
+    assert not ({"u", "v", "t", "sp"} & set(nc_reads))
+
+    # 3. Lazy xarray non-numeric string variable must fail before any .values read
+    reads: list[str] = []
+    lazy_num = _make_lazy_xarray_var_factory(reads, dtype=np.float64)
+    lazy_str = _make_lazy_xarray_var_factory(reads, dtype=None)
+    ds_str = xr.Dataset(
+        data_vars={
+            "u": lazy_str(
+                "u", ("level", "latitude", "longitude"), np.full((2, 4, 4), "bad", dtype="<U3")
+            ),
+            "v": lazy_num("v", ("level", "latitude", "longitude"), np.zeros((2, 4, 4))),
+            "t": lazy_num(
+                "t", ("level", "latitude", "longitude"), np.full((2, 4, 4), 260.0), {"units": "K"}
+            ),
+            "sp": lazy_num(
+                "sp", ("latitude", "longitude"), np.full((4, 4), 101325.0), {"units": "Pa"}
+            ),
+        },
+        coords={
+            "level": ("level", np.array([200.0, 1000.0]), {"units": "hPa"}),
+            "latitude": ("latitude", np.linspace(90.0, -90.0, 4)),
+            "longitude": ("longitude", np.linspace(0.0, 270.0, 4)),
+        },
+    )
+    with pytest.raises(ValueError, match="non-numeric"):
+        openlbm.prepare_basic_state(ds_str, truncation=7, nlev=5)
+    assert reads == []
+
+
+def test_prepare_basic_state_cumulative_split_sources_and_lazy_time_slice() -> None:
+    """Cumulative budget spans split sources without reads; time_index charges post-slice shape."""
+    import openlbm
+    import xarray as xr
+    from openlbm.reanalysis import make_synthetic_reanalysis_dataset
+
+    base = make_synthetic_reanalysis_dataset(n_lat=19, n_lon=36)
+    u_arr = base["u"].values
+    v_arr = base["v"].values
+    t_arr = base["t"].values
+    ps_arr = base["sp"].values
+    single_3d_bytes = u_arr.size * 8
+
+    # 1. Split sources where each variable fits in 2 * single_3d_bytes, but cumulative 3x does not.
+    reads: list[str] = []
+    lazy_var = _make_lazy_xarray_var_factory(reads, dtype=np.float64)
+    coords = {
+        "level": base.coords["level"],
+        "latitude": base.coords["latitude"],
+        "longitude": base.coords["longitude"],
+    }
+    ds_u = xr.Dataset(
+        {"u": lazy_var("u", ("level", "latitude", "longitude"), u_arr, {"units": "m s-1"})},
+        coords=coords,
+    )
+    ds_v = xr.Dataset(
+        {"v": lazy_var("v", ("level", "latitude", "longitude"), v_arr, {"units": "m s-1"})},
+        coords=coords,
+    )
+    ds_t = xr.Dataset(
+        {"t": lazy_var("t", ("level", "latitude", "longitude"), t_arr, {"units": "K"})},
+        coords=coords,
+    )
+    ds_ps = xr.Dataset(
+        {"sp": lazy_var("sp", ("latitude", "longitude"), ps_arr, {"units": "Pa"})},
+        coords={"latitude": base.coords["latitude"], "longitude": base.coords["longitude"]},
+    )
+
+    with pytest.raises(ValueError, match=r"Cumulative reanalysis dataset size.*max_bytes"):
+        openlbm.prepare_basic_state(
+            u_source=ds_u,
+            v_source=ds_v,
+            t_source=ds_t,
+            ps_source=ds_ps,
+            truncation=7,
+            nlev=5,
+            max_bytes=2 * single_3d_bytes,
+        )
+    assert reads == []
+
+    # 2. Multi-timestep 4D dataset: full 4D exceeds max_bytes, but single time_index snapshot fits.
+    ntime = 4
+    times = np.array(
+        ["2020-01-01", "2020-01-02", "2020-01-03", "2020-01-04"], dtype="datetime64[ns]"
+    )
+    reads_4d: list[str] = []
+    lazy_4d = _make_lazy_xarray_var_factory(reads_4d, dtype=np.float64)
+    ds_4d = xr.Dataset(
+        data_vars={
+            "u": lazy_4d(
+                "u",
+                ("time", "level", "latitude", "longitude"),
+                np.repeat(u_arr[None], ntime, axis=0),
+                {"units": "m s-1"},
+            ),
+            "v": lazy_4d(
+                "v",
+                ("time", "level", "latitude", "longitude"),
+                np.repeat(v_arr[None], ntime, axis=0),
+                {"units": "m s-1"},
+            ),
+            "t": lazy_4d(
+                "t",
+                ("time", "level", "latitude", "longitude"),
+                np.repeat(t_arr[None], ntime, axis=0),
+                {"units": "K"},
+            ),
+            "sp": lazy_4d(
+                "sp",
+                ("time", "latitude", "longitude"),
+                np.repeat(ps_arr[None], ntime, axis=0),
+                {"units": "Pa"},
+            ),
+        },
+        coords={"time": times, **coords},
+    )
+    # Full 4D size is ~12 * single_3d_bytes; single snapshot is ~3.1 * single_3d_bytes.
+    budget_one_step = 4 * single_3d_bytes
+    out = openlbm.prepare_basic_state(
+        ds_4d, truncation=7, nlev=5, time_index=1, max_bytes=budget_one_step
+    )
+    assert set(out.data_vars) >= {"u", "v", "T", "ps"}
+
+
+def test_prepare_basic_state_hybrid_and_anchor_preflight() -> None:
+    """Hybrid coefficients and surface anchors are dtype- and budget-checked before reading."""
+    import openlbm
+    import xarray as xr
+    from openlbm.reanalysis import make_synthetic_hybrid_dataset, make_synthetic_reanalysis_dataset
+
+    # 1. Hybrid dataset with non-numeric 'b' coefficient fails before reading any 3D array
+    hyb = make_synthetic_hybrid_dataset(n_lat=19, n_lon=36, use_a_p0=False)
+    reads_hyb: list[str] = []
+    lazy_num = _make_lazy_xarray_var_factory(reads_hyb, dtype=np.float64)
+    lazy_str = _make_lazy_xarray_var_factory(reads_hyb, dtype=None)
+    ds_bad_hyb = xr.Dataset(
+        data_vars={
+            "ua": lazy_num("ua", ("lev", "lat", "lon"), hyb["ua"].values, dict(hyb["ua"].attrs)),
+            "va": lazy_num("va", ("lev", "lat", "lon"), hyb["va"].values, dict(hyb["va"].attrs)),
+            "ta": lazy_num("ta", ("lev", "lat", "lon"), hyb["ta"].values, dict(hyb["ta"].attrs)),
+            "ps": lazy_num("ps", ("lat", "lon"), hyb["ps"].values, dict(hyb["ps"].attrs)),
+            "ap": lazy_num("ap", ("lev",), hyb["ap"].values, dict(hyb["ap"].attrs)),
+            "b": lazy_str(
+                "b", ("lev",), np.full(hyb["b"].shape, "bad", dtype="<U3"), dict(hyb["b"].attrs)
+            ),
+        },
+        coords=hyb.coords,
+    )
+    with pytest.raises(ValueError, match="non-numeric"):
+        openlbm.prepare_basic_state(ds_bad_hyb, truncation=7, nlev=5)
+    assert reads_hyb == []
+
+    # 2. Surface anchors charged against shared budget before any .values read
+    base = make_synthetic_reanalysis_dataset(n_lat=19, n_lon=36)
+    reads_sfc: list[str] = []
+    lazy_sfc = _make_lazy_xarray_var_factory(reads_sfc, dtype=np.float64)
+    ds_sfc = xr.Dataset(
+        data_vars={
+            name: lazy_sfc(name, tuple(da.dims), da.values, dict(da.attrs))
+            for name, da in base.data_vars.items()
+        },
+        coords=base.coords,
+    )
+    core_bytes = (
+        base["u"].size
+        + base["v"].size
+        + base["t"].size
+        + base["sp"].size
+        + base.coords["level"].size
+        + base.coords["latitude"].size
+        + base.coords["longitude"].size
+    ) * 8
+    # Fits core variables, but adding t2m/u10/v10 (3 * 19 * 36 * 8 = 16,416 B) exceeds budget.
+    with pytest.raises(ValueError, match="max_bytes"):
+        openlbm.prepare_basic_state(
+            ds_sfc,
+            truncation=7,
+            nlev=5,
+            use_surface_anchors=True,
+            max_bytes=core_bytes + 1024,
+        )
+    assert reads_sfc == []
+
+
+def test_open_sources_closes_previously_opened_datasets_on_partial_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_open_sources closes all previously opened datasets if a later open_dataset fails."""
+    import xarray as xr
+    from openlbm import reanalysis
+
+    ds_syn = reanalysis.make_synthetic_reanalysis_dataset(n_lat=19, n_lon=36)
+    u_path = tmp_path / "u.nc"
+    v_path = tmp_path / "v.nc"
+    missing_path = tmp_path / "missing.nc"
+    ds_syn[["u"]].to_netcdf(u_path)
+    ds_syn[["v"]].to_netcdf(v_path)
+
+    closed_sources: list[Path] = []
+    real_close = xr.Dataset.close
+
+    def _tracked_close(self: xr.Dataset) -> None:
+        src = self.encoding.get("source")
+        if src is not None:
+            closed_sources.append(Path(src).resolve())
+        real_close(self)
+
+    monkeypatch.setattr(xr.Dataset, "close", _tracked_close)
+
+    with pytest.raises(FileNotFoundError):
+        reanalysis._open_sources(
+            {"u": u_path, "v": v_path, "t": missing_path, "ps": u_path, "sfc": None}
+        )
+
+    assert closed_sources == [v_path.resolve(), u_path.resolve()]
