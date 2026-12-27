@@ -551,9 +551,13 @@ jobs:
       - build-wheels
       - verify-wheel-runtimes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       pypi_manifest_sha256: ${{ steps.stage-pypi.outputs.manifest_sha256 }}
       source_commit: ${{ steps.stage-pypi.outputs.source_commit }}
+      release_approval_sha256: ${{ steps.seal-release.outputs.sha256 }}
     steps:
       - name: Checkout exact repository revision for proof verification
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -848,6 +852,149 @@ jobs:
               fh.write("~~~~json\n" + payload.decode() + "~~~~\n")
           PY
 
+      - name: Require protected GitHub Release environment
+        id: release-protection
+        if: >-
+          github.repository == 'zsy1207/OpenLBM' &&
+          github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+
+          if not __debug__:
+              raise RuntimeError("release approval checks must not disable assertions")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          assert repo == "zsy1207/OpenLBM"
+          config = json.loads(subprocess.check_output([
+              "gh", "api", f"repos/{repo}/environments/github-release"
+          ]))
+          assert config["name"] == "github-release"
+          assert type(config["id"]) is int and config["id"] > 0
+          rules = [r for r in config["protection_rules"] if r["type"] == "required_reviewers"]
+          assert len(rules) == 1
+          prevent_self = rules[0]["prevent_self_review"]
+          assert type(prevent_self) is bool
+          users = [r["reviewer"] for r in rules[0]["reviewers"] if r["type"] == "User"]
+          assert users and all(type(u["id"]) is int and u["id"] > 0 for u in users)
+          ids = sorted({u["id"] for u in users})
+          actor = int(os.environ["GITHUB_ACTOR_ID"])
+          trigger = os.environ["GITHUB_TRIGGERING_ACTOR"].casefold()
+          assert actor > 0 and trigger
+          if prevent_self:
+              assert any(
+                  u["id"] != actor and u["login"].casefold() != trigger for u in users
+              ), "Configure an eligible named GitHub Release reviewer"
+          fingerprint = hashlib.sha256(json.dumps(
+              {"id": config["id"], "reviewers": ids, "prevent_self_review": prevent_self},
+              sort_keys=True,
+          ).encode()).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"environment_id={config['id']}\nprotection_sha256={fingerprint}\n")
+          PY
+
+      - name: Seal exact release assets for independent approval
+        id: seal-release
+        env:
+          VERSION: ${{ needs.verify-and-build.outputs.version }}
+          RELEASE_TAG: ${{ needs.verify-and-build.outputs.tag }}
+          CONTEXT_SHA: ${{ github.sha }}
+          SOURCE_COMMIT: ${{ steps.stage-pypi.outputs.source_commit }}
+          PYPI_MANIFEST_SHA256: ${{ steps.stage-pypi.outputs.manifest_sha256 }}
+          RELEASE_ENV_ID: ${{ steps.release-protection.outputs.environment_id }}
+          RELEASE_PROTECTION_SHA: ${{ steps.release-protection.outputs.protection_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          def file_sha256(path):
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for block in iter(lambda: f.read(1 << 20), b""):
+                      h.update(block)
+              return h.hexdigest()
+
+          if not __debug__:
+              raise RuntimeError("release approval checks must not disable assertions")
+          version = os.environ["VERSION"]
+          tag = os.environ["RELEASE_TAG"]
+          assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?", tag)
+          assert tag == f"v{version}"
+          commit = os.environ["SOURCE_COMMIT"]
+          sha = os.environ["CONTEXT_SHA"]
+          pypi_hash = os.environ["PYPI_MANIFEST_SHA256"]
+          assert re.fullmatch(r"[0-9a-f]{40}", commit) and re.fullmatch(r"[0-9a-f]{40}", sha)
+          assert re.fullmatch(r"[0-9a-f]{64}", pypi_hash)
+          assert file_sha256(Path("pypi-staged/manifest.json")) == pypi_hash
+          run = os.environ["GITHUB_RUN_ID"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          assert all(re.fullmatch(r"[1-9][0-9]*", v) for v in (run, attempt))
+          repo = os.environ["GITHUB_REPOSITORY"]
+          assert repo
+          event = os.environ["GITHUB_EVENT_NAME"]
+          ref = os.environ["GITHUB_REF"]
+          ref_type = os.environ["GITHUB_REF_TYPE"]
+          env_id = os.environ["RELEASE_ENV_ID"]
+          protection = os.environ["RELEASE_PROTECTION_SHA"]
+          publishable = repo == "zsy1207/OpenLBM" and event == "push" and ref_type == "tag"
+          if publishable:
+              assert ref == f"refs/tags/{tag}"
+              assert re.fullmatch(r"[1-9][0-9]*", env_id)
+              assert re.fullmatch(r"[0-9a-f]{64}", protection)
+          else:
+              assert event == "workflow_dispatch" or (event == "push" and ref_type == "tag")
+              assert not env_id and not protection
+
+          root = Path("release-assets")
+          assert root.is_dir() and not root.is_symlink()
+          expected = {
+              f"openlbm-{version}.tar.gz", f"openlbm-{version}-src.tar.gz",
+              f"openlbm-{version}-py3-none-manylinux_2_28_x86_64.whl",
+              f"openlbm-{version}-py3-none-win_amd64.whl", "SHA256SUMS.txt",
+              "gcc-8.5.0-26.el8_10.alma.1.src.rpm", "GNU-RUNTIME-SHA256SUMS.txt",
+              "GNU-RUNTIME-rpm-signature.log", "GNU-RUNTIME-source-metadata.txt",
+              "GNU-RUNTIME-source-provenance.txt",
+          }
+          assert {p.name for p in root.iterdir()} == expected
+          files = {}
+          for name in sorted(expected):
+              path = root / name
+              assert path.is_file() and not path.is_symlink()
+              files[name] = {"sha256": file_sha256(path), "size": path.stat().st_size}
+          manifest = {
+              "schema": 1, "repository": repo, "event": event,
+              "ref": ref, "ref_type": ref_type, "source_commit": commit,
+              "context_sha": sha, "version": version, "tag": tag,
+              "run_id": run, "run_attempt": attempt,
+              "environment_id": env_id, "protection_sha256": protection,
+              "pypi_manifest_sha256": pypi_hash, "files": files,
+          }
+          payload = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+          (root / "RELEASE-APPROVAL.json").write_bytes(payload)
+          digest = hashlib.sha256(payload).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"sha256={digest}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(f"### Exact staged release (SHA-256: {digest})\n")
+              f.write("~~~~json\n" + payload.decode() + "~~~~\n")
+              if publishable:
+                  f.write("After independent acceptance of these exact staged bytes, ")
+                  f.write("review the github-release deployment with this exact comment:\n\n")
+                  f.write(f"`openlbm-release-sha256={digest}`\n")
+              else:
+                  f.write("Nonpublishing staging: this run cannot authorize publication.\n")
+          PY
+
       - name: Upload exact PyPI subset (no publication)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -879,16 +1026,151 @@ jobs:
       github.ref_type == 'tag' &&
       github.ref == format('refs/tags/{0}', needs.verify-and-build.outputs.tag)
     runs-on: ubuntu-latest
+    environment:
+      name: github-release
     permissions:
       contents: write
       id-token: write
       attestations: write
+      actions: read
     steps:
       - name: Download unified staged release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ${{ needs.verify-and-build.outputs.release_artifact_name }}
           path: release-assets
+
+      - name: Verify exact staged bytes and independent deployment approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify-and-build.outputs.version }}
+          RELEASE_TAG: ${{ needs.verify-and-build.outputs.tag }}
+          CONTEXT_SHA: ${{ github.sha }}
+          SOURCE_COMMIT: ${{ needs.stage-release.outputs.source_commit }}
+          PYPI_MANIFEST_SHA256: ${{ needs.stage-release.outputs.pypi_manifest_sha256 }}
+          APPROVAL_SHA256: ${{ needs.stage-release.outputs.release_approval_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          def file_sha256(path):
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for block in iter(lambda: f.read(1 << 20), b""):
+                      h.update(block)
+              return h.hexdigest()
+
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path]))
+
+          if not __debug__:
+              raise RuntimeError("release approval checks must not disable assertions")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          version = os.environ["VERSION"]
+          tag = os.environ["RELEASE_TAG"]
+          run = os.environ["GITHUB_RUN_ID"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          commit = os.environ["SOURCE_COMMIT"]
+          sha = os.environ["CONTEXT_SHA"]
+          pypi_hash = os.environ["PYPI_MANIFEST_SHA256"]
+          digest = os.environ["APPROVAL_SHA256"]
+          assert repo == "zsy1207/OpenLBM" and tag == f"v{version}"
+          assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?", tag)
+          assert os.environ["GITHUB_EVENT_NAME"] == "push"
+          assert os.environ["GITHUB_REF_TYPE"] == "tag"
+          assert os.environ["GITHUB_REF"] == f"refs/tags/{tag}"
+          assert all(re.fullmatch(r"[1-9][0-9]*", v) for v in (run, attempt))
+          assert all(re.fullmatch(r"[0-9a-f]{40}", v) for v in (commit, sha))
+          assert all(re.fullmatch(r"[0-9a-f]{64}", v) for v in (pypi_hash, digest))
+          root = Path("release-assets")
+          seal = root / "RELEASE-APPROVAL.json"
+          assert root.is_dir() and not root.is_symlink()
+          assert seal.is_file() and not seal.is_symlink() and file_sha256(seal) == digest
+          manifest = json.loads(seal.read_bytes())
+          files = manifest.pop("files")
+          expected = {
+              f"openlbm-{version}.tar.gz", f"openlbm-{version}-src.tar.gz",
+              f"openlbm-{version}-py3-none-manylinux_2_28_x86_64.whl",
+              f"openlbm-{version}-py3-none-win_amd64.whl", "SHA256SUMS.txt",
+              "gcc-8.5.0-26.el8_10.alma.1.src.rpm", "GNU-RUNTIME-SHA256SUMS.txt",
+              "GNU-RUNTIME-rpm-signature.log", "GNU-RUNTIME-source-metadata.txt",
+              "GNU-RUNTIME-source-provenance.txt",
+          }
+          assert set(files) == expected
+          assert {p.name for p in root.iterdir()} == expected | {seal.name}
+          for name in expected:
+              path = root / name
+              assert path.is_file() and not path.is_symlink()
+              assert files[name] == {"sha256": file_sha256(path), "size": path.stat().st_size}
+
+          # An automatically created environment without reviewers does NOT suffice.
+          # Recheck the same protected configuration after the job has been approved.
+          config = api(f"repos/{repo}/environments/github-release")
+          assert config["name"] == "github-release"
+          assert type(config["id"]) is int and config["id"] > 0
+          rules = [r for r in config["protection_rules"] if r["type"] == "required_reviewers"]
+          assert len(rules) == 1
+          prevent_self = rules[0]["prevent_self_review"]
+          assert type(prevent_self) is bool
+          users = [r["reviewer"] for r in rules[0]["reviewers"] if r["type"] == "User"]
+          assert users and all(type(u["id"]) is int and u["id"] > 0 for u in users)
+          ids = sorted({u["id"] for u in users})
+          fingerprint = hashlib.sha256(json.dumps(
+              {"id": config["id"], "reviewers": ids, "prevent_self_review": prevent_self},
+              sort_keys=True,
+          ).encode()).hexdigest()
+          # Match this run AND attempt; rerunning only publication cannot
+          # reuse older approval or replace a sealed candidate by filename.
+          assert manifest == {
+              "schema": 1, "repository": repo, "event": "push",
+              "ref": f"refs/tags/{tag}", "ref_type": "tag", "source_commit": commit,
+              "context_sha": sha, "version": version, "tag": tag,
+              "run_id": run, "run_attempt": attempt,
+              "environment_id": str(config["id"]), "protection_sha256": fingerprint,
+              "pypi_manifest_sha256": pypi_hash,
+          }
+
+          actor = int(os.environ["GITHUB_ACTOR_ID"])
+          trigger = os.environ["GITHUB_TRIGGERING_ACTOR"].casefold()
+          assert actor > 0 and trigger
+          reviews = api(f"repos/{repo}/actions/runs/{run}/approvals")
+          relevant = [
+              r for r in reviews if any(
+                  e["id"] == config["id"] and e["name"] == "github-release"
+                  for e in r["environments"]
+              )
+          ]
+          assert not any(r["state"] == "rejected" for r in relevant), "release was rejected"
+          comment = f"openlbm-release-sha256={digest}"
+          assert any(
+              r["state"] == "approved"
+              and r["comment"] == comment
+              and r["user"]["type"] == "User"
+              and type(r["user"]["id"]) is int
+              and r["user"]["id"] in ids
+              and (
+                  not prevent_self
+                  or (r["user"]["id"] != actor and r["user"]["login"].casefold() != trigger)
+              )
+              for r in relevant
+          ), "explicit named-reviewer deployment approval for these exact staged bytes is required"
+
+          # Recheck the target source before public provenance or Release assets.
+          # The existing publication step repeats this immediately before upload.
+          obj = api(f"repos/{repo}/git/ref/tags/{tag}")["object"]
+          for _ in range(8):
+              if obj["type"] != "tag":
+                  break
+              obj = api(f"repos/{repo}/git/tags/{obj['sha']}")["object"]
+          assert obj["type"] == "commit" and obj["sha"] == commit, "Release tag moved"
+          print("Verified exact GitHub Release deployment approval and source:", digest)
+          PY
 
       - name: Verify SHA-256 checksums
         run: |
