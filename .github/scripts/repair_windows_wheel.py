@@ -25,6 +25,7 @@ from verify_windows_wheel_runtime import (
     RUNTIME_MODE,
     RUNTIMES,
     actual_c_exports,
+    audit_windows_pe_isa_isolation,
     parse_pe_evidence,
     require,
     sha,
@@ -175,6 +176,8 @@ def repair(wheel, dest):
             "native Windows wheel must import only dynamic OpenMP, not a dynamic CRT",
         )
         exports = actual_c_exports(native)
+        isa_isolation = audit_windows_pe_isa_isolation(native)
+        print("Verified Windows x86_64 PE ISA isolation:", json.dumps(isa_isolation))
     omp, sources, info, compilers = discover_redist(linker)
     omp_iat, omp_version = parse_pe_evidence(
         sources["vcomp140.dll"].read_bytes(), native=False, expected_name="vcomp140.dll"
@@ -251,6 +254,7 @@ def repair(wheel, dest):
         "schema_version": 2,
         "runtime_mode": RUNTIME_MODE,
         "exports": exports,
+        "isa_isolation": isa_isolation,
         "toolset": os.environ["VCToolsVersion"],
         "raw_linker": linker,
         "compilers": compilers,

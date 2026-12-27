@@ -23,7 +23,16 @@ dependencies = [
 xarray = ["xarray>=2023.1"]
 grib = ["eccodes>=2.43.0"]
 aim = ["scipy>=1.10"]
-dev = ["pytest>=7.0", "scipy>=1.10", "ruff==0.17.6", "clang-format==18.1.8", "mypy==2.4.1", "pre-commit>=3.7"]
+dev = [
+    "pytest>=7.0",
+    "scipy>=1.10",
+    "ruff==0.17.6",
+    "clang-format==18.1.8",
+    "mypy==2.4.1",
+    "pre-commit>=3.7",
+    "pefile==2024.8.26",
+    "capstone==5.0.9",
+]
 
 [project.scripts]
 openlbm = "openlbm.cli:main"
@@ -83,6 +92,8 @@ warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
 module = [
+    "capstone",
+    "capstone.*",
     "eccodes",
     "eccodes.*",
     "netCDF4",
@@ -114,5 +125,5 @@ repair-wheel-command = 'python .github/scripts/repair_manylinux_wheel.py --wheel
 [tool.cibuildwheel.windows]
 # Use the selected stable toolset: static CRT, C ABI-only DLL, original OpenMP redistributable.
 # A raw ctypes DLL requires delvewheel --analyze-existing, but never mangle Microsoft DLL bytes.
-before-build = "pip install --only-binary=:all: delvewheel==1.13.4 pefile==2024.8.26"
+before-build = "pip install --only-binary=:all: delvewheel==1.13.4 pefile==2024.8.26 capstone==5.0.9"
 repair-wheel-command = 'python .github/scripts/repair_windows_wheel.py --wheel "{wheel}" --dest-dir "{dest_dir}"'

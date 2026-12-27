@@ -449,6 +449,7 @@ def verify_wheel(
                     "--no-deps",
                     "--only-binary=:all:",
                     "pefile==2024.8.26",
+                    "capstone==5.0.9",
                 ],
                 cwd=tmp_dir,
                 check=True,

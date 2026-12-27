@@ -3,6 +3,7 @@
 #endif
 
 #include "operator_kernels.hpp"
+#include "baseline_isa_guard.hpp"
 #include "openlbm/portability.hpp"
 #include "vertical_recurrence_detail.hpp"
 

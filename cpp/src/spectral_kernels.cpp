@@ -3,6 +3,7 @@
 #endif
 
 #include "spectral_kernels.hpp"
+#include "baseline_isa_guard.hpp"
 #include "openlbm/portability.hpp"
 
 #include <algorithm>

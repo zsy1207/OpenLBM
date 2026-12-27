@@ -132,14 +132,38 @@ if(_openlbm_enable_avx2_dispatch)
         cpp/src/solver_kernels_avx2.cpp
     )
     list(APPEND _openlbm_sources ${_openlbm_avx2_sources})
+    if(MSVC)
+        # MSVC x64 has no /arch:SSE2 flag to undo an inherited /arch:AVX* flag
+        # from CXXFLAGS/CMAKE_CXX_FLAGS. Strip /arch:* from directory-level
+        # flags in portable builds so baseline TUs stay SSE2-only while
+        # *_avx2.cpp explicitly receives /arch:AVX2.
+        foreach(_openlbm_flag_var IN ITEMS
+            CMAKE_CXX_FLAGS
+            CMAKE_CXX_FLAGS_DEBUG
+            CMAKE_CXX_FLAGS_RELEASE
+            CMAKE_CXX_FLAGS_RELWITHDEBINFO
+            CMAKE_CXX_FLAGS_MINSIZEREL
+        )
+            if(DEFINED ${_openlbm_flag_var})
+                string(REGEX REPLACE "(^|[ \t]+)[/-][Aa][Rr][Cc][Hh]:[^ \t]+" "\\1"
+                    ${_openlbm_flag_var} "${${_openlbm_flag_var}}")
+            endif()
+        endforeach()
+    endif()
+    set_property(SOURCE ${_openlbm_baseline_sources} APPEND PROPERTY
+        COMPILE_DEFINITIONS "OPENLBM_BASELINE_ISA_GUARD=1"
+    )
     if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         set_source_files_properties(${_openlbm_baseline_sources} PROPERTIES
-            COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma"
+            COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma;/clang:-fno-lto"
         )
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2;/clang:-fno-lto"
         )
     elseif(MSVC)
+        set_source_files_properties(${_openlbm_baseline_sources} PROPERTIES
+            COMPILE_OPTIONS "/GL-"
+        )
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2;/GL-"
         )

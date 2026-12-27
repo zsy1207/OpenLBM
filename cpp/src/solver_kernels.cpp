@@ -3,6 +3,7 @@
 #endif
 
 #include "solver_kernels.hpp"
+#include "baseline_isa_guard.hpp"
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
 

@@ -909,3 +909,110 @@ def test_cmake_ninja_multi_config_release_linker_validation(tmp_path: Path):
     if readelf is not None:
         reconfigured_sections, _ = _read_exec_sections(readelf, release_lib)
         assert _AVX2_SECTION_NAME in reconfigured_sections
+
+
+def _load_windows_pe_verifier(monkeypatch: pytest.MonkeyPatch):
+    script = _REPO_ROOT / ".github" / "scripts" / "verify_windows_wheel_runtime.py"
+    monkeypatch.syspath_prepend(str(script.parent))
+    spec = importlib.util.spec_from_file_location("verify_windows_wheel_runtime_simd_test", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _require_windows_pe_audit_deps() -> None:
+    missing: list[str] = []
+    for pkg in ("pefile", "capstone"):
+        if importlib.util.find_spec(pkg) is None:
+            missing.append(pkg)
+    if missing:
+        msg = f"Windows PE ISA isolation audit proof unavailable: missing {', '.join(missing)}"
+        if os.environ.get("CI") or os.environ.get("OPENLBM_REQUIRE_ISA_AUDIT") == "1":
+            pytest.fail(msg)
+        pytest.skip(msg)
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="Windows x86-64 PE disassembly ISA isolation check",
+)
+def test_windows_x86_64_disassembly_isa_isolation(monkeypatch: pytest.MonkeyPatch):
+    """Verify loaded openlbm.dll isolates all AVX2/FMA/VEX/BMI/F16C/MOVBE/LZCNT code in .lbmavx2."""
+    _require_windows_pe_audit_deps()
+
+    import openlbm
+
+    loaded_path = Path(openlbm.find_library())
+    assert loaded_path.is_file(), f"Missing loaded Windows library: {loaded_path}"
+
+    verifier = _load_windows_pe_verifier(monkeypatch)
+    summary = verifier.audit_windows_pe_isa_isolation(loaded_path.read_bytes())
+    assert summary["avx2_section"] == ".lbmavx2"
+    assert ".text" in summary["exec_sections"]
+    assert ".lbmavx2" in summary["exec_sections"]
+    assert summary["non_avx2_leaks"] == 0
+    assert summary["avx2_instructions"] > 0
+    assert summary["avx2_ymm_instructions"] > 0
+    assert summary["avx2_fma_instructions"] > 0
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="Windows x86-64 elevated-CXXFLAGS PE ISA isolation check",
+)
+def test_windows_cmake_portable_x86_64_elevated_cxxflags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Portable Windows x86-64 CMake builds must stay leak-free even under CXXFLAGS='/arch:AVX2'."""
+    _require_windows_pe_audit_deps()
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        if os.environ.get("CI") or os.environ.get("OPENLBM_REQUIRE_ISA_AUDIT") == "1":
+            pytest.fail("cmake is required for Windows elevated-CXXFLAGS ISA audit")
+        pytest.skip("cmake not available")
+    assert cmake is not None
+
+    build_dir = tmp_path / "elevated-avx2-build"
+    env = os.environ.copy()
+    env["CXXFLAGS"] = "/arch:AVX2"
+    subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(build_dir),
+            "-DSKBUILD=OFF",
+            "-DBUILD_TESTING=OFF",
+            "-DOPENLBM_BUILD_STATIC=OFF",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_BUILD_TYPE=Release",
+        ],
+        env=env,
+        check=True,
+    )
+    subprocess.run(
+        [
+            cmake,
+            "--build",
+            str(build_dir),
+            "--config",
+            "Release",
+            "--target",
+            "openlbm",
+            "--parallel",
+        ],
+        env=env,
+        check=True,
+    )
+    candidates = [build_dir / "openlbm.dll", build_dir / "Release" / "openlbm.dll"]
+    built_lib = next((p for p in candidates if p.is_file()), None)
+    assert built_lib is not None, f"Missing built openlbm.dll in {candidates}"
+
+    verifier = _load_windows_pe_verifier(monkeypatch)
+    summary = verifier.audit_windows_pe_isa_isolation(built_lib.read_bytes())
+    assert summary["avx2_section"] == ".lbmavx2"
+    assert summary["non_avx2_leaks"] == 0
+    assert summary["avx2_ymm_instructions"] > 0
+    assert summary["avx2_fma_instructions"] > 0

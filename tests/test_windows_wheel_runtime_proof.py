@@ -81,6 +81,14 @@ def _make_case(tmp_path: Path, *, mangled: bool = False, minor: int = 44, patch:
         "schema_version": 2,
         "runtime_mode": "static-crt-c-abi-only",
         "exports": _load().expected_c_exports(),
+        "isa_isolation": {
+            "avx2_section": ".lbmavx2",
+            "exec_sections": [".lbmavx2", ".text"],
+            "avx2_instructions": 42,
+            "avx2_ymm_instructions": 20,
+            "avx2_fma_instructions": 10,
+            "non_avx2_leaks": 0,
+        },
         "raw_linker": [14, minor],
         "toolset": f"14.{minor}.{patch}",
         "compilers": {
@@ -124,6 +132,11 @@ def _fixture_pe_verifier(monkeypatch, spec):
 
     monkeypatch.setattr(module, "parse_pe_evidence", parse)
     monkeypatch.setattr(module, "actual_c_exports", lambda _: immutable["exports"])
+    monkeypatch.setattr(
+        module,
+        "audit_windows_pe_isa_isolation",
+        lambda _: copy.deepcopy(immutable["isa_isolation"]),
+    )
     return module
 
 
@@ -199,6 +212,10 @@ def test_cross_family_mismatches_fail_closed(
         ("out-of-range-slot", "invalid IAT slot"),
         ("duplicated-slot", "duplicate IAT slot"),
         ("replaced-in-bounds-slot", "actual native PE IAT/linker does not match proof"),
+        ("missing-isa-proof", "missing Windows PE ISA isolation proof"),
+        ("bad-isa-section", "invalid Windows PE ISA isolation proof"),
+        ("isa-nonzero-leaks", "invalid Windows PE ISA isolation proof"),
+        ("isa-proof-mismatch", "actual native PE ISA isolation audit does not match proof"),
     ],
 )
 def test_proof_fails_closed(tmp_path: Path, monkeypatch, problem: str, expected: str):
@@ -233,6 +250,14 @@ def test_proof_fails_closed(tmp_path: Path, monkeypatch, problem: str, expected:
         spec["iat"][NATIVE]["imports"]["vcomp140.dll"] = [8, 8]
     elif problem == "replaced-in-bounds-slot":
         spec["iat"][NATIVE]["imports"]["vcomp140.dll"] = [64]
+    elif problem == "missing-isa-proof":
+        del spec["isa_isolation"]
+    elif problem == "bad-isa-section":
+        spec["isa_isolation"]["avx2_section"] = ".text"
+    elif problem == "isa-nonzero-leaks":
+        spec["isa_isolation"]["non_avx2_leaks"] = 1
+    elif problem == "isa-proof-mismatch":
+        spec["isa_isolation"]["avx2_fma_instructions"] = 999
     proof.write_text(json.dumps(spec), encoding="utf-8")
     with pytest.raises(RuntimeError, match=expected):
         module.validate_archive(wheel, proof)
@@ -595,7 +620,14 @@ def test_repair_windows_wheel_reuses_shared_verifier_helpers(monkeypatch):
     repair_module = _load_repair(monkeypatch, lambda **_: None)
     verify_module = sys.modules["verify_windows_wheel_runtime"]
 
-    for name in ("NATIVE", "RUNTIMES", "require", "sha", "verify_record"):
+    for name in (
+        "NATIVE",
+        "RUNTIMES",
+        "audit_windows_pe_isa_isolation",
+        "require",
+        "sha",
+        "verify_record",
+    ):
         assert getattr(repair_module, name) is getattr(verify_module, name)
 
     assert not hasattr(repair_module, "ALLOWED")
@@ -634,3 +666,214 @@ def test_repair_windows_wheel_rejects_malformed_record_rows(
 
     with pytest.raises(RuntimeError, match=expected):
         repair_module.repair(wheel, tmp_path / "repaired")
+
+
+def _build_synthetic_pe32plus(
+    sections: list[tuple[bytes, bytes, int]],
+    *,
+    export_rva: int = 0x1000,
+    include_exports: bool = True,
+) -> bytes:
+    """Build a minimal valid AMD64 PE32+ image for real pefile + capstone audit tests."""
+    import struct
+
+    file_align = 0x200
+    sec_align = 0x1000
+    dos_header = bytearray(0x80)
+    dos_header[0:2] = b"MZ"
+    struct.pack_into("<I", dos_header, 0x3C, 0x80)
+
+    all_sections = list(sections)
+    export_dir_rva = 0
+    export_dir_size = 0
+    if include_exports:
+        # Build a minimal .edata section exporting one named function at export_rva.
+        edata_rva = sec_align * (len(all_sections) + 1)
+        func_table_rva = edata_rva + 40
+        name_ptr_table_rva = func_table_rva + 4
+        ord_table_rva = name_ptr_table_rva + 4
+        dll_name_rva = ord_table_rva + 2
+        fn_name_rva = dll_name_rva + 12
+        edata = bytearray()
+        edata += struct.pack(
+            "<IIIIIIIIII",
+            0,  # Characteristics
+            0,  # TimeDateStamp
+            0,  # Major/MinorVersion
+            dll_name_rva,
+            1,  # Base
+            1,  # NumberOfFunctions
+            1,  # NumberOfNames
+            func_table_rva,
+            name_ptr_table_rva,
+            ord_table_rva,
+        )
+        edata += struct.pack("<I", export_rva)
+        edata += struct.pack("<I", fn_name_rva)
+        edata += struct.pack("<H", 0)
+        edata += b"openlbm.dll\x00"
+        edata += b"openlbm_create\x00"
+        export_dir_rva = edata_rva
+        export_dir_size = len(edata)
+        all_sections.append((b".edata", bytes(edata), 0x40000040))
+
+    num_sections = len(all_sections)
+    opt_header_size = 240  # PE32+ standard + 16 data directories
+    headers_size = 0x80 + 4 + 20 + opt_header_size + 40 * num_sections
+    size_of_headers = ((headers_size + file_align - 1) // file_align) * file_align
+    size_of_image = sec_align * (num_sections + 1)
+
+    coff = struct.pack(
+        "<HHIIIHH",
+        0x8664,  # Machine: AMD64
+        num_sections,
+        0,
+        0,
+        0,
+        opt_header_size,
+        0x2022,  # EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+    )
+
+    opt = bytearray(opt_header_size)
+    struct.pack_into("<H", opt, 0, 0x20B)  # PE32+
+    struct.pack_into("<BB", opt, 2, 14, 44)  # Linker version
+    struct.pack_into("<I", opt, 16, 0x1000)  # AddressOfEntryPoint
+    struct.pack_into("<Q", opt, 24, 0x180000000)  # ImageBase
+    struct.pack_into("<II", opt, 32, sec_align, file_align)
+    struct.pack_into("<HH", opt, 48, 6, 0)  # SubsystemVersion
+    struct.pack_into("<II", opt, 56, size_of_image, size_of_headers)
+    struct.pack_into("<H", opt, 68, 3)  # IMAGE_SUBSYSTEM_WINDOWS_CUI
+    struct.pack_into("<I", opt, 108, 16)  # NumberOfRvaAndSizes
+    if include_exports:
+        struct.pack_into("<II", opt, 112, export_dir_rva, export_dir_size)
+
+    sec_headers = bytearray()
+    sec_payloads = bytearray()
+    raw_offset = size_of_headers
+    for idx, (name, payload, chars) in enumerate(all_sections):
+        vaddr = sec_align * (idx + 1)
+        vsize = len(payload)
+        rsize = ((len(payload) + file_align - 1) // file_align) * file_align if payload else 0
+        padded = payload.ljust(rsize, b"\x00")
+        name_field = name[:8].ljust(8, b"\x00")
+        sec_headers += struct.pack(
+            "<8sIIIIIIHHI",
+            name_field,
+            vsize,
+            vaddr,
+            rsize,
+            raw_offset if rsize else 0,
+            0,
+            0,
+            0,
+            0,
+            chars,
+        )
+        sec_payloads += padded
+        raw_offset += rsize
+
+    header_blob = bytes(dos_header) + b"PE\x00\x00" + coff + bytes(opt) + bytes(sec_headers)
+    return header_blob.ljust(size_of_headers, b"\x00") + bytes(sec_payloads)
+
+
+_SSE2_CODE = bytes.fromhex("f20f58c1 f20f59c1 c3")  # addsd, mulsd, ret
+_AVX2_FMA_CODE = bytes.fromhex(
+    "c5fd28c1 c4e2f5b8c2 c5f877 c3"
+)  # vmovapd ymm0, ymm1; vfmadd231pd ymm0, ymm1, ymm2; vzeroupper; ret
+_EXEC_CODE_CHARS = 0x60000020
+
+
+def test_real_pe_capstone_audit_passes_for_isolated_lbmavx2():
+    pytest.importorskip("pefile")
+    pytest.importorskip("capstone")
+    module = _load()
+    pe_bytes = _build_synthetic_pe32plus(
+        [
+            (b".text", _SSE2_CODE, _EXEC_CODE_CHARS),
+            (b".lbmavx2", _AVX2_FMA_CODE, _EXEC_CODE_CHARS),
+        ],
+        export_rva=0x1000,
+    )
+    summary = module.audit_windows_pe_isa_isolation(pe_bytes)
+    assert summary == {
+        "avx2_section": ".lbmavx2",
+        "exec_sections": [".lbmavx2", ".text"],
+        "avx2_instructions": 4,
+        "avx2_ymm_instructions": 2,
+        "avx2_fma_instructions": 1,
+        "non_avx2_leaks": 0,
+    }
+
+
+def test_real_pe_capstone_audit_rejects_missing_or_incomplete_lbmavx2():
+    pytest.importorskip("pefile")
+    pytest.importorskip("capstone")
+    module = _load()
+
+    no_avx2 = _build_synthetic_pe32plus([(b".text", _SSE2_CODE, _EXEC_CODE_CHARS)])
+    with pytest.raises(RuntimeError, match=r"missing dedicated \.lbmavx2"):
+        module.audit_windows_pe_isa_isolation(no_avx2)
+
+    empty_avx2 = _build_synthetic_pe32plus(
+        [(b".text", _SSE2_CODE, _EXEC_CODE_CHARS), (b".lbmavx2", b"", _EXEC_CODE_CHARS)]
+    )
+    with pytest.raises(RuntimeError, match=r"empty \.lbmavx2"):
+        module.audit_windows_pe_isa_isolation(empty_avx2)
+
+    no_fma = _build_synthetic_pe32plus(
+        [
+            (b".text", _SSE2_CODE, _EXEC_CODE_CHARS),
+            (b".lbmavx2", bytes.fromhex("c5fd28c1 c3"), _EXEC_CODE_CHARS),
+        ]
+    )
+    with pytest.raises(RuntimeError, match=r"expected YMM\+FMA instructions in \.lbmavx2"):
+        module.audit_windows_pe_isa_isolation(no_fma)
+
+    export_in_avx2 = _build_synthetic_pe32plus(
+        [
+            (b".text", _SSE2_CODE, _EXEC_CODE_CHARS),
+            (b".lbmavx2", _AVX2_FMA_CODE, _EXEC_CODE_CHARS),
+        ],
+        export_rva=0x2000,
+    )
+    with pytest.raises(RuntimeError, match=r"exported symbols placed inside \.lbmavx2"):
+        module.audit_windows_pe_isa_isolation(export_in_avx2)
+
+
+@pytest.mark.parametrize(
+    "label,leaked_hex,target_section",
+    [
+        ("vex", "c5f358c2", b".text"),  # vaddsd xmm0, xmm1, xmm2
+        ("ymm", "c5fd28c1", b".text"),  # vmovapd ymm0, ymm1
+        ("fma", "c4e2f5b8c2", b".text"),  # vfmadd231pd ymm0, ymm1, ymm2
+        ("f16c", "c4e27913c1", b".text"),  # vcvtph2ps xmm0, xmm1
+        ("movbe", "480f38f003", b".text"),  # movbe rax, [rbx]
+        ("bmi1-andn", "c4e260f2c1", b".text"),  # andn eax, ebx, ecx
+        ("bmi1-tzcnt", "f3480fbcc3", b".text"),  # tzcnt rax, rbx
+        ("bmi2-shlx", "c4e2f1f7c3", b".text"),  # shlx rax, rbx, rcx
+        ("bmi2-mulx", "c4e2e3f6c1", b".text"),  # mulx rax, rbx, rcx
+        ("lzcnt", "f3480fbdc3", b".text"),  # lzcnt rax, rbx
+        ("extra-exec-section", "c5fd28c1", b".extra"),  # leak in non-.text executable section
+    ],
+)
+def test_real_pe_capstone_audit_rejects_leaked_isa_outside_lbmavx2(
+    label: str, leaked_hex: str, target_section: bytes
+):
+    pytest.importorskip("pefile")
+    pytest.importorskip("capstone")
+    module = _load()
+    leaked_bytes = _SSE2_CODE + bytes.fromhex(leaked_hex) + b"\xc3"
+    if target_section == b".text":
+        sections = [
+            (b".text", leaked_bytes, _EXEC_CODE_CHARS),
+            (b".lbmavx2", _AVX2_FMA_CODE, _EXEC_CODE_CHARS),
+        ]
+    else:
+        sections = [
+            (b".text", _SSE2_CODE, _EXEC_CODE_CHARS),
+            (b".lbmavx2", _AVX2_FMA_CODE, _EXEC_CODE_CHARS),
+            (target_section, leaked_bytes, _EXEC_CODE_CHARS),
+        ]
+    pe_bytes = _build_synthetic_pe32plus(sections, export_rva=0x1000)
+    with pytest.raises(RuntimeError, match=r"leaked outside \.lbmavx2"):
+        module.audit_windows_pe_isa_isolation(pe_bytes)
