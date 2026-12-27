@@ -32,6 +32,15 @@ def test_all_workflows_yaml_and_release_gate():
     release = docs["release.yml"]
     assert "workflow_dispatch" in release["on"] and release["on"]["push"]["tags"] == ["v*.*.*"]
     jobs = release["jobs"]
+    # pip and the native build tool both need to emit output for the audited release build.
+    linux_wheel = next(
+        step
+        for step in jobs["build-wheels"]["steps"]
+        if step["name"] == "Build Linux wheels with cibuildwheel"
+    )
+    assert linux_wheel["if"] == "runner.os == 'Linux'"
+    assert linux_wheel["env"]["CIBW_BUILD_VERBOSITY"] == "1"
+    assert linux_wheel["env"]["CIBW_CONFIG_SETTINGS_LINUX"] == "build.verbose=true"
     expected_gate = (
         "github.repository == 'zsy1207/OpenLBM' && "
         "github.event_name == 'push' && "
