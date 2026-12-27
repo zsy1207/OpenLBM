@@ -1,4 +1,5 @@
 #include "openlbm/grid.hpp"
+#include "baseline_isa_guard.hpp"
 #include "openlbm/state.hpp"
 
 #include <algorithm>

@@ -909,3 +909,109 @@ def test_cmake_ninja_multi_config_release_linker_validation(tmp_path: Path):
     if readelf is not None:
         reconfigured_sections, _ = _read_exec_sections(readelf, release_lib)
         assert _AVX2_SECTION_NAME in reconfigured_sections
+
+
+def _load_windows_pe_audit_module():
+    script = _REPO_ROOT / ".github" / "scripts" / "verify_windows_wheel_runtime.py"
+    spec = importlib.util.spec_from_file_location("verify_windows_wheel_runtime_simd_test", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _require_windows_pe_audit_deps() -> None:
+    missing: list[str] = []
+    for pkg in ("pefile", "capstone"):
+        if importlib.util.find_spec(pkg) is None:
+            missing.append(pkg)
+    if missing:
+        msg = f"Windows x86-64 PE ISA isolation audit requires {', '.join(missing)}"
+        if os.environ.get("CI") or os.environ.get("OPENLBM_REQUIRE_ISA_AUDIT") == "1":
+            pytest.fail(msg)
+        pytest.skip(msg)
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64"),
+    reason="Windows x86-64 PE disassembly ISA isolation check",
+)
+def test_windows_x86_64_disassembly_isa_isolation():
+    """Verify loaded openlbm.dll isolates AVX2+FMA into .lbmavx2 with zero baseline leaks."""
+    _require_windows_pe_audit_deps()
+    import openlbm
+
+    loaded_path = Path(openlbm.find_library()).resolve()
+    assert loaded_path.is_file(), f"Missing loaded Windows DLL: {loaded_path}"
+
+    audit_mod = _load_windows_pe_audit_module()
+    summary = audit_mod.audit_pe_x86_64_isa_isolation(
+        loaded_path.read_bytes(), require_exact_c_exports=False
+    )
+    assert summary["avx2_section"] == ".lbmavx2"
+    assert ".text" in summary["exec_sections"]
+    assert ".lbmavx2" in summary["exec_sections"]
+    assert summary["text_instructions"] > 0
+    assert summary["avx2_instructions"] > 0
+    assert summary["avx2_ymm_instructions"] > 0
+    assert summary["avx2_fma_instructions"] > 0
+    assert summary["non_avx2_leaks"] == 0
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64"),
+    reason="Windows x86-64 elevated-CXXFLAGS PE ISA isolation check",
+)
+def test_windows_cmake_portable_x86_64_elevated_cxxflags(tmp_path: Path):
+    """Portable Windows x86-64 builds must strip/guard elevated CXXFLAGS=/arch:AVX2."""
+    _require_windows_pe_audit_deps()
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        if os.environ.get("CI") or os.environ.get("OPENLBM_REQUIRE_ISA_AUDIT") == "1":
+            pytest.fail("cmake is required for Windows elevated-CXXFLAGS PE ISA audit")
+        pytest.skip("cmake not available")
+
+    build_dir = tmp_path / "elevated-avx2-build"
+    env = os.environ.copy()
+    env["CXXFLAGS"] = "/arch:AVX2"
+    cfg_cmd = [
+        cmake,
+        "-S",
+        str(_REPO_ROOT),
+        "-B",
+        str(build_dir),
+        "-DSKBUILD=OFF",
+        "-DBUILD_TESTING=OFF",
+        "-DOPENLBM_BUILD_STATIC=OFF",
+        "-DOPENLBM_NATIVE_ARCH=OFF",
+        "-DCMAKE_BUILD_TYPE=Release",
+    ]
+    if env.get("CMAKE_CXX_COMPILER_LAUNCHER"):
+        cfg_cmd.append("-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded")
+    subprocess.run(cfg_cmd, env=env, check=True)
+    subprocess.run(
+        [
+            cmake,
+            "--build",
+            str(build_dir),
+            "--config",
+            "Release",
+            "--target",
+            "openlbm",
+            "--parallel",
+        ],
+        env=env,
+        check=True,
+    )
+    candidates = [build_dir / "Release" / "openlbm.dll", build_dir / "openlbm.dll"]
+    built_dll = next((p for p in candidates if p.is_file()), None)
+    assert built_dll is not None, f"Missing built openlbm.dll in {candidates}"
+
+    audit_mod = _load_windows_pe_audit_module()
+    summary = audit_mod.audit_pe_x86_64_isa_isolation(
+        built_dll.read_bytes(), require_exact_c_exports=False
+    )
+    assert summary["avx2_section"] == ".lbmavx2"
+    assert summary["non_avx2_leaks"] == 0
+    assert summary["avx2_ymm_instructions"] > 0
+    assert summary["avx2_fma_instructions"] > 0

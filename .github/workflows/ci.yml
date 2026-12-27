@@ -95,6 +95,11 @@ jobs:
           CMAKE_ARGS: -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
         run: bash .github/scripts/run_with_sccache.sh python -m pip install -e ".[dev,xarray,grib]"
 
+      - name: Install Windows PE proof validator
+        if: runner.os == 'Windows'
+        run: >-
+          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26 capstone==5.0.9
+
       - name: Verify CLI and package availability
         shell: bash
         run: |
@@ -233,7 +238,7 @@ jobs:
       - name: Install Windows PE proof validator
         if: runner.os == 'Windows'
         run: >-
-          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26
+          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26 capstone==5.0.9
 
       - name: Smoke-test cibuildwheel artifact in clean virtual environment outside repository
         shell: bash

@@ -1,4 +1,5 @@
 #include "openlbm/operator.hpp"
+#include "baseline_isa_guard.hpp"
 #include "krylov_workspace.hpp"
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"

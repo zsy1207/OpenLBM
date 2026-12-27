@@ -3,6 +3,7 @@
 #endif
 
 #include "zonal_preconditioner_kernels.hpp"
+#include "baseline_isa_guard.hpp"
 
 #include <algorithm>
 #include <cmath>

@@ -428,7 +428,7 @@ jobs:
       - name: Install Windows PE proof validator
         if: runner.os == 'Windows'
         run: >-
-          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26
+          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26 capstone==5.0.9
 
       - name: Smoke-test built wheel in clean virtual environment outside repository
         shell: bash
@@ -526,7 +526,7 @@ jobs:
       - name: Install Windows PE proof validator
         if: runner.os == 'Windows'
         run: >-
-          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26
+          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26 capstone==5.0.9
 
       - name: Verify exact wheel clean install, default I/O and loaded runtime
         shell: bash
@@ -601,7 +601,7 @@ jobs:
 
       - name: Install Windows PE proof validator
         run: >-
-          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26
+          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26 capstone==5.0.9
 
       - name: Verify exact Windows wheel archive and unmodified runtime proof
         env:

@@ -24,7 +24,12 @@ import zipfile
 from pathlib import Path
 
 import pefile
-from verify_windows_wheel_runtime import RUNTIME_MODE, actual_c_exports, parse_pe_evidence
+from verify_windows_wheel_runtime import (
+    RUNTIME_MODE,
+    actual_c_exports,
+    audit_pe_x86_64_isa_isolation,
+    parse_pe_evidence,
+)
 
 ALLOWED = {"vcomp140.dll"}
 NATIVE = "openlbm/openlbm.dll"
@@ -204,6 +209,7 @@ def repair(wheel, dest):
             "native Windows wheel must import only dynamic OpenMP, not a dynamic CRT",
         )
         exports = actual_c_exports(native)
+        isa_isolation = audit_pe_x86_64_isa_isolation(native)
     omp, sources, info, compilers = discover_redist(linker)
     omp_iat, omp_version = parse_pe_evidence(
         sources["vcomp140.dll"].read_bytes(), native=False, expected_name="vcomp140.dll"
@@ -289,6 +295,7 @@ def repair(wheel, dest):
         "notice_sha256": notice_sha,
         "redist": info,
         "iat": iat,
+        "isa_isolation": isa_isolation,
         "vendored_redist_bytes": "exact unmodified",
     }
     print(json.dumps(result, indent=2))
