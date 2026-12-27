@@ -728,6 +728,116 @@ void test_float_basis_tile_kernel_parity() {
         }
     }
 }
+
+void test_imex_schur_kernel_parity() {
+    using namespace openlbm;
+    using openlbm::detail::set_force_baseline_for_testing;
+
+    struct ImexCase {
+        int truncation;
+        int nlev;
+        VerticalScheme scheme;
+    };
+    // Cover single partial tile (T10: 2n+1 <= 21 < 64) and multi-tile batching
+    // (T42: 2n+1 = 85 > 64, exercising has_m0==true with B=63 and tail tiles B < 64)
+    // across both SimmonsBurridge and ArakawaSuarez vertical schemes.
+    const ImexCase cases[] = {
+        {10, 5, VerticalScheme::SimmonsBurridge},
+        {10, 5, VerticalScheme::ArakawaSuarez},
+        {42, 10, VerticalScheme::SimmonsBurridge},
+        {42, 10, VerticalScheme::ArakawaSuarez},
+    };
+
+    for (const ImexCase& c : cases) {
+        Config cfg = Config::make_default(c.truncation, c.nlev);
+        cfg.pi_damping = 1.0 / (1.5 * 86400.0);
+        for (int k = 0; k < c.nlev; ++k) {
+            cfg.rayleigh_vor[static_cast<std::size_t>(k)] = 1.0 / ((4.0 + 0.7 * k) * 86400.0);
+            cfg.rayleigh_div[static_cast<std::size_t>(k)] = 1.0 / ((5.0 + 0.9 * k) * 86400.0);
+            cfg.newtonian_T[static_cast<std::size_t>(k)] = 1.0 / ((2.5 + 0.6 * k) * 86400.0);
+        }
+
+        Grid grid =
+            Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(), cfg.radius,
+                         cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref, nullptr, c.scheme);
+        SpectralTransform spec(grid);
+        BasicState bs;
+        bs.allocate(grid);
+        bs.is_rest = true;
+        bs.T0 = default_temperature_profile(grid.sigma);
+        bs.ps0 = grid.p_ref;
+
+        LinearOperator op(grid, spec, cfg);
+        op.set_basic_state(bs);
+
+        const std::size_t N = static_cast<std::size_t>(grid.state_size);
+        const std::size_t K = static_cast<std::size_t>(grid.nlev);
+        const std::size_t nm = static_cast<std::size_t>(grid.nmodes);
+
+        std::vector<double> rhs(N, 0.0);
+        for (std::size_t k = 0; k < K; ++k) {
+            for (std::size_t m = 0; m < nm; ++m) {
+                const std::size_t iv = k * nm + m;
+                const std::size_t id = (K + k) * nm + m;
+                const std::size_t it = (2 * K + k) * nm + m;
+                rhs[iv] = 1e-6 * std::sin(0.013 * static_cast<double>(iv + 1));
+                rhs[id] = 1e-6 * std::sin(0.017 * static_cast<double>(id + 1));
+                rhs[it] = 1.0 * std::sin(0.019 * static_cast<double>(it + 1));
+            }
+        }
+        for (std::size_t m = 0; m < nm; ++m) {
+            const std::size_t ip = 3 * K * nm + m;
+            rhs[ip] = 1e-3 * std::sin(0.023 * static_cast<double>(ip + 1));
+        }
+
+        // Standard positive alpha (Schur path) plus near-pole negative alphas that trigger
+        // the pivoted (2K+1)x(2K+1) fallback for both newtonian_T and pi_damping poles.
+        const double alpha_T_pole = -1.0 / (cfg.newtonian_T[1] + op.hdiff_rate()[2]);
+        const double alpha_pi_pole = -1.0 / cfg.pi_damping;
+        const double alphas[] = {
+            900.0,
+            alpha_T_pole * (1.0 + 1e-8),
+            alpha_pi_pole,
+        };
+
+        for (const double alpha : alphas) {
+            // The decoupled n == 0 pi mode has an exact zero pivot at alpha_pi_pole;
+            // zero it there so the system is consistent across all tested modes.
+            std::vector<double> rhs_case = rhs;
+            if (alpha == alpha_pi_pole) {
+                rhs_case[3 * K * nm] = 0.0;
+            }
+
+            std::vector<double> x_def(N, 0.0);
+            std::vector<double> x_def_inplace = rhs_case;
+            op.solve_imex_step(alpha, rhs_case.data(), x_def.data());
+            op.solve_imex_step(alpha, x_def_inplace.data(), x_def_inplace.data());
+
+            set_force_baseline_for_testing(true);
+            std::vector<double> x_base(N, 0.0);
+            std::vector<double> x_base_inplace = rhs_case;
+            op.solve_imex_step(alpha, rhs_case.data(), x_base.data());
+            op.solve_imex_step(alpha, x_base_inplace.data(), x_base_inplace.data());
+            set_force_baseline_for_testing(false);
+
+            // Verify tight AVX2 vs baseline parity and in-place aliasing parity.
+            CHECK(rel_l2_diff(x_def, x_base) < 1e-12);
+            CHECK(rel_l2_diff(x_def_inplace, x_def) < 1e-14);
+            CHECK(rel_l2_diff(x_base_inplace, x_base) < 1e-14);
+            CHECK(rel_l2_diff(x_def_inplace, x_base_inplace) < 1e-12);
+
+            // Verify linear residual ||(I - alpha * L0) x - rhs|| / ||rhs||.
+            std::vector<double> L0x(N, 0.0);
+            op.apply_linear_gw(x_def.data(), L0x.data());
+            std::vector<double> lhs(N, 0.0);
+            for (std::size_t i = 0; i < N; ++i) {
+                lhs[i] = x_def[i] - alpha * L0x[i];
+            }
+            const double res_tol = (alpha > 0.0) ? 1e-13 : 1e-11;
+            CHECK(rel_l2_diff(lhs, rhs_case) < res_tol);
+        }
+    }
+}
 #endif
 
 void test_legendre_analysis_level_slices() {
@@ -1032,6 +1142,7 @@ int main() {
 
     test_gcrodr_restart_tile_kernel_parity();
     test_float_basis_tile_kernel_parity();
+    test_imex_schur_kernel_parity();
 
     // Exercise the opted-in AVX2+FMA horizontal-reduction analysis panels and verify
     // parity against both the default path and forced SSE2 baseline.

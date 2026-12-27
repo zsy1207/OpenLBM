@@ -24,29 +24,66 @@ from typing import Any, BinaryIO
 
 import numpy as np
 
-cftime: Any
-try:
-    import cftime as _cftime
-except ImportError:  # pragma: no cover
-    cftime = None
-else:
-    cftime = _cftime
 
-netCDF4: Any
-try:
-    import netCDF4 as _netCDF4
-except ImportError:  # pragma: no cover
-    netCDF4 = None
-else:
-    netCDF4 = _netCDF4
+def _import_netcdf4() -> Any:
+    """Import and return the ``netCDF4`` package, respecting module-level overrides."""
+    err_msg = "netCDF4 is required for NetCDF I/O; install it with `python -m pip install netCDF4`."
+    if "netCDF4" in globals():
+        mod = globals()["netCDF4"]
+        if mod is None:
+            raise ImportError(err_msg)
+        return mod
+    try:
+        mod = importlib.import_module("netCDF4")
+    except ImportError as exc:
+        raise ImportError(err_msg) from exc
+    globals()["netCDF4"] = mod
+    return mod
 
-xr: Any
-try:
-    import xarray as _xr
-except ImportError:  # pragma: no cover
-    xr = None
-else:
-    xr = _xr
+
+def _import_xarray(context: str = "to_xarray()") -> Any:
+    """Import and return the ``xarray`` package, respecting module-level overrides."""
+    err_msg = (
+        f"xarray is required for {context}; install it with "
+        "`python -m pip install 'openlbm[xarray]'` or `python -m pip install xarray`."
+    )
+    if "xr" in globals():
+        mod = globals()["xr"]
+        if mod is None:
+            raise ImportError(err_msg)
+        return mod
+    try:
+        mod = importlib.import_module("xarray")
+    except ImportError as exc:
+        raise ImportError(err_msg) from exc
+    globals()["xr"] = mod
+    return mod
+
+
+def _get_optional_module(attr_name: str, module_name: str) -> Any:
+    """Lazily import an optional dependency, returning ``None`` if unavailable or disabled."""
+    if attr_name in globals():
+        return globals()[attr_name]
+    try:
+        mod = importlib.import_module(module_name)
+    except ImportError:
+        return None
+    globals()[attr_name] = mod
+    return mod
+
+
+def _loaded_xarray() -> Any:
+    """Return the already-loaded ``xarray`` module without triggering an import."""
+    if "xr" in globals():
+        return globals()["xr"]
+    return sys.modules.get("xarray")
+
+
+def _loaded_netcdf4() -> Any:
+    """Return the already-loaded ``netCDF4`` module without triggering an import."""
+    if "netCDF4" in globals():
+        return globals()["netCDF4"]
+    return sys.modules.get("netCDF4")
 
 
 # Default resource limits to prevent OOM DoS from untrusted NetCDF4/GRIB2 files
@@ -83,8 +120,38 @@ _MISSING: Any = object()
 
 
 def _is_xarray_object(obj: Any) -> bool:
-    """Return True if ``obj`` is an xarray DataArray, Variable, or Dataset."""
-    return xr is not None and isinstance(obj, (xr.DataArray, xr.Variable, xr.Dataset))
+    """Return True if ``obj`` is an xarray DataArray, Variable, or Dataset (no import)."""
+    xr_mod = _loaded_xarray()
+    if xr_mod is None:
+        return False
+    xr_types = tuple(
+        cls
+        for cls in (
+            getattr(xr_mod, "DataArray", None),
+            getattr(xr_mod, "Variable", None),
+            getattr(xr_mod, "Dataset", None),
+        )
+        if isinstance(cls, type)
+    )
+    return bool(xr_types) and isinstance(obj, xr_types)
+
+
+def _is_xarray_variable(obj: Any) -> bool:
+    """Return True if ``obj`` is an ``xarray.Variable`` without importing xarray."""
+    xr_mod = _loaded_xarray()
+    if xr_mod is None:
+        return False
+    var_cls = getattr(xr_mod, "Variable", None)
+    return isinstance(var_cls, type) and isinstance(obj, var_cls)
+
+
+def _is_netcdf4_variable(obj: Any) -> bool:
+    """Return True if ``obj`` is a ``netCDF4.Variable`` without importing netCDF4."""
+    nc_mod = _loaded_netcdf4()
+    if nc_mod is None:
+        return False
+    var_cls = getattr(nc_mod, "Variable", None)
+    return isinstance(var_cls, type) and isinstance(obj, var_cls)
 
 
 def _is_scipy_netcdf_variable(obj: Any) -> bool:
@@ -140,7 +207,7 @@ def _extract_backend_datatype(obj: Any, *, name: str | None = None) -> Any:
     """
     label = f"Variable '{name}'" if name is not None else "Variable"
 
-    if netCDF4 is not None and isinstance(obj, netCDF4.Variable):
+    if _is_netcdf4_variable(obj):
         return obj.datatype
 
     if _is_scipy_netcdf_variable(obj):
@@ -156,7 +223,7 @@ def _extract_backend_datatype(obj: Any, *, name: str | None = None) -> Any:
     # var.dtype (e.g. int32) for VLType variables rather than var.datatype.
     # Unwrap lazy array adapters without indexing to inspect the real backend
     # variable's schema.
-    if xr is not None and isinstance(obj, xr.Variable):
+    if _is_xarray_variable(obj):
         variable: Any = obj
     else:
         variable = _get_static_attr(obj, "variable")
@@ -171,7 +238,7 @@ def _extract_backend_datatype(obj: Any, *, name: str | None = None) -> Any:
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
 
-        if netCDF4 is not None and isinstance(cur, netCDF4.Variable):
+        if _is_netcdf4_variable(cur):
             return cur.datatype
 
         if _is_scipy_netcdf_variable(cur):
@@ -204,7 +271,7 @@ def _extract_backend_datatype(obj: Any, *, name: str | None = None) -> Any:
                     f"{label} failed backend schema inspection via {type(cur).__name__}: {exc}"
                 ) from exc
 
-            if netCDF4 is not None and isinstance(backend_var, netCDF4.Variable):
+            if _is_netcdf4_variable(backend_var):
                 return backend_var.datatype
 
             if _is_scipy_netcdf_variable(backend_var):
@@ -251,19 +318,20 @@ def _resolve_numeric_np_dtype(dtype_candidate: Any, *, name: str) -> np.dtype[An
             f"Variable '{name}' has unsupported non-numeric variable-length string dtype {str!r}"
         )
 
-    if netCDF4 is not None:
-        vl_type = getattr(netCDF4, "VLType", None)
+    nc_mod = _loaded_netcdf4()
+    if nc_mod is not None:
+        vl_type = getattr(nc_mod, "VLType", None)
         if vl_type is not None and isinstance(dtype_candidate, vl_type):
             raise ValueError(
                 f"Variable '{name}' has unsupported variable-length NetCDF4 datatype "
                 f"{dtype_candidate!r}"
             )
-        compound_type = getattr(netCDF4, "CompoundType", None)
+        compound_type = getattr(nc_mod, "CompoundType", None)
         if compound_type is not None and isinstance(dtype_candidate, compound_type):
             raise ValueError(
                 f"Variable '{name}' has unsupported compound NetCDF4 datatype {dtype_candidate!r}"
             )
-        enum_type = getattr(netCDF4, "EnumType", None)
+        enum_type = getattr(nc_mod, "EnumType", None)
         if enum_type is not None and isinstance(dtype_candidate, enum_type):
             dtype_candidate = getattr(dtype_candidate, "dtype", None)
 
@@ -1571,6 +1639,130 @@ def _detect_cf_vertical_coord_type(coord_attrs: Mapping[str, Any] | None) -> str
     return None
 
 
+_ISOBARIC_DIM_NAMES: frozenset[str] = frozenset(
+    {
+        "plev",
+        "pressure",
+        "pressure_level",
+        "isobaric",
+        "isobaricinhpa",
+        "isobaricinpa",
+    }
+)
+
+_HYBRID_DIM_NAMES: frozenset[str] = frozenset(
+    {
+        "hybrid",
+        "model_level",
+        "eta",
+        "nhym",
+    }
+)
+
+_RECOGNIZED_VERTICAL_DIM_NAMES: frozenset[str] = frozenset(
+    {
+        *_COORD_ALIASES["sigma"],
+        "levels",
+        *_ISOBARIC_DIM_NAMES,
+        *_HYBRID_DIM_NAMES,
+        "mid_levels",
+        "altitude",
+        "height",
+        "depth",
+    }
+)
+
+_CF_VERTICAL_STANDARD_NAMES: frozenset[str] = frozenset(
+    {
+        "atmosphere_sigma_coordinate",
+        "atmosphere_hybrid_sigma_pressure_coordinate",
+        "atmosphere_hybrid_height_coordinate",
+        "atmosphere_ln_pressure_coordinate",
+        "atmosphere_sleve_coordinate",
+        "air_pressure",
+        "pressure",
+        "altitude",
+        "height",
+        "geopotential_height",
+        "height_above_mean_sea_level",
+        "height_above_geopotential_datum",
+        "depth",
+        "air_potential_temperature",
+        "model_level_number",
+    }
+)
+
+_NON_VERTICAL_STANDARD_NAMES: frozenset[str] = frozenset(
+    {
+        "realization",
+        "time",
+        "forecast_reference_time",
+        "forecast_period",
+        "latitude",
+        "grid_latitude",
+        "longitude",
+        "grid_longitude",
+    }
+)
+
+
+def _classify_netcdf_vertical_dim(
+    dim_name: str,
+    coord_attrs: Mapping[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Return ``(is_vertical, vertical_coord_type)`` for an explicit vertical dim/coord."""
+    attrs = coord_attrs or {}
+    if _is_time_coord_attrs(attrs):
+        return False, None
+    axis = (_decode_str_attr(attrs.get("axis")) or "").strip().upper()
+    if axis in ("X", "Y", "T"):
+        return False, None
+    std = (_decode_str_attr(attrs.get("standard_name")) or "").strip().lower()
+    if std in _NON_VERTICAL_STANDARD_NAMES:
+        return False, None
+
+    positive = (_decode_str_attr(attrs.get("positive")) or "").strip().lower()
+    raw_units = _decode_str_attr(attrs.get("units"))
+    is_pressure_unit = raw_units is not None and _normalize_unit(raw_units) in _PRESSURE_UNITS
+    has_formula_terms = bool(_decode_str_attr(attrs.get("formula_terms")))
+    is_hybrid_std = "hybrid" in std and any(
+        tok in std for tok in ("coordinate", "sigma", "pressure", "height")
+    )
+    is_cf_vertical = (
+        axis == "Z"
+        or positive in ("up", "down")
+        or is_pressure_unit
+        or has_formula_terms
+        or std in _CF_VERTICAL_STANDARD_NAMES
+        or is_hybrid_std
+    )
+    dim_key = dim_name.lower()
+    if is_cf_vertical:
+        if std == "atmosphere_sigma_coordinate":
+            return True, "sigma"
+        cf_vtype = _detect_cf_vertical_coord_type(attrs)
+        if cf_vtype is not None:
+            return True, cf_vtype
+        if dim_key in _ISOBARIC_DIM_NAMES:
+            return True, "isobaric"
+        if dim_key in _HYBRID_DIM_NAMES:
+            return True, "hybrid"
+        if dim_name in _COORD_ALIASES["sigma"]:
+            return True, "sigma"
+        return True, None
+
+    if dim_key in _RECOGNIZED_VERTICAL_DIM_NAMES:
+        if dim_key in _ISOBARIC_DIM_NAMES:
+            return True, "isobaric"
+        if dim_key in _HYBRID_DIM_NAMES:
+            return True, "hybrid"
+        if dim_name in _COORD_ALIASES["sigma"] and coord_attrs is not None:
+            return True, "sigma"
+        return True, None
+
+    return False, None
+
+
 def is_grib_path(path: str | Path) -> bool:
     """Return True if ``path`` has a recognized GRIB file extension."""
     return Path(path).suffix.lower() in GRIB_SUFFIXES
@@ -1743,10 +1935,12 @@ def _cf_num2date_stdlib(values: Any, units: str, *, calendar: str) -> np.ndarray
 
 def _cf_num2date(values: Any, units: str, *, calendar: str = "standard") -> np.ndarray:
     """Convert numeric CF reference times using ``cftime``, ``netCDF4``, or stdlib ``datetime``."""
-    if cftime is not None:
-        return np.atleast_1d(cftime.num2date(values, units, calendar=calendar))
-    if netCDF4 is not None:
-        return np.atleast_1d(netCDF4.num2date(values, units, calendar=calendar))
+    cftime_mod = _get_optional_module("cftime", "cftime")
+    if cftime_mod is not None:
+        return np.atleast_1d(cftime_mod.num2date(values, units, calendar=calendar))
+    nc_mod = _get_optional_module("netCDF4", "netCDF4")
+    if nc_mod is not None:
+        return np.atleast_1d(nc_mod.num2date(values, units, calendar=calendar))
     return _cf_num2date_stdlib(values, units, calendar=calendar)
 
 
@@ -2966,8 +3160,7 @@ def write_netcdf(
         ``("sigma", "lat", "lon")`` for a static 3D field alongside time-varying
         fields in the same dataset).
     """
-    if netCDF4 is None:
-        raise ImportError("netCDF4 is required for NetCDF I/O")
+    nc = _import_netcdf4()
 
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2986,7 +3179,7 @@ def write_netcdf(
     )
 
     with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
-        with netCDF4.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
+        with nc.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
             ds.setncattr("Conventions", "CF-1.8")
             ds.setncattr("source", "OpenLBM")
             if attrs:
@@ -3520,9 +3713,8 @@ def _nc_attrs(var: Any) -> dict[str, Any]:
 @contextmanager
 def _open_netcdf_dataset(path: str | Path) -> Iterator[Any]:
     """Open a NetCDF4 file for reading using ``openlbm.io.netCDF4.Dataset``."""
-    if netCDF4 is None:
-        raise ImportError("netCDF4 is required for NetCDF I/O")
-    with netCDF4.Dataset(str(Path(path)), "r") as ds:
+    nc = _import_netcdf4()
+    with nc.Dataset(str(Path(path)), "r") as ds:
         yield ds
 
 
@@ -3844,6 +4036,12 @@ def _inspect_netcdf_metadata(path: str | Path) -> dict[str, Any]:
         if coord_dims.get("sigma"):
             sigma_dim_names.add(coord_dims["sigma"])
 
+        used_by_multidim: set[str] = set()
+        for var in ds.variables.values():
+            vdims = tuple(str(d) for d in getattr(var, "dimensions", ()))
+            if len(vdims) >= 2:
+                used_by_multidim.update(vdims)
+
         variables: dict[str, dict[str, Any]] = {}
         for name, var in ds.variables.items():
             if name in _ALL_COORD_NAMES or name in _DAMPING_PROFILE_NAME_SET:
@@ -3851,7 +4049,15 @@ def _inspect_netcdf_metadata(path: str | Path) -> dict[str, Any]:
             v_attrs = _nc_attrs(var)
             dims = tuple(str(d) for d in getattr(var, "dimensions", ()))
             if len(dims) == 1 and (
-                (name == dims[0] and _is_time_dim(name, time_dims)) or _is_time_coord_attrs(v_attrs)
+                (name == dims[0] and _is_time_dim(name, time_dims))
+                or _is_time_coord_attrs(v_attrs)
+                or (
+                    name == dims[0]
+                    and (
+                        dims[0] in used_by_multidim
+                        or _classify_netcdf_vertical_dim(name, v_attrs)[0]
+                    )
+                )
             ):
                 continue
             shape = tuple(int(d) for d in getattr(var, "shape", ()))
@@ -3932,36 +4138,75 @@ def _inspect_netcdf_metadata(path: str | Path) -> dict[str, Any]:
 
         nlev: int | None = None
         vdim_name: str | None = None
+        vvar: Any | None = None
+        detected_vtype: str | None = None
         sigma_name = chosen_coords.get("sigma")
         sigma_var = ds.variables.get(sigma_name) if sigma_name is not None else None
-        if sigma_var is not None and len(getattr(sigma_var, "shape", ())) == 1:
-            nlev = int(sigma_var.shape[0])
-            vdim_name = sigma_name
+        if (
+            sigma_name is not None
+            and sigma_var is not None
+            and len(getattr(sigma_var, "shape", ())) == 1
+        ):
+            is_vert, vtype = _classify_netcdf_vertical_dim(sigma_name, _nc_attrs(sigma_var))
+            if is_vert:
+                nlev = int(sigma_var.shape[0])
+                vdim_name = (
+                    str(sigma_var.dimensions[0])
+                    if getattr(sigma_var, "dimensions", ())
+                    else sigma_name
+                )
+                vvar = sigma_var
+                detected_vtype = vtype
+
         if nlev is None:
-            for d in _COORD_ALIASES["sigma"]:
-                nlev = _dim_len(d)
-                if nlev is not None:
-                    vdim_name = d
+            non_horiz_time_coords: list[tuple[str, Any]] = []
+            for cname, cvar in ds.variables.items():
+                cdims = tuple(str(d) for d in getattr(cvar, "dimensions", ()))
+                if len(cdims) != 1 or cdims[0] != cname:
+                    continue
+                if (
+                    cname in lat_dim_names
+                    or cname in lon_dim_names
+                    or _is_time_dim(cname, time_dims)
+                ):
+                    continue
+                non_horiz_time_coords.append((cname, cvar))
+            non_horiz_time_coords.sort(key=lambda item: (item[0] not in used_by_multidim,))
+            for cname, cvar in non_horiz_time_coords:
+                is_vert, vtype = _classify_netcdf_vertical_dim(cname, _nc_attrs(cvar))
+                if is_vert:
+                    nlev = int(cvar.shape[0])
+                    vdim_name = cname
+                    vvar = cvar
+                    detected_vtype = vtype
                     break
+
         if nlev is None:
-            for vmeta in variables.values():
-                non_time = [
-                    (d, s)
-                    for d, s in zip(vmeta["dims"], vmeta["shape"], strict=False)
-                    if not _is_time_dim(d, time_dims)
-                ]
-                if len(non_time) == 3:
-                    vert_candidates = [
-                        (d, s)
-                        for d, s in non_time
-                        if d not in lat_dim_names and d not in lon_dim_names
-                    ]
-                    chosen_vdim, chosen_vsize = (
-                        vert_candidates[0] if vert_candidates else non_time[0]
-                    )
-                    vdim_name = chosen_vdim
-                    nlev = int(chosen_vsize)
-                    break
+            candidate_dims: list[str] = [d for d in _COORD_ALIASES["sigma"] if d in ds.dimensions]
+            for d in ds.dimensions:
+                d_str = str(d)
+                if d_str not in candidate_dims:
+                    candidate_dims.append(d_str)
+            candidate_dims.sort(
+                key=lambda d: (
+                    d not in _COORD_ALIASES["sigma"],
+                    d not in used_by_multidim,
+                )
+            )
+            for d in candidate_dims:
+                if d in lat_dim_names or d in lon_dim_names or _is_time_dim(d, time_dims):
+                    continue
+                d_var = ds.variables.get(d)
+                d_attrs = _nc_attrs(d_var) if d_var is not None else None
+                is_vert, vtype = _classify_netcdf_vertical_dim(d, d_attrs)
+                if is_vert:
+                    d_len = _dim_len(d)
+                    if d_len is not None:
+                        nlev = d_len
+                        vdim_name = d
+                        vvar = d_var
+                        detected_vtype = vtype
+                        break
 
         if nlat is None or nlon is None:
             for vmeta in variables.values():
@@ -3977,33 +4222,37 @@ def _inspect_netcdf_metadata(path: str | Path) -> dict[str, Any]:
                         nlon = non_time_sizes[-1]
                     break
 
-        sigma_coord_vtype = (
-            _detect_cf_vertical_coord_type(_nc_attrs(sigma_var)) if sigma_var is not None else None
-        )
+        known_dims: set[str] = set(lat_dim_names) | set(lon_dim_names) | set(time_dims)
+        if vdim_name is not None:
+            known_dims.add(vdim_name)
+        if vvar is not None:
+            known_dims.update(str(d) for d in getattr(vvar, "dimensions", ()))
+        extra_dims: dict[str, int] = {}
+        for vmeta in variables.values():
+            for d, s in zip(vmeta["dims"], vmeta["shape"], strict=False):
+                if d not in known_dims and d not in extra_dims:
+                    extra_dims[d] = int(s)
+
         raw_vtype = _decode_str_attr(attrs.get("vertical_coord_type"))
         vertical_coord_type: str | None
         if raw_vtype is not None:
             vertical_coord_type = raw_vtype
-        elif sigma_coord_vtype is not None:
-            vertical_coord_type = sigma_coord_vtype
-        elif sigma_var is not None:
-            vertical_coord_type = "sigma"
-        elif vdim_name is not None and vdim_name in ds.variables:
-            vertical_coord_type = _detect_cf_vertical_coord_type(_nc_attrs(ds.variables[vdim_name]))
+        elif nlev is not None:
+            vertical_coord_type = detected_vtype
         else:
             vertical_coord_type = None
 
         sigma_range: list[float] | None = None
         if (
-            sigma_var is not None
-            and sigma_coord_vtype is None
+            vvar is not None
+            and detected_vtype == "sigma"
             and (vertical_coord_type is None or vertical_coord_type == "sigma")
-            and len(getattr(sigma_var, "shape", ())) == 1
-            and int(sigma_var.shape[0]) > 0
-            and int(sigma_var.shape[0]) * 8 <= DEFAULT_MAX_IO_BYTES
-            and _has_numeric_dtype(sigma_var)
+            and len(getattr(vvar, "shape", ())) == 1
+            and int(vvar.shape[0]) > 0
+            and int(vvar.shape[0]) * 8 <= DEFAULT_MAX_IO_BYTES
+            and _has_numeric_dtype(vvar)
         ):
-            sigma_vals = _unmask_float64(sigma_var[:])
+            sigma_vals = _unmask_float64(vvar[:])
             sigma_range = [float(np.min(sigma_vals)), float(np.max(sigma_vals))]
 
         active_damping = sorted(p for p in DAMPING_PROFILE_NAMES if p in ds.variables)
@@ -4014,6 +4263,7 @@ def _inspect_netcdf_metadata(path: str | Path) -> dict[str, Any]:
             "nlon": nlon,
             "nlev": nlev,
             "ntime": ntime,
+            "extra_dims": extra_dims,
             "sigma_range": sigma_range,
             "has_sigma_half": "sigma_half" in ds.variables,
             "vertical_coord_type": vertical_coord_type,
@@ -4102,8 +4352,7 @@ def to_xarray(
     var_dims : Mapping[str, Sequence[str]], optional
         Explicit canonical CF-1.8 dimension tuples per variable.
     """
-    if xr is None:
-        raise ImportError("xarray is required for to_xarray()")
+    xr_mod = _import_xarray("to_xarray()")
 
     coord_entries, dp_arrays, has_time = _prepare_dataset_write(
         fields,
@@ -4134,7 +4383,7 @@ def to_xarray(
     ds_attrs = {"Conventions": "CF-1.8", "source": "OpenLBM"}
     if attrs:
         ds_attrs.update(attrs)
-    return xr.Dataset(data_vars=data_vars, coords=coords, attrs=ds_attrs)
+    return xr_mod.Dataset(data_vars=data_vars, coords=coords, attrs=ds_attrs)
 
 
 def from_xarray(
@@ -4556,8 +4805,8 @@ def _import_eccodes() -> Any:
     except (ImportError, RuntimeError, OSError) as exc:
         raise ImportError(
             "GRIB2 I/O requires the 'eccodes' Python package and its native ecCodes "
-            "library. From the OpenLBM source checkout, run `python -m pip install -e '.[grib]'` "
-            "or install ecCodes separately with `python -m pip install eccodes`."
+            "library; install it with `python -m pip install 'openlbm[grib]'` "
+            "or `python -m pip install eccodes`."
         ) from exc
 
 
@@ -5683,9 +5932,24 @@ def _inspect_grib_metadata(
         "nlon": nlon,
         "nlev": nlev,
         "ntime": None,
+        "extra_dims": {},
         "sigma_range": sigma_range,
         "has_sigma_half": False,
         "vertical_coord_type": vertical_coord_type,
         "damping_profiles": [],
         "variables": variables,
     }
+
+
+_LAZY_OPTIONAL_MODULES: dict[str, str] = {
+    "netCDF4": "netCDF4",
+    "xr": "xarray",
+    "cftime": "cftime",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_OPTIONAL_MODULES.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return _get_optional_module(name, module_name)

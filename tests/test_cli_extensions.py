@@ -723,3 +723,128 @@ def test_cli_info_large_sparse_trajectory_without_materializing(tmp_path: Path) 
     assert payload["variables"]["ps"]["dims"] == ["time", "lat", "lon"]
     assert payload["variables"]["ps"]["shape"] == [ntime, nlat, nlon]
     assert payload["variables"]["ps"]["dtype"] == "float64"
+
+
+def test_cli_info_surface_ensemble_member_axis_not_vertical(tmp_path: Path) -> None:
+    """Surface-only ensemble (member, time, lat, lon) does not misclassify member as vertical."""
+    netCDF4 = pytest.importorskip("netCDF4")
+    cli = resolve_openlbm_cli()
+    env = _clean_env()
+
+    nc_path = tmp_path / "surface_ensemble.nc"
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("member", 5)
+        ds.createDimension("time", 3)
+        ds.createDimension("lat", 16)
+        ds.createDimension("lon", 32)
+
+        m_var = ds.createVariable("member", "i4", ("member",))
+        m_var.standard_name = "realization"
+        m_var[:] = np.arange(5, dtype=np.int32)
+
+        t_var = ds.createVariable("time", "f8", ("time",))
+        t_var.units = "seconds since 2000-01-01 00:00:00"
+        t_var[:] = [0.0, 3600.0, 7200.0]
+
+        lat_var = ds.createVariable("lat", "f8", ("lat",))
+        lat_var[:] = np.linspace(-80.0, 80.0, 16)
+
+        lon_var = ds.createVariable("lon", "f8", ("lon",))
+        lon_var[:] = np.linspace(0.0, 348.75, 32)
+
+        ps_var = ds.createVariable("ps", "f4", ("member", "time", "lat", "lon"))
+        ps_var.units = "hPa"
+        ps_var.standard_name = "surface_air_pressure"
+        ps_var[:] = np.full((5, 3, 16, 32), 1013.25, dtype=np.float32)
+
+    proc_json = subprocess.run(
+        [*cli, "info", str(nc_path), "--json"],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_json.returncode == 0, f"STDOUT:\n{proc_json.stdout}\nSTDERR:\n{proc_json.stderr}"
+    payload = json.loads(proc_json.stdout)
+    assert payload["format"] == "NetCDF4"
+    assert payload["grid"] == {"nlat": 16, "nlon": 32, "nlev": None, "ntime": 3}
+    assert payload["extra_dims"] == {"member": 5}
+    assert payload["vertical_coord_type"] is None
+    assert payload["sigma_range"] is None
+    assert payload["has_sigma_half"] is False
+    assert "member" not in payload["variables"]
+    ps_info = payload["variables"]["ps"]
+    assert ps_info["dims"] == ["member", "time", "lat", "lon"]
+    assert ps_info["shape"] == [5, 3, 16, 32]
+    assert ps_info["dtype"] == "float32"
+    assert ps_info["units"] == "hPa"
+    assert ps_info["requires_convert_units"] is True
+
+    proc_txt = subprocess.run(
+        [*cli, "info", str(nc_path)],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_txt.returncode == 0, f"STDOUT:\n{proc_txt.stdout}\nSTDERR:\n{proc_txt.stderr}"
+    assert "5 levels" not in proc_txt.stdout
+    assert "realization" not in proc_txt.stdout
+    assert "3 time steps" in proc_txt.stdout
+    assert "Extra dimensions: member=5 (unsupported by DryLBM)" in proc_txt.stdout
+    assert "Vertical: none (surface-only)" in proc_txt.stdout
+    assert "dims=(member, time, lat, lon)" in proc_txt.stdout
+
+    # Also confirm an explicit vertical coordinate (plev) alongside member is classified properly.
+    plev_ens_path = tmp_path / "isobaric_ensemble.nc"
+    with netCDF4.Dataset(str(plev_ens_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("member", 5)
+        ds.createDimension("time", 3)
+        ds.createDimension("plev", 4)
+        ds.createDimension("lat", 16)
+        ds.createDimension("lon", 32)
+
+        m_var = ds.createVariable("member", "i4", ("member",))
+        m_var.standard_name = "realization"
+        m_var[:] = np.arange(5, dtype=np.int32)
+
+        t_var = ds.createVariable("time", "f8", ("time",))
+        t_var.units = "seconds since 2000-01-01 00:00:00"
+        t_var[:] = [0.0, 3600.0, 7200.0]
+
+        p_var = ds.createVariable("plev", "f8", ("plev",))
+        p_var.units = "hPa"
+        p_var.standard_name = "air_pressure"
+        p_var.axis = "Z"
+        p_var[:] = [1000.0, 850.0, 500.0, 200.0]
+
+        lat_var = ds.createVariable("lat", "f8", ("lat",))
+        lat_var[:] = np.linspace(-80.0, 80.0, 16)
+
+        lon_var = ds.createVariable("lon", "f8", ("lon",))
+        lon_var[:] = np.linspace(0.0, 348.75, 32)
+
+        t3d = ds.createVariable("T", "f4", ("member", "time", "plev", "lat", "lon"))
+        t3d.units = "K"
+        t3d[:] = np.full((5, 3, 4, 16, 32), 250.0, dtype=np.float32)
+
+    proc_plev = subprocess.run(
+        [*cli, "info", str(plev_ens_path), "--json"],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_plev.returncode == 0, f"STDOUT:\n{proc_plev.stdout}\nSTDERR:\n{proc_plev.stderr}"
+    plev_payload = json.loads(proc_plev.stdout)
+    assert plev_payload["grid"] == {"nlat": 16, "nlon": 32, "nlev": 4, "ntime": 3}
+    assert plev_payload["extra_dims"] == {"member": 5}
+    assert plev_payload["vertical_coord_type"] == "isobaric"
+    assert plev_payload["sigma_range"] is None
+    assert "member" not in plev_payload["variables"]
+    assert "plev" not in plev_payload["variables"]
+    assert plev_payload["variables"]["T"]["dims"] == ["member", "time", "plev", "lat", "lon"]
+    assert plev_payload["variables"]["T"]["shape"] == [5, 3, 4, 16, 32]

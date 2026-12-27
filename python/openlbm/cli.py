@@ -600,6 +600,7 @@ def _inspect_file_metadata(path: Path) -> dict[str, Any]:
     has_sigma_half: bool = bool(meta["has_sigma_half"])
     active_damping: list[str] = list(meta["damping_profiles"])
     raw_vars: Mapping[str, Mapping[str, Any]] = meta["variables"]
+    extra_dims: dict[str, int] = {str(k): int(v) for k, v in (meta.get("extra_dims") or {}).items()}
 
     inferred_truncation: int | None = None
     saved_truncation: int | None = None
@@ -662,6 +663,7 @@ def _inspect_file_metadata(path: Path) -> dict[str, Any]:
             "nlev": nlev,
             "ntime": ntime,
         },
+        "extra_dims": extra_dims,
         "inferred_truncation": inferred_truncation,
         "saved_truncation": saved_truncation,
         "vertical_coord_type": vertical_coord_type,
@@ -692,6 +694,11 @@ def _format_file_info(info: Mapping[str, Any]) -> str:
         grid_parts.append(f"T{trunc} ({trunc_src})")
     if grid_parts:
         lines.append(f"Grid: {', '.join(grid_parts)}")
+
+    extra_dims: Mapping[str, int] = info.get("extra_dims") or {}
+    if extra_dims:
+        extra_str = ", ".join(f"{k}={v}" for k, v in extra_dims.items())
+        lines.append(f"Extra dimensions: {extra_str} (unsupported by DryLBM)")
 
     vcoord = info["vertical_coord_type"]
     if vcoord is None:
