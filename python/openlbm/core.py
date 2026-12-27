@@ -345,6 +345,7 @@ class OpenLBMLib:
         self.has_is_grid_quadratic: bool = False
         self.has_set_basic_state_grid_ex: bool = False
         self.has_set_basic_state_grid_checked: bool = False
+        self.has_staged_basic_state_grid_checked: bool = False
         self.has_truncate_basic_state: bool = False
         self.has_supports_solver_type: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
@@ -563,6 +564,28 @@ class OpenLBMLib:
             "openlbm_set_basic_state_grid_checked",
             [c_vp, c_dp, c_dp, c_dp, c_dp, c_d, c_i, c_dp, c_ip],
             c_i,
+        )
+
+        c_vpp = ctypes.POINTER(c_vp)
+        has_prepare_basic_state_grid_checked = self._bind_optional(
+            "openlbm_prepare_basic_state_grid_checked",
+            [c_vp, c_dp, c_dp, c_dp, c_dp, c_d, c_dp, c_ip, c_vpp],
+            c_i,
+        )
+        has_commit_prepared_basic_state = self._bind_optional(
+            "openlbm_commit_prepared_basic_state",
+            [c_vp, c_vp],
+            c_i,
+        )
+        has_free_prepared_basic_state = self._bind_optional(
+            "openlbm_free_prepared_basic_state",
+            [c_vp],
+            None,
+        )
+        self.has_staged_basic_state_grid_checked = (
+            has_prepare_basic_state_grid_checked
+            and has_commit_prepared_basic_state
+            and has_free_prepared_basic_state
         )
 
         lib.openlbm_get_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]
