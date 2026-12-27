@@ -37,20 +37,28 @@ reconfigure the model only after ending the trajectory.
 Basic-state snapshots are not full experiment configurations. Save
 `get_physical_config()`, actual damping-profile readback, full sigma
 interfaces/native axes, projection choice, source and binary hashes, and
-forcing/initial-data hashes separately; explicitly supply the same
-settings when reconstructing a model from NetCDF, xarray, or other file
-formats. NetCDF4/xarray basic-state exports persist supported grid and damping
-metadata, but no custom physical constants or TINTGR history. Exporting
-non-default constants warns for all three formats; no format is changed.
-Retain the six constants separately from other configuration keys, and
-pass them explicitly when reopening a saved basic state:
+forcing/initial-data hashes separately. NetCDF4 and xarray basic-state exports
+(`to_netcdf()` / `to_xarray()`) persist supported vertical-grid, damping, and
+custom `physical_constants` (`physical_constants_*`) metadata so
+`DryLBM.from_netcdf()` and `DryLBM.from_xarray()` restore them automatically
+(explicit keyword arguments still override persisted attributes), while runtime
+policies such as `transient_only` and TINTGR history are not persisted and must
+still be supplied explicitly. By contrast, GRIB2 exports (`to_grib()`) store
+only full-level `sigma` values and omit vertical-grid, damping/hyper-diffusion,
+and custom `physical_constants` metadata (emitting a `UserWarning` when
+non-default settings or custom constants are exported). When reopening a
+GRIB2 basic state—or overriding persisted NetCDF4/xarray metadata—retain the
+six constants separately from other configuration keys and pass them explicitly:
 
 ```python
 config = model.get_physical_config()
 constants = {name: config[name] for name in ("radius", "omega", "gravity", "r_gas", "cp", "p_ref")}
-# Use model.to_netcdf(...) to save the basic state; retain constants separately.
-# Supply physical_constants=constants, plus the desired transient policy,
-# when loading with DryLBM.from_netcdf(...).
+# NetCDF4/xarray exports persist custom physical_constants automatically:
+#   model.to_netcdf("basic_state.nc")
+#   DryLBM.from_netcdf("basic_state.nc", transient_only=True)
+# GRIB2 omits vertical-grid, damping, and custom physical_constants metadata;
+# supply physical_constants=constants (plus vertical/damping and transient policy)
+# explicitly when loading with DryLBM.from_grib(...).
 ```
 
 Retain the full run configuration and two-level checkpoint separately.

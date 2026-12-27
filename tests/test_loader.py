@@ -61,20 +61,20 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
 
     # Find all function declarations starting with a return type and openlbm_*
     all_decls = re.findall(
-        r"^[ \t]*(?:OPENLBM_(?:C_)?API[ \t]+)?(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*\b(openlbm_[a-z0-9_]+)\s*\(",
+        r"^[ \t]*(?:OPENLBM_(?:C_)?API[ \t]+)?(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*(?:\n[ \t]*)?\b(openlbm_[a-z0-9_]+)\s*\(",
         text,
         flags=re.MULTILINE,
     )
     annotated_decls = re.findall(
-        r"^[ \t]*OPENLBM_C_API[ \t]+(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*\b(openlbm_[a-z0-9_]+)\s*\(",
+        r"^[ \t]*OPENLBM_C_API[ \t]+(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*(?:\n[ \t]*)?\b(openlbm_[a-z0-9_]+)\s*\(",
         text,
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 54, (
-        f"Expected 54 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 57, (
+        f"Expected 57 C API declarations, found {len(all_decls)}: {all_decls}"
     )
-    assert len(set(all_decls)) == 54
+    assert len(set(all_decls)) == 57
     for expected_fn in (
         "openlbm_avx2_analysis_packed_enabled",
         "openlbm_avx2_analysis_panels_enabled",
@@ -90,6 +90,9 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
         "openlbm_set_basic_state_grid_checked",
+        "openlbm_prepare_basic_state_grid_checked",
+        "openlbm_commit_prepared_basic_state",
+        "openlbm_free_prepared_basic_state",
         "openlbm_truncate_basic_state",
         "openlbm_supports_solver_type",
         "openlbm_solve_steady_spec_ex",
@@ -1418,6 +1421,9 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
         "openlbm_get_vertical_grid",
         "openlbm_get_hdiff_momentum_mode",
         "openlbm_set_basic_state_grid_checked",
+        "openlbm_prepare_basic_state_grid_checked",
+        "openlbm_commit_prepared_basic_state",
+        "openlbm_free_prepared_basic_state",
         "openlbm_solve_steady_spec_ex",
         "openlbm_solve_steady_grid_ex",
         "openlbm_solve_steady_spec_with_norm",

@@ -134,6 +134,9 @@ if(_openlbm_enable_avx2_dispatch)
     )
     list(APPEND _openlbm_sources ${_openlbm_avx2_sources})
     if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        set_source_files_properties(${_openlbm_baseline_sources} PROPERTIES
+            COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma"
+        )
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2;/clang:-fno-lto"
         )

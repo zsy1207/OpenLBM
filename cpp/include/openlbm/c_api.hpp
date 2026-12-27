@@ -533,6 +533,63 @@ OPENLBM_C_API int openlbm_set_basic_state_grid_checked(OpenLBMHandle* handle, co
                                                        int abort_on_exceed, double* out_residuals,
                                                        int* out_exceeded);
 
+/**
+ * Opaque handle owning a validated, partially transformed grid-space basic state
+ * returned by openlbm_prepare_basic_state_grid_checked() when sub-truncation
+ * residuals exceed warn_threshold. Bound to the originating OpenLBMHandle*,
+ * which must remain alive until any openlbm_commit_prepared_basic_state() call
+ * completes. Must always be released with openlbm_free_prepared_basic_state()
+ * whether committed, failed, or uncommitted.
+ */
+typedef struct OpenLBMPreparedBasicState OpenLBMPreparedBasicState;
+
+/**
+ * Staged variant of openlbm_set_basic_state_grid_checked for warning-gated
+ * commits without repeating validation, copying, bs.pi, or uv_to_vordiv_3d.
+ * - warn_threshold: relative unweighted L2 residual threshold (e.g. 1e-6); must
+ *   be finite and >= 0.
+ * - out_residuals: optional length-4 buffer receiving [rel_u, rel_v, rel_T, rel_ps]
+ *   (NULL = ignore). Residuals for NULL input fields are reported as 0.0.
+ * - out_exceeded: optional output flag set to 1 if max residual > warn_threshold,
+ *   else 0 (NULL = ignore).
+ * - out_prepared: required output pointer (must not be NULL). Always initialized
+ *   to NULL. When max residual <= warn_threshold, commits immediately and leaves
+ *   *out_prepared == NULL. When max residual > warn_threshold, returns 0 without
+ *   mutating handle state and stores a staged handle in *out_prepared for a
+ *   subsequent openlbm_commit_prepared_basic_state() or
+ *   openlbm_free_prepared_basic_state() call.
+ */
+OPENLBM_C_API int
+openlbm_prepare_basic_state_grid_checked(OpenLBMHandle* handle, const double* u, const double* v,
+                                         const double* T, const double* ps, double warn_threshold,
+                                         double* out_residuals, int* out_exceeded,
+                                         OpenLBMPreparedBasicState** out_prepared);
+
+/**
+ * Finish diagnostics and commit a staged basic state produced by
+ * openlbm_prepare_basic_state_grid_checked() for the same live handle.
+ * - Lifetime: `handle` must be the same live OpenLBMHandle* that created
+ *   `prepared` (calling commit after openlbm_destroy(handle) is undefined
+ *   behavior).
+ * - Validation: NULL pointers or mismatched handles return -1 with an error
+ *   message on handle without mutating handle state or consuming `prepared`.
+ * - Single-use semantics: once a valid (handle, prepared) commit begins,
+ *   `prepared` is consumed even if finishing diagnostics or publishing to
+ *   `handle` fails (in which case `handle`'s previously committed basic state
+ *   and operator remain intact, and any subsequent commit attempt returns -1).
+ * - Ownership: caller always retains responsibility for freeing `prepared` via
+ *   openlbm_free_prepared_basic_state().
+ */
+OPENLBM_C_API int openlbm_commit_prepared_basic_state(OpenLBMHandle* handle,
+                                                      OpenLBMPreparedBasicState* prepared);
+
+/**
+ * Release a staged basic state handle (NULL is a no-op). Does not access the
+ * originating OpenLBMHandle* and may safely be called before or after
+ * openlbm_destroy(handle).
+ */
+OPENLBM_C_API void openlbm_free_prepared_basic_state(OpenLBMPreparedBasicState* prepared);
+
 /** Copy current basic state grid fields into caller buffers (any pointer may be NULL). */
 OPENLBM_C_API int openlbm_get_basic_state_grid(const OpenLBMHandle* handle, double* u, double* v,
                                                double* T, double* ps);
