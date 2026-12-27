@@ -3211,6 +3211,7 @@ class DryLBM:
         output_interval: int | None = None,
         include_initial: bool = True,
         progress: bool | Callable[[dict[str, Any]], None] = False,
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
     ) -> dict[str, Any]:
         """Integrate ``dx/dt = L(x) + f`` in time on the model grid.
 
@@ -3222,6 +3223,12 @@ class DryLBM:
         multi-step ``xarray.Dataset`` or in-memory trajectory dict, and pass
         ``initial_convert_units=True`` to convert recognized CF units on an
         ``xarray.Dataset`` ``initial_state`` to SI in memory.
+
+        When ``output_interval`` is set, the total byte size of the allocated
+        ``float64`` trajectory arrays is checked upfront against ``max_bytes``
+        (default :data:`~openlbm.io.DEFAULT_MAX_IO_BYTES`, 512 MiB; pass
+        ``None`` to disable the limit). Over-budget requests raise
+        :class:`ValueError` before any spectral conversion or array allocation.
 
         The global means of ``forcing_vor`` and ``forcing_div`` (and any
         ``initial_state`` ``vor``/``div``) are removed as in :meth:`solve_steady`.
@@ -3247,7 +3254,10 @@ class DryLBM:
         if not isinstance(initial_convert_units, (bool, np.bool_)):
             raise TypeError("initial_convert_units must be a boolean")
         initial_convert_units = bool(initial_convert_units)
+        limit_bytes = _validate_max_bytes(max_bytes)
 
+        nchunks = 0
+        ntime = 0
         if output_interval is not None:
             output_interval = _validate_c_int(
                 output_interval, "output_interval", min_value=1, max_value=_INT32_MAX
@@ -3255,6 +3265,16 @@ class DryLBM:
             if nsteps == 0 and not include_initial:
                 raise ValueError(
                     "nsteps must be >= 1 when output_interval is set and include_initial=False"
+                )
+            nchunks = (nsteps + output_interval - 1) // output_interval
+            ntime = (1 if include_initial else 0) + nchunks
+            traj_bytes = ntime * (((5 * self.nlev + 1) * self.nlat * self.nlon) + 1) * 8
+            if limit_bytes is not None and traj_bytes > limit_bytes:
+                raise ValueError(
+                    f"Requested trajectory with {ntime} snapshots requires {traj_bytes} bytes "
+                    f"({traj_bytes / (1024**2):.2f} MiB), exceeding max_bytes={limit_bytes} "
+                    f"({limit_bytes / (1024**2):.2f} MiB); increase output_interval or pass a "
+                    f"larger max_bytes (or max_bytes=None to disable the limit)"
                 )
 
         total_time_sec = float(nsteps * dt_val)
@@ -3387,14 +3407,6 @@ class DryLBM:
             return {**outputs, "info": info}
 
         # Multi-step trajectory mode
-        chunks: list[int] = []
-        remaining = nsteps
-        while remaining > 0:
-            chunk = min(output_interval, remaining)
-            chunks.append(chunk)
-            remaining -= chunk
-
-        ntime = (1 if include_initial else 0) + len(chunks)
         shape4 = (ntime, self.nlev, self.nlat, self.nlon)
         shape3_ps = (ntime, self.nlat, self.nlon)
         out_u = np.empty(shape4, dtype=np.float64)
@@ -3474,7 +3486,7 @@ class DryLBM:
 
         total_matvecs = 0
         steps_done = 0
-        if not chunks:
+        if nchunks == 0:
             last_info = self._dispatch_integrate(
                 ex_symbol="openlbm_integrate_spec_ex",
                 has_ex=self._core.has_integrate_spec_ex,
@@ -3493,8 +3505,9 @@ class DryLBM:
                 else self._lib.openlbm_integrate_spec
             )
             matvecs_per_step = 4 if scheme_enum == TimeScheme.RK4 else 2
-            last_chunk_idx = len(chunks) - 1
-            for idx, chunk in enumerate(chunks):
+            last_chunk_idx = nchunks - 1
+            for idx in range(nchunks):
+                chunk = min(output_interval, nsteps - idx * output_interval)
                 if progress_cb is not None:
                     h = self._ensure_progress_contract(h, initial_revision, operation="integrate")
                 if skip_intermediate_info and idx < last_chunk_idx:
