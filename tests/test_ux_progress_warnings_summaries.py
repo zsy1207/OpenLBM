@@ -14,7 +14,7 @@ import pytest
 from conftest import make_gill_heating, resolve_openlbm_cli
 from openlbm import DryLBM, SolveInfo
 from openlbm.cli import main as cli_main
-from openlbm.io import write_netcdf
+from openlbm.io import read_netcdf, write_netcdf
 
 _DEPRECATED_CORE_SYMBOLS = (
     "OPENLBM_CONFIG_V2_ABI_VERSION",
@@ -172,32 +172,36 @@ def test_integrate_progress_single_snapshot_and_trajectory(
     with DryLBM(truncation=4, nlev=2) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
 
-        # Single-snapshot: progress=callback should chunk internally without altering snapshot
+        # Single-snapshot: progress=callback preserves the direct single native call bit-for-bit
         ref = model.integrate(forcing_T=Q, dt=600.0, nsteps=10, progress=False)
         events: list[dict[str, Any]] = []
-        chunked = model.integrate(forcing_T=Q, dt=600.0, nsteps=10, progress=events.append)
+        with_cb = model.integrate(forcing_T=Q, dt=600.0, nsteps=10, progress=events.append)
 
-        assert "time" not in chunked
+        assert "time" not in with_cb
         for key in ("u", "v", "vor", "div", "T", "ps"):
-            np.testing.assert_allclose(chunked[key], ref[key], rtol=1e-12, atol=1e-12)
-        assert chunked["info"].nsteps == 10
-        assert chunked["info"].iterations == 10
-        assert chunked["info"].output_interval is None
-        assert events[0]["event"] == "start"
-        assert events[-1]["event"] == "done"
-        step_events = [e for e in events if e["event"] == "step"]
-        assert len(step_events) > 1
-        assert step_events[-1]["step"] == 10
-        assert step_events[-1]["sim_time_sec"] == pytest.approx(6000.0)
-        assert step_events[-1]["elapsed_sec"] >= 0.0
+            np.testing.assert_array_equal(with_cb[key], ref[key])
+        assert with_cb["info"].nsteps == 10
+        assert with_cb["info"].iterations == ref["info"].iterations == 10
+        assert with_cb["info"].matvecs == ref["info"].matvecs
+        assert with_cb["info"].output_interval is None
+        assert [e["event"] for e in events] == ["start", "done"]
+        assert events[0]["step"] == 0
+        assert events[1]["step"] == 10
+        assert events[1]["sim_time_sec"] == pytest.approx(6000.0)
+        assert events[1]["elapsed_sec"] >= 0.0
+        assert events[1]["converged"] is True
 
-        # Single-snapshot with progress=True writes step progress and elapsed time to stderr
+        # Single-snapshot with progress=True writes start/done status and elapsed time to stderr
         capsys.readouterr()
-        model.integrate(forcing_T=Q, dt=600.0, nsteps=6, progress=True)
+        with_true = model.integrate(forcing_T=Q, dt=600.0, nsteps=6, progress=True)
         captured = capsys.readouterr()
         assert captured.out == ""
-        assert "openlbm: step 6/6" in captured.err
+        assert "openlbm: integrating (" in captured.err
+        assert "openlbm: integrated 6/6 steps" in captured.err
         assert "elapsed=" in captured.err
+        ref6 = model.integrate(forcing_T=Q, dt=600.0, nsteps=6, progress=False)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_array_equal(with_true[key], ref6[key])
 
         # Zero-step integration with progress
         zero_events: list[dict[str, Any]] = []
@@ -291,9 +295,17 @@ def test_progress_callback_enforces_lifecycle_and_basic_state_contract(
             model.solve_steady(forcing_T=Q, tol=1e-6, max_iter=10, progress=mutate_on_start)
         assert not called
 
-    # 3. integrate (single-snapshot): closing on 'start' aborts before native work
+    # 3. integrate (single-snapshot zero-initial): closing on 'start' aborts before native work
     with DryLBM(truncation=4, nlev=2) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        called = False
+
+        def fail_if_int_called(*args: Any, **kwargs: Any) -> Any:
+            nonlocal called
+            called = True
+            raise AssertionError("native integrate should not be called after close()")
+
+        monkeypatch.setattr(model, "_dispatch_integrate", fail_if_int_called)
 
         def close_int_start(ev: dict[str, Any]) -> None:
             if ev["event"] == "start":
@@ -301,46 +313,40 @@ def test_progress_callback_enforces_lifecycle_and_basic_state_contract(
 
         with pytest.raises(RuntimeError, match="closed by progress callback during integrate"):
             model.integrate(forcing_T=Q, dt=600.0, nsteps=6, progress=close_int_start)
+        assert not called
 
-    # 4. integrate (single-snapshot): closing on first 'step' aborts before next chunk
-    with DryLBM(truncation=4, nlev=2) as model:
-        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
-        seen_steps: list[int] = []
-
-        def close_on_first_step(ev: dict[str, Any]) -> None:
-            if ev["event"] == "step":
-                seen_steps.append(ev["step"])
-                model.close()
-
-        with pytest.raises(RuntimeError, match="closed by progress callback during integrate"):
-            model.integrate(forcing_T=Q, dt=600.0, nsteps=10, progress=close_on_first_step)
-        assert len(seen_steps) == 1
-
-    # 5. integrate (single-snapshot): closing on final 'step' aborts before state_spec_to_grid
+    # 4. integrate (single-snapshot zero-initial): mutating basic state on 'start' aborts cleanly
     with DryLBM(truncation=4, nlev=2) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
 
-        def close_on_final_step(ev: dict[str, Any]) -> None:
-            if ev["event"] == "step" and ev["step"] == ev["nsteps"]:
-                model.close()
-
-        with pytest.raises(RuntimeError, match="closed by progress callback during integrate"):
-            model.integrate(forcing_T=Q, dt=600.0, nsteps=2, progress=close_on_final_step)
-
-    # 6. integrate (single-snapshot): mutating basic state on 'step' aborts cleanly
-    with DryLBM(truncation=4, nlev=2) as model:
-        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
-
-        def mutate_on_step(ev: dict[str, Any]) -> None:
-            if ev["event"] == "step":
+        def mutate_int_start(ev: dict[str, Any]) -> None:
+            if ev["event"] == "start":
                 model.set_basic_state_rest()
 
         with pytest.raises(
             RuntimeError, match="basic state was modified by progress callback during integrate"
         ):
-            model.integrate(forcing_T=Q, dt=600.0, nsteps=10, progress=mutate_on_step)
+            model.integrate(forcing_T=Q, dt=600.0, nsteps=6, progress=mutate_int_start)
 
-    # 7. integrate (trajectory): closing on 'start' aborts before initial snapshot / native work
+    # 5. integrate (single-snapshot with initial_state): closing on 'start' aborts cleanly
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        init_state = model.integrate(forcing_T=Q, dt=600.0, nsteps=2)
+
+        def close_restart_start(ev: dict[str, Any]) -> None:
+            if ev["event"] == "start":
+                model.close()
+
+        with pytest.raises(RuntimeError, match="closed by progress callback during integrate"):
+            model.integrate(
+                forcing_T=Q,
+                initial_state=init_state,
+                dt=600.0,
+                nsteps=4,
+                progress=close_restart_start,
+            )
+
+    # 6. integrate (trajectory): closing on 'start' aborts before initial snapshot / native work
     with DryLBM(truncation=4, nlev=2) as model:
         Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
 
@@ -352,6 +358,22 @@ def test_progress_callback_enforces_lifecycle_and_basic_state_contract(
             model.integrate(
                 forcing_T=Q, dt=600.0, nsteps=6, output_interval=2, progress=close_traj_start
             )
+
+    # 7. integrate (trajectory): closing on first 'step' aborts before next chunk
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        closed_steps: list[int] = []
+
+        def close_traj_step(ev: dict[str, Any]) -> None:
+            if ev["event"] == "step":
+                closed_steps.append(ev["step"])
+                model.close()
+
+        with pytest.raises(RuntimeError, match="closed by progress callback during integrate"):
+            model.integrate(
+                forcing_T=Q, dt=600.0, nsteps=6, output_interval=2, progress=close_traj_step
+            )
+        assert closed_steps == [2]
 
     # 8. integrate (trajectory): mutating basic state on first 'step' aborts before next chunk
     with DryLBM(truncation=4, nlev=2) as model:
@@ -408,7 +430,7 @@ def test_cli_integrate_progress_verbose_quiet(
     assert "Integrated T4L2" in cap.out
     assert cap.err == ""
 
-    # --progress on emits step progress on stderr and keeps stdout clean
+    # --progress on emits start/done progress on stderr and keeps stdout clean
     rc = cli_main(
         [
             "integrate",
@@ -431,8 +453,9 @@ def test_cli_integrate_progress_verbose_quiet(
     assert rc == 0
     cap = capsys.readouterr()
     assert "Integrated T4L2" in cap.out
-    assert "openlbm: step" not in cap.out
-    assert "openlbm: step 6/6" in cap.err
+    assert "openlbm: integrating" not in cap.out
+    assert "openlbm: integrating (" in cap.err
+    assert "openlbm: integrated 6/6 steps" in cap.err
     assert "elapsed=" in cap.err
 
     # --verbose enables progress on non-TTY stderr
@@ -633,3 +656,219 @@ def test_cli_warnings_clean_format_and_single_grib2_conversion_warning(tmp_io_di
     rc_err = cli_main(["integrate", "-T", "4", "-L", "2", "--output", str(tmp_io_dir / "x.nc")])
     assert rc_err == 1
     assert warnings.formatwarning is orig_fw
+
+
+def test_integrate_progress_numerical_and_failure_parity(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Progress reporting must never alter numerical arrays, SolveInfo, or failure semantics."""
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        init_state = model.integrate(forcing_T=Q, dt=600.0, nsteps=3, progress=False)
+
+        # 1. Normal cases: bit-for-bit array parity across schemes, restart, and trajectory
+        cases: list[dict[str, Any]] = [
+            {"scheme": "semi_implicit", "dt": 1800.0, "nsteps": 24, "output_interval": None},
+            {"scheme": "rk4", "dt": 600.0, "nsteps": 12, "output_interval": None},
+            {
+                "scheme": "semi_implicit",
+                "dt": 1800.0,
+                "nsteps": 12,
+                "initial_state": init_state,
+                "output_interval": None,
+            },
+            {"scheme": "semi_implicit", "dt": 1800.0, "nsteps": 12, "output_interval": 4},
+        ]
+        for kwargs in cases:
+            ref = model.integrate(forcing_T=Q, progress=False, **kwargs)
+            cb_events: list[dict[str, Any]] = []
+            with_cb = model.integrate(forcing_T=Q, progress=cb_events.append, **kwargs)
+            capsys.readouterr()
+            with_true = model.integrate(forcing_T=Q, progress=True, **kwargs)
+            capsys.readouterr()
+
+            for candidate in (with_cb, with_true):
+                assert candidate.keys() == ref.keys()
+                for key in ("u", "v", "vor", "div", "T", "ps"):
+                    np.testing.assert_array_equal(candidate[key], ref[key])
+                if "time" in ref:
+                    np.testing.assert_array_equal(candidate["time"], ref["time"])
+                assert candidate["info"].converged == ref["info"].converged
+                assert candidate["info"].iterations == ref["info"].iterations
+                assert candidate["info"].matvecs == ref["info"].matvecs
+                assert candidate["info"].rel_residual == ref["info"].rel_residual
+                assert candidate["info"].abs_residual == ref["info"].abs_residual
+
+        # 2. Intentionally non-convergent / unstable single-snapshot integration:
+        #    progress=False, progress=True, and progress=callback must all return the same
+        #    non-converged result (never raising a state-validation ValueError).
+        unstable_kwargs = {"scheme": "rk4", "dt": 1e6, "nsteps": 50}
+        ref_bad = model.integrate(forcing_T=Q, progress=False, **unstable_kwargs)
+        assert ref_bad["info"].converged is False
+
+        bad_events: list[dict[str, Any]] = []
+        cb_bad = model.integrate(forcing_T=Q, progress=bad_events.append, **unstable_kwargs)
+        capsys.readouterr()
+        true_bad = model.integrate(forcing_T=Q, progress=True, **unstable_kwargs)
+        bad_err = capsys.readouterr().err
+        assert "did not converge" in bad_err
+
+        assert [e["event"] for e in bad_events] == ["start", "done"]
+        assert bad_events[-1]["converged"] is False
+        for candidate in (cb_bad, true_bad):
+            assert candidate["info"].converged is False
+            assert candidate["info"].iterations == ref_bad["info"].iterations
+            for key in ("u", "v", "vor", "div", "T", "ps"):
+                assert np.array_equal(candidate[key], ref_bad[key], equal_nan=True)
+
+        # 3. Intentionally non-convergent trajectory integration: same RuntimeError for both
+        with pytest.raises(RuntimeError, match="Non-finite"):
+            model.integrate(forcing_T=Q, output_interval=5, progress=False, **unstable_kwargs)
+        with pytest.raises(RuntimeError, match="Non-finite"):
+            model.integrate(forcing_T=Q, output_interval=5, progress=True, **unstable_kwargs)
+        capsys.readouterr()
+
+
+def test_cli_integrate_progress_parity_normal_and_nonconvergent(
+    tmp_io_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI progress modes (off/on/auto+TTY/auto+non-TTY/verbose/quiet) must have full parity."""
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        forcing_nc = tmp_io_dir / "forcing_parity.nc"
+        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
+
+    modes: list[tuple[str, bool, list[str]]] = [
+        ("off", False, ["--progress", "off"]),
+        ("on", False, ["--progress", "on"]),
+        ("auto_notty", False, ["--progress", "auto"]),
+        ("auto_tty", True, ["--progress", "auto"]),
+        ("verbose", False, ["--verbose"]),
+        ("quiet_tty", True, ["--progress", "on", "--quiet"]),
+    ]
+
+    # 1. Normal single-snapshot and trajectory runs: bit-for-bit identical NetCDF outputs
+    for label, extra_args in (
+        ("single", ["--scheme", "semi_implicit", "--dt", "1800", "--nsteps", "20"]),
+        (
+            "traj",
+            [
+                "--scheme",
+                "semi_implicit",
+                "--dt",
+                "1800",
+                "--nsteps",
+                "12",
+                "--output-interval",
+                "4",
+            ],
+        ),
+    ):
+        ref_fields: dict[str, np.ndarray] | None = None
+        for mode_name, is_tty, progress_flags in modes:
+            monkeypatch.setattr("openlbm.cli._stderr_is_tty", lambda _t=is_tty: _t)
+            out_nc = tmp_io_dir / f"parity_{label}_{mode_name}.nc"
+            rc = cli_main(
+                [
+                    "integrate",
+                    "-T",
+                    "4",
+                    "-L",
+                    "2",
+                    "--forcing",
+                    str(forcing_nc),
+                    "--output",
+                    str(out_nc),
+                    *extra_args,
+                    *progress_flags,
+                ]
+            )
+            cap = capsys.readouterr()
+            assert rc == 0, f"{label}/{mode_name} failed: {cap.err}"
+            assert "Integrated T4L2" in cap.out
+            assert out_nc.exists()
+            fields = read_netcdf(out_nc)["fields"]
+            if ref_fields is None:
+                ref_fields = fields
+            else:
+                assert fields.keys() == ref_fields.keys()
+                for key, ref_arr in ref_fields.items():
+                    np.testing.assert_array_equal(
+                        fields[key],
+                        ref_arr,
+                        err_msg=f"Mismatch in {label}/{mode_name} field {key!r}",
+                    )
+
+    # 2. Intentionally non-convergent integration (single-snapshot and trajectory):
+    #    ALL progress modes (including auto on TTY) must exit 2 with timestep guidance
+    #    and must NOT write an output file or exit 1 with a state-validation error.
+    for label, extra_args in (
+        ("single_bad", ["--scheme", "rk4", "--dt", "1000000", "--nsteps", "50"]),
+        (
+            "traj_bad",
+            ["--scheme", "rk4", "--dt", "1000000", "--nsteps", "50", "--output-interval", "10"],
+        ),
+    ):
+        for mode_name, is_tty, progress_flags in modes:
+            monkeypatch.setattr("openlbm.cli._stderr_is_tty", lambda _t=is_tty: _t)
+            out_nc = tmp_io_dir / f"parity_{label}_{mode_name}.nc"
+            rc = cli_main(
+                [
+                    "integrate",
+                    "-T",
+                    "4",
+                    "-L",
+                    "2",
+                    "--forcing",
+                    str(forcing_nc),
+                    "--output",
+                    str(out_nc),
+                    *extra_args,
+                    *progress_flags,
+                ]
+            )
+            cap = capsys.readouterr()
+            assert rc == 2, f"{label}/{mode_name}: expected exit 2, got {rc}; stderr={cap.err!r}"
+            assert not out_nc.exists(), f"{label}/{mode_name} must not write output on failure"
+            assert "Integration failed" in cap.err
+            assert "non-finite" in cap.err.lower()
+            assert "smaller" in cap.err.lower()
+            assert "Output not written." in cap.err
+            assert "openlbm: error:" not in cap.err
+
+    # 3. Single-snapshot CLI integrate emits TTY heartbeat while native call runs
+    orig_integrate = DryLBM.integrate
+
+    def slow_integrate(self: DryLBM, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        time.sleep(0.08)
+        return orig_integrate(self, *args, **kwargs)
+
+    monkeypatch.setattr(DryLBM, "integrate", slow_integrate)
+    monkeypatch.setattr("openlbm.cli._stderr_is_tty", lambda: True)
+    monkeypatch.setattr("openlbm.cli._HEARTBEAT_INTERVAL_SEC", 0.02)
+    hb_out = tmp_io_dir / "parity_single_heartbeat.nc"
+    rc = cli_main(
+        [
+            "integrate",
+            "-T",
+            "4",
+            "-L",
+            "2",
+            "--forcing",
+            str(forcing_nc),
+            "--output",
+            str(hb_out),
+            "--dt",
+            "600",
+            "--nsteps",
+            "4",
+        ]
+    )
+    assert rc == 0
+    cap = capsys.readouterr()
+    assert "Integrated T4L2" in cap.out
+    assert "openlbm: integrating (" in cap.err
+    assert "elapsed " in cap.err
+    assert "openlbm: integrated 4/4 steps" in cap.err

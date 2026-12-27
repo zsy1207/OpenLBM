@@ -910,10 +910,17 @@ def _default_progress_reporter(status: dict[str, Any]) -> None:
             else:
                 stream.write(f"{line}\n")
         elif event == "done":
-            line = (
-                f"openlbm: integrated {step}/{nsteps} steps "
-                f"(t={_format_sim_time(sim_time)}, elapsed={elapsed:.2f}s)"
-            )
+            converged = status.get("converged", True)
+            if converged:
+                line = (
+                    f"openlbm: integrated {step}/{nsteps} steps "
+                    f"(t={_format_sim_time(sim_time)}, elapsed={elapsed:.2f}s)"
+                )
+            else:
+                line = (
+                    f"openlbm: integration did not converge after {step}/{nsteps} steps "
+                    f"(t={_format_sim_time(sim_time)}, elapsed={elapsed:.2f}s)"
+                )
             if is_tty:
                 stream.write(f"\r{line}\x1b[K\n")
             else:
@@ -3219,6 +3226,12 @@ class DryLBM:
         The global means of ``forcing_vor`` and ``forcing_div`` (and any
         ``initial_state`` ``vor``/``div``) are removed as in :meth:`solve_steady`.
 
+        Enabling ``progress`` never alters numerical execution, chunking, or
+        failure semantics: single-snapshot runs (``output_interval=None``)
+        execute the same single native call and emit ``"start"`` and ``"done"``
+        events, while multi-step trajectory runs (``output_interval`` set) emit
+        ``"start"``, per-``output_interval`` ``"step"``, and ``"done"`` events.
+
         Progress callbacks must treat this :class:`DryLBM` instance as read-only
         while integration is running and must not close the model or mutate its
         basic state; violating this contract raises :class:`RuntimeError` and
@@ -3244,12 +3257,32 @@ class DryLBM:
                     "nsteps must be >= 1 when output_interval is set and include_initial=False"
                 )
 
-        # Preserve the direct C fast path for single-snapshot zero-initial runs (progress off).
-        if output_interval is None and initial_state is None and progress_cb is None:
+        total_time_sec = float(nsteps * dt_val)
+        scheme_name = scheme_enum.name.lower()
+
+        # Always preserve the direct C fast path for single-snapshot zero-initial runs
+        # regardless of whether progress reporting is enabled.
+        if output_interval is None and initial_state is None:
             _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
                 forcing_vor, forcing_div, forcing_T, forcing_ps
             )
             outputs, out_ptrs = self._alloc_grid_outputs()
+            if progress_cb is not None:
+                progress_cb(
+                    {
+                        "event": "start",
+                        "mode": "transient",
+                        "step": 0,
+                        "nsteps": nsteps,
+                        "dt": dt_val,
+                        "sim_time_sec": 0.0,
+                        "total_time_sec": total_time_sec,
+                        "scheme": scheme_name,
+                        "elapsed_sec": 0.0,
+                        "fraction": 1.0 if nsteps == 0 else 0.0,
+                    }
+                )
+                h = self._ensure_progress_contract(h, initial_revision, operation="integrate")
             info = self._dispatch_integrate(
                 ex_symbol="openlbm_integrate_grid_ex",
                 has_ex=self._core.has_integrate_grid_ex,
@@ -3270,6 +3303,23 @@ class DryLBM:
                 nsteps=nsteps,
                 scheme_enum=scheme_enum,
             )
+            if progress_cb is not None:
+                steps_done = info.iterations
+                progress_cb(
+                    {
+                        "event": "done",
+                        "mode": "transient",
+                        "step": steps_done,
+                        "nsteps": nsteps,
+                        "dt": dt_val,
+                        "sim_time_sec": float(steps_done * dt_val),
+                        "total_time_sec": total_time_sec,
+                        "scheme": scheme_name,
+                        "elapsed_sec": info.elapsed_sec,
+                        "fraction": float(steps_done) / float(nsteps) if nsteps > 0 else 1.0,
+                        "converged": info.converged,
+                    }
+                )
             return {**outputs, "info": info}
 
         x0_spec = self._initial_state_to_spec(
@@ -3291,167 +3341,49 @@ class DryLBM:
             else None
         )
 
-        # Single-snapshot mode with initial_state and/or progress reporting
+        # Single-snapshot mode with initial_state (identical execution with or without progress)
         if output_interval is None:
-            if progress_cb is None:
-                x_out, info = self.integrate_spec(
-                    x0_spec=x0_spec,
-                    f_spec=f_spec,
-                    dt=dt_val,
-                    nsteps=nsteps,
-                    scheme=scheme_enum,
+            if progress_cb is not None:
+                progress_cb(
+                    {
+                        "event": "start",
+                        "mode": "transient",
+                        "step": 0,
+                        "nsteps": nsteps,
+                        "dt": dt_val,
+                        "sim_time_sec": 0.0,
+                        "total_time_sec": total_time_sec,
+                        "scheme": scheme_name,
+                        "elapsed_sec": 0.0,
+                        "fraction": 1.0 if nsteps == 0 else 0.0,
+                    }
                 )
-                outputs = self.state_spec_to_grid(x_out)
-                return {**outputs, "info": info}
-
-            total_time_sec = float(nsteps * dt_val)
-            scheme_name = scheme_enum.name.lower()
-            x_curr = (
-                np.zeros(self.state_size, dtype=np.float64)
-                if x0_spec is None
-                else np.array(x0_spec, dtype=np.float64, order="C", copy=True)
-            )
-            x_curr_p = x_curr.ctypes.data_as(_DOUBLE_P)
-            _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
-
-            t_start = _time.perf_counter()
-            progress_cb(
-                {
-                    "event": "start",
-                    "mode": "transient",
-                    "step": 0,
-                    "nsteps": nsteps,
-                    "dt": dt_val,
-                    "sim_time_sec": 0.0,
-                    "total_time_sec": total_time_sec,
-                    "scheme": scheme_name,
-                    "elapsed_sec": 0.0,
-                    "fraction": 1.0 if nsteps == 0 else 0.0,
-                }
-            )
-
-            single_chunks: list[int] = []
-            if nsteps > 0:
-                chunk_size = max(1, math.ceil(nsteps / 20))
-                rem = nsteps
-                while rem > 0:
-                    c = min(chunk_size, rem)
-                    single_chunks.append(c)
-                    rem -= c
-
-            total_matvecs = 0
-            steps_done = 0
-            converged = True
-            if not single_chunks:
                 h = self._ensure_progress_contract(h, initial_revision, operation="integrate")
-                last_info = self._dispatch_integrate(
-                    ex_symbol="openlbm_integrate_spec_ex",
-                    has_ex=self._core.has_integrate_spec_ex,
-                    legacy_symbol="openlbm_integrate_spec",
-                    call_args=(h, x_curr_p, fp, dt_val, 0, int(scheme_enum), x_curr_p),
-                    dt_val=dt_val,
-                    nsteps=0,
-                    scheme_enum=scheme_enum,
-                )
-                total_matvecs += last_info.matvecs
-                converged = bool(last_info.converged)
-            else:
-                skip_intermediate_info = self._core.integrate_skips_null_info()
-                integrate_spec_fn = (
-                    self._lib.openlbm_integrate_spec_ex
-                    if self._core.has_integrate_spec_ex
-                    else self._lib.openlbm_integrate_spec
-                )
-                matvecs_per_step = 4 if scheme_enum == TimeScheme.RK4 else 2
-                last_chunk_idx = len(single_chunks) - 1
-                last_info = SolveInfo(
-                    converged=False,
-                    iterations=0,
-                    matvecs=0,
-                    rel_residual=float("nan"),
-                    abs_residual=float("nan"),
-                    elapsed_sec=0.0,
-                )
-                for idx, chunk in enumerate(single_chunks):
-                    h = self._ensure_progress_contract(h, initial_revision, operation="integrate")
-                    if skip_intermediate_info and idx < last_chunk_idx:
-                        self._check(
-                            integrate_spec_fn(
-                                h,
-                                x_curr_p,
-                                fp,
-                                dt_val,
-                                chunk,
-                                int(scheme_enum),
-                                x_curr_p,
-                                None,
-                            )
-                        )
-                        steps_done += chunk
-                        total_matvecs += chunk * matvecs_per_step
-                        if not np.all(np.isfinite(x_curr)):
-                            converged = False
-                            break
-                    else:
-                        last_info = self._dispatch_integrate(
-                            ex_symbol="openlbm_integrate_spec_ex",
-                            has_ex=self._core.has_integrate_spec_ex,
-                            legacy_symbol="openlbm_integrate_spec",
-                            call_args=(h, x_curr_p, fp, dt_val, chunk, int(scheme_enum), x_curr_p),
-                            dt_val=dt_val,
-                            nsteps=chunk,
-                            scheme_enum=scheme_enum,
-                        )
-                        steps_done += chunk
-                        total_matvecs += last_info.matvecs
-                        if not last_info.converged or not np.all(np.isfinite(x_curr)):
-                            converged = False
-                            break
-                    progress_cb(
-                        {
-                            "event": "step",
-                            "mode": "transient",
-                            "step": steps_done,
-                            "nsteps": nsteps,
-                            "dt": dt_val,
-                            "sim_time_sec": float(steps_done * dt_val),
-                            "total_time_sec": total_time_sec,
-                            "scheme": scheme_name,
-                            "elapsed_sec": _time.perf_counter() - t_start,
-                            "fraction": float(steps_done) / float(nsteps),
-                        }
-                    )
-
-            elapsed_sec = _time.perf_counter() - t_start
-            info = replace(
-                last_info,
-                converged=converged and bool(np.all(np.isfinite(x_curr))),
-                iterations=steps_done,
-                matvecs=total_matvecs,
-                elapsed_sec=elapsed_sec,
-                mode="transient",
+            x_out, info = self.integrate_spec(
+                x0_spec=x0_spec,
+                f_spec=f_spec,
                 dt=dt_val,
                 nsteps=nsteps,
-                scheme=scheme_name,
-                total_time_sec=total_time_sec,
+                scheme=scheme_enum,
             )
-            h = self._ensure_progress_contract(h, initial_revision, operation="integrate")
-            outputs = self.state_spec_to_grid(x_curr)
-            progress_cb(
-                {
-                    "event": "done",
-                    "mode": "transient",
-                    "step": steps_done,
-                    "nsteps": nsteps,
-                    "dt": dt_val,
-                    "sim_time_sec": float(steps_done * dt_val),
-                    "total_time_sec": total_time_sec,
-                    "scheme": scheme_name,
-                    "elapsed_sec": info.elapsed_sec,
-                    "fraction": float(steps_done) / float(nsteps) if nsteps > 0 else 1.0,
-                    "converged": info.converged,
-                }
-            )
+            outputs = self.state_spec_to_grid(x_out)
+            if progress_cb is not None:
+                steps_done = info.iterations
+                progress_cb(
+                    {
+                        "event": "done",
+                        "mode": "transient",
+                        "step": steps_done,
+                        "nsteps": nsteps,
+                        "dt": dt_val,
+                        "sim_time_sec": float(steps_done * dt_val),
+                        "total_time_sec": total_time_sec,
+                        "scheme": scheme_name,
+                        "elapsed_sec": info.elapsed_sec,
+                        "fraction": float(steps_done) / float(nsteps) if nsteps > 0 else 1.0,
+                        "converged": info.converged,
+                    }
+                )
             return {**outputs, "info": info}
 
         # Multi-step trajectory mode

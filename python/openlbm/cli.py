@@ -38,6 +38,7 @@ from .model import (
     _INT32_MAX,
     DryLBM,
     _check_grib_nonroundtrippable_config,
+    _format_sim_time,
     _resolve_selected_sigma,
     _supports_transient_only_native,
     _validate_vertical_coord_types,
@@ -761,19 +762,45 @@ def _run_command(args: argparse.Namespace) -> int:
                     else None
                 )
                 try:
-                    res = model.integrate(
-                        forcing_vor=forcing.get("forcing_vor"),
-                        forcing_div=forcing.get("forcing_div"),
-                        forcing_T=forcing.get("forcing_T"),
-                        forcing_ps=forcing.get("forcing_ps"),
-                        initial_state=initial_state,
-                        dt=args.dt,
-                        nsteps=args.nsteps,
-                        scheme=args.scheme,
-                        output_interval=args.output_interval,
-                        include_initial=args.include_initial,
-                        progress=show_progress,
-                    )
+                    if args.output_interval is None:
+                        start_msg = (
+                            f"openlbm: integrating ({args.scheme}, dt={args.dt:g}s, "
+                            f"nsteps={args.nsteps}, "
+                            f"total={_format_sim_time(float(args.nsteps * args.dt))})"
+                        )
+                        with _SolveHeartbeat(
+                            start_msg,
+                            enabled=show_progress,
+                            is_tty=is_tty,
+                            interval=_HEARTBEAT_INTERVAL_SEC,
+                        ):
+                            res = model.integrate(
+                                forcing_vor=forcing.get("forcing_vor"),
+                                forcing_div=forcing.get("forcing_div"),
+                                forcing_T=forcing.get("forcing_T"),
+                                forcing_ps=forcing.get("forcing_ps"),
+                                initial_state=initial_state,
+                                dt=args.dt,
+                                nsteps=args.nsteps,
+                                scheme=args.scheme,
+                                output_interval=None,
+                                include_initial=args.include_initial,
+                                progress=False,
+                            )
+                    else:
+                        res = model.integrate(
+                            forcing_vor=forcing.get("forcing_vor"),
+                            forcing_div=forcing.get("forcing_div"),
+                            forcing_T=forcing.get("forcing_T"),
+                            forcing_ps=forcing.get("forcing_ps"),
+                            initial_state=initial_state,
+                            dt=args.dt,
+                            nsteps=args.nsteps,
+                            scheme=args.scheme,
+                            output_interval=args.output_interval,
+                            include_initial=args.include_initial,
+                            progress=show_progress,
+                        )
                 except RuntimeError as exc:
                     if "non-finite" in str(exc).lower():
                         print(
@@ -793,6 +820,13 @@ def _run_command(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     return 2
+                if show_progress and args.output_interval is None:
+                    print(
+                        f"openlbm: integrated {info.iterations}/{args.nsteps} steps "
+                        f"(t={_format_sim_time(float(info.iterations * args.dt))}, "
+                        f"elapsed={info.elapsed_sec:.2f}s)",
+                        file=sys.stderr,
+                    )
                 summary = (
                     f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
                     f"dt={args.dt}s, nsteps={args.nsteps}): "
