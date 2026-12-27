@@ -14,15 +14,20 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from numbers import Integral, Real
-from typing import TYPE_CHECKING, Literal
+from typing import Any, Literal
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from ._legacy_pressure import pressure_log_from_physical, pressure_physical_from_log
-from .model import MAX_NLEV, MAX_TRUNCATION
+from .legacy_time import _UNSET, _resolve_alias, _UnsetType
+from .model import MAX_NLEV, MAX_TRUNCATION, DryLBM
 
-if TYPE_CHECKING:
-    from .model import DryLBM
+__all__ = [
+    "LegacyDailySample",
+    "LegacyTimeHistory",
+    "LegacyTwoLevelTime",
+]
 
 _DAY = 86400
 _BETA = 0.05 / (1.0 - 0.05)
@@ -170,20 +175,22 @@ class LegacyTwoLevelTime:
         self,
         *,
         truncation: int,
-        delta: int,
+        dt: int | _UnsetType = _UNSET,
+        delta: int | _UnsetType = _UNSET,
         radius: float,
-        hydro,
-        temperature_divergence,
-        pressure_geopotential,
-        sigma_thickness,
-        rayleigh_vor,
-        rayleigh_div,
-        newtonian_T,
-        basic_pressure_pa,
+        hydro: ArrayLike,
+        temperature_divergence: ArrayLike,
+        pressure_geopotential: ArrayLike,
+        sigma_thickness: ArrayLike,
+        rayleigh_vor: ArrayLike,
+        rayleigh_div: ArrayLike,
+        newtonian_T: ArrayLike,
+        basic_pressure_pa: ArrayLike,
         synthesize_log_pressure: Callable[[np.ndarray], np.ndarray],
         analyze_log_pressure: Callable[[np.ndarray], np.ndarray],
         max_factor_bytes: int = 64 * 1024**2,
     ) -> None:
+        dt_val = _resolve_alias(dt, delta, canonical_name="dt", alias_name="delta")
         if (
             isinstance(truncation, (bool, np.bool_))
             or not isinstance(truncation, Integral)
@@ -191,12 +198,14 @@ class LegacyTwoLevelTime:
         ):
             raise ValueError("truncation is outside the public model's valid bounds")
         if (
-            isinstance(delta, (bool, np.bool_))
-            or not isinstance(delta, Integral)
-            or not 0 < delta < _DAY
-            or _DAY % delta
+            isinstance(dt_val, (bool, np.bool_))
+            or not isinstance(dt_val, Integral)
+            or not 0 < dt_val < _DAY
+            or _DAY % dt_val
         ):
-            raise ValueError("delta must be a positive integer number of seconds dividing a day")
+            raise ValueError(
+                "dt (delta) must be a positive integer number of seconds dividing a day"
+            )
         if isinstance(radius, (bool, np.bool_)) or not isinstance(radius, Real):
             raise ValueError("radius must be positive and finite")
         try:
@@ -206,7 +215,7 @@ class LegacyTwoLevelTime:
         if not math.isfinite(r) or r <= 0.0:
             raise ValueError("radius must be positive and finite")
         self._truncation: int = int(truncation)
-        self._delta: int = int(delta)
+        self._delta: int = int(dt_val)
         self._steps_per_day: int = _DAY // self.delta
         self._h: np.ndarray = _readonly(_copy_f64(hydro, "hydro"))
         if (
@@ -282,7 +291,7 @@ class LegacyTwoLevelTime:
         self._plans: dict[float, _StagePlan] = {}
         retained_bytes = 0
         with np.errstate(over="raise", invalid="raise", divide="raise"):
-            for stage_idx, dt in enumerate(self._stages):
+            for stage_idx, stage_dt in enumerate(self._stages):
                 # Factorize each degree block via partial-pivoting LU during
                 # setup. Retain a contiguous inverse array only when every
                 # degree in the stage is well-conditioned and accurately
@@ -292,9 +301,9 @@ class LegacyTwoLevelTime:
                 inverses = np.empty((self.truncation + 1, k, k), dtype=np.float64)
                 use_inverse = True
                 for j in range(self.truncation + 1):
-                    b = 1 + 2 * dt * self._rd[:, j]
-                    c = 1 + 2 * dt * self._rt[:, j]
-                    a = np.diag(b * c) - (dt * self._lap[j]) * dt * (
+                    b = 1 + 2 * stage_dt * self._rd[:, j]
+                    c = 1 + 2 * stage_dt * self._rt[:, j]
+                    a = np.diag(b * c) - (stage_dt * self._lap[j]) * stage_dt * (
                         hm + np.outer(c * self._g, self._s)
                     )
                     factor = _ModeLU(a)
@@ -333,13 +342,17 @@ class LegacyTwoLevelTime:
                         f"historical midpoint factors require {needed} bytes; "
                         f"cap is {max_factor_bytes}"
                     )
-                self._plans[dt] = plan
+                self._plans[stage_dt] = plan
                 retained_bytes += stage_bytes
         self._factor_bytes: int = retained_bytes
 
     @property
     def truncation(self) -> int:
         return self._truncation
+
+    @property
+    def dt(self) -> int:
+        return self._delta
 
     @property
     def delta(self) -> int:
@@ -363,7 +376,14 @@ class LegacyTwoLevelTime:
         return self._factor_bytes
 
     @classmethod
-    def from_model(cls, model: DryLBM, *, delta: int, **split):
+    def from_model(
+        cls,
+        model: DryLBM,
+        *,
+        dt: int | _UnsetType = _UNSET,
+        delta: int | _UnsetType = _UNSET,
+        **split: Any,
+    ) -> LegacyTwoLevelTime:
         """Bind to a fixed model's public scalar transforms and basic pressure.
 
         The caller supplies the split coefficients explicitly in the
@@ -371,10 +391,11 @@ class LegacyTwoLevelTime:
         grid during a trajectory. The model's operator, physics and
         forcing are not modified or inferred.
         """
+        dt_val = _resolve_alias(dt, delta, canonical_name="dt", alias_name="delta")
         basic = model.get_basic_state()
         result = cls(
             truncation=model.truncation,
-            delta=delta,
+            dt=dt_val,
             basic_pressure_pa=basic["ps"],
             synthesize_log_pressure=model.spec_to_grid_2d,
             analyze_log_pressure=model.grid_to_spec_2d,
@@ -398,7 +419,7 @@ class LegacyTwoLevelTime:
         pi = _copy_f64(self._synthesize(coeff), "synthesized log pressure", self._base.shape)
         return pressure_physical_from_log(self._base, pi)
 
-    def start(self, initial_spec=None):
+    def start(self, initial_spec: ArrayLike | None = None) -> LegacyTimeHistory:
         """Make independent previous/current states at nominal time zero."""
         if initial_spec is None:
             x = np.zeros(self.state_size)
@@ -511,7 +532,11 @@ class LegacyTwoLevelTime:
             raise FloatingPointError("historical midpoint produced a nonfinite state")
         return out.ravel()
 
-    def advance(self, state: LegacyTimeHistory, continuous_tendency: np.ndarray):
+    def advance(
+        self,
+        state: LegacyTimeHistory,
+        continuous_tendency: ArrayLike,
+    ) -> LegacyTimeHistory:
         """Advance one historical stage; leave every input history untouched.
 
         During bootstrap previous stays unchanged and nominal_step stays zero.
@@ -556,7 +581,12 @@ class LegacyTwoLevelTime:
             self._owner,
         )
 
-    def sample_clock(self, state: LegacyTimeHistory, *, total_days: int):
+    def sample_clock(
+        self,
+        state: LegacyTimeHistory,
+        *,
+        total_days: int,
+    ) -> LegacyDailySample | None:
         """Describe the old daily pre-step sample, or None at the terminal time.
 
         Sampling is only defined once the two startup stages are complete.

@@ -10,13 +10,22 @@ import math
 from dataclasses import dataclass
 from numbers import Integral, Real
 from threading import Lock
+from typing import Any
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from .legacy_aim import LegacyAIMDry
 from .legacy_history import _copy_f64, _readonly
+from .legacy_time import _UNSET, _resolve_alias, _UnsetType
 from .legacy_tintgr import _revision
 from .model import DryLBM
+
+__all__ = [
+    "LegacyAIMSteadyDry",
+    "LegacyAIMSteadyResult",
+    "scalar_zonal_basic_state",
+]
 
 
 def _positive_integer(value, name):
@@ -191,7 +200,7 @@ class LegacyAIMSteadyDry:
         max_block_bytes: int = 384 * 1024**2,
         max_workspace_bytes: int = 320 * 1024**2,
         preconditioner_shift: float = 0.0,
-    ):
+    ) -> None:
         if not isinstance(full, LegacyAIMDry) or not isinstance(zonal, LegacyAIMDry):
             raise TypeError("require two LegacyAIMDry diagnostics")
         if isinstance(nstp, (bool, np.bool_)) or not isinstance(nstp, Integral) or nstp != 1:
@@ -272,13 +281,13 @@ class LegacyAIMSteadyDry:
         )
         if self._metadata_bytes > self._metadata_estimate:
             raise RuntimeError("unexpected solver index storage")
-        self._factors = None
-        self._lapack_functions = None
-        self._factor_bytes = 0
-        self._setup_calls = 0
-        self._calls = 0
-        self._literal_target = False
-        self._lock = Lock()
+        self._factors: tuple[tuple[np.ndarray, np.ndarray, int], ...] | None = None
+        self._lapack_functions: tuple[Any, Any, Any, Any] | None = None
+        self._factor_bytes: int = 0
+        self._setup_calls: int = 0
+        self._calls: int = 0
+        self._literal_target: bool = False
+        self._lock: Lock = Lock()
 
     def _dims_for_m(self, m):
         n = self._fields * (self._T if m == 0 else self._T - m + 1)
@@ -546,7 +555,15 @@ class LegacyAIMSteadyDry:
                 break
         return x, nit, term
 
-    def solve(self, forcing_spec, *, tol=1e-10, restart=128, max_iter=512):
+    def solve(
+        self,
+        f_spec: ArrayLike | _UnsetType = _UNSET,
+        *,
+        tol: float = 1e-10,
+        restart: int = 128,
+        max_iter: int = 512,
+        forcing_spec: ArrayLike | _UnsetType = _UNSET,
+    ) -> LegacyAIMSteadyResult:
         """Solve the projected equation, independently checking its final residual.
 
         Forcing is already packed and must explicitly exclude n=0 and
@@ -555,11 +572,14 @@ class LegacyAIMSteadyDry:
         Concurrent solves on one instance or external mutation of either
         underlying model are unsupported.
         """
+        spec = _resolve_alias(
+            f_spec, forcing_spec, canonical_name="f_spec", alias_name="forcing_spec"
+        )
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("concurrent solves on one AIM solver are unsupported")
         try:
             with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
-                return self._solve(forcing_spec, tol, restart, max_iter)
+                return self._solve(spec, tol, restart, max_iter)
         finally:
             self._lock.release()
 
@@ -703,7 +723,7 @@ class LegacyAIMSteadyDry:
             ratios,
         )
 
-    def clear_factors(self):
+    def clear_factors(self) -> None:
         """Release the cached solver band factors; keep only index metadata."""
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("cannot clear factors during an AIM solve")
