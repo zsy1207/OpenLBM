@@ -44,6 +44,7 @@ from .io import (
     METADATA_REQUIRED_FORCING_ALIASES,
     STATE_ALIASES,
     _collect_time_dims,
+    _convert_resolved_fields_to_si,
     _inspect_netcdf_data_vars,
     _is_time_dim,
     _open_netcdf_dataset,
@@ -636,6 +637,7 @@ def _load_metadata_first(
     kind: str,
     allow_empty: bool,
     max_bytes: int | None,
+    convert_units: bool = False,
     metadata_required_aliases: Mapping[str, tuple[str, ...]] | None = None,
     pre_read_validate: Callable[..., None] | None = None,
     stacklevel: int = 4,
@@ -673,6 +675,7 @@ def _load_metadata_first(
             "metadata_required_aliases": metadata_required_aliases,
             "kind": kind,
             "allow_empty": allow_empty,
+            "convert_units": convert_units,
             "field_ndims": {name: len(shape) for name, shape in meta_shapes.items()},
         }
         resolved_meta = resolve_fields(
@@ -682,6 +685,11 @@ def _load_metadata_first(
             pre_read_validate(coord_lens, resolved_meta, meta_shapes, meta_dims, time_dims)
         selected_vars = tuple(key for key in resolved_meta.values() if key is not None)
         data = read_selected(ds, max_bytes=limit_bytes, variables=selected_vars)
+        if convert_units:
+            conv_fields, conv_attrs = _convert_resolved_fields_to_si(
+                data["fields"], data.get("var_attrs"), resolved_meta
+            )
+            data = {**data, "fields": conv_fields, "var_attrs": conv_attrs}
 
     resolve_fields(
         meta_shapes, alias_table, warn_unrecognized=True, stacklevel=stacklevel, **resolve_kwargs
@@ -2807,6 +2815,7 @@ class DryLBM:
         max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
         max_nlev: int | None = DEFAULT_MAX_NLEV,
         allow_empty: bool = False,
+        convert_units: bool = False,
         spectral_truncate: bool = False,
         warn_subtruncation: bool = True,
         resolved: Mapping[str, str | None] | None = None,
@@ -2827,8 +2836,15 @@ class DryLBM:
                 var_attrs=data.get("var_attrs"),
                 kind="basic-state",
                 allow_empty=allow_empty,
+                convert_units=convert_units,
                 stacklevel=4,
             )
+            if convert_units:
+                conv_fields, conv_attrs = _convert_resolved_fields_to_si(
+                    fields, data.get("var_attrs"), resolved
+                )
+                data = {**data, "fields": conv_fields, "var_attrs": conv_attrs}
+                fields = conv_fields
 
         selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
             data,
@@ -3014,6 +3030,7 @@ class DryLBM:
         max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
         max_nlev: int | None = DEFAULT_MAX_NLEV,
         allow_empty: bool = False,
+        convert_units: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a NetCDF4 file.
@@ -3023,6 +3040,8 @@ class DryLBM:
         truncation supported by both ``nlat`` and ``nlon``. Basic-state arrays
         are loaded raw by default (``spectral_truncate=False``); pass
         ``spectral_truncate=True`` to project onto truncation ``T``.
+        Pass ``convert_units=True`` to convert recognized CF units (e.g.
+        ``hPa``, ``degC``, ``km h-1``) to SI in memory; defaults to ``False``.
 
         Restores persisted ``vertical_scheme``, ``sigma_half``,
         ``hdiff_momentum_mode``, ``damping_preset``, ``hdiff_order``,
@@ -3049,6 +3068,7 @@ class DryLBM:
             kind="basic-state",
             allow_empty=allow_empty,
             max_bytes=max_bytes,
+            convert_units=convert_units,
         )
         return cls._from_io_dict(
             data,
@@ -3071,6 +3091,7 @@ class DryLBM:
         max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
         max_nlev: int | None = DEFAULT_MAX_NLEV,
         allow_empty: bool = False,
+        convert_units: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file.
@@ -3079,6 +3100,8 @@ class DryLBM:
         supported by both ``nlat`` and ``nlon``. Basic-state arrays are loaded
         raw by default (``spectral_truncate=False``); pass
         ``spectral_truncate=True`` to project onto truncation ``T``.
+        Pass ``convert_units=True`` to convert recognized CF units to SI in
+        memory; defaults to ``False``.
 
         GRIB2 stores only full-level ``sigma`` values (not ``vertical_scheme``,
         ``sigma_half``, ``hdiff_momentum_mode``, or damping/hyper-diffusion
@@ -3097,6 +3120,7 @@ class DryLBM:
             max_truncation=max_truncation,
             max_nlev=max_nlev,
             allow_empty=allow_empty,
+            convert_units=convert_units,
             **kwargs,
         )
 
@@ -3110,6 +3134,7 @@ class DryLBM:
         max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
         max_nlev: int | None = DEFAULT_MAX_NLEV,
         allow_empty: bool = False,
+        convert_units: bool = False,
         **kwargs: Any,
     ) -> DryLBM:
         """Construct a :class:`DryLBM` and load its basic state from an ``xarray.Dataset``.
@@ -3181,6 +3206,7 @@ class DryLBM:
             kind="basic-state",
             allow_empty=allow_empty,
             max_bytes=max_bytes,
+            convert_units=convert_units,
             pre_read_validate=_validate_xarray_grid_before_read,
         )
         return cls._from_io_dict(
@@ -3281,7 +3307,9 @@ class DryLBM:
                 f"Input latitude grid does not match model Gauss-Legendre latitudes "
                 f"within {_LAT_MATCH_TOL_DEG:.3e} deg tolerance "
                 f"(max deviation {max_diff:.6g} deg); "
-                f"regrid the input onto the model's Gaussian latitudes before loading"
+                f"regrid the input onto the model's Gaussian latitudes before loading "
+                f"(e.g. via openlbm.reanalysis.regrid_horizontal_to_gaussian or "
+                f"openlbm.reanalysis.prepare_basic_state)"
             )
         return flip_lat
 
@@ -3328,7 +3356,10 @@ class DryLBM:
             raise ValueError(
                 f"Input sigma levels do not match model.sigma within "
                 f"{tol:.3e} tolerance (max deviation {max_diff:.6g}); "
-                f"interpolate the input onto model.sigma before loading"
+                f"interpolate the input onto model.sigma before loading "
+                f"(e.g. via openlbm.reanalysis.interpolate_pressure_to_sigma, "
+                f"openlbm.reanalysis.interpolate_hybrid_to_sigma, or "
+                f"openlbm.reanalysis.prepare_basic_state)"
             )
         return flip_sigma
 
@@ -3405,6 +3436,7 @@ class DryLBM:
         data: Mapping[str, Any],
         *,
         allow_empty: bool = False,
+        convert_units: bool = False,
         resolved: Mapping[str, str | None] | None = None,
     ) -> dict[str, np.ndarray | None]:
         if resolved is None:
@@ -3415,8 +3447,14 @@ class DryLBM:
                 metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
                 kind="forcing",
                 allow_empty=allow_empty,
+                convert_units=convert_units,
                 stacklevel=4,
             )
+            if convert_units:
+                conv_fields, conv_attrs = _convert_resolved_fields_to_si(
+                    data["fields"], data.get("var_attrs"), resolved
+                )
+                data = {**data, "fields": conv_fields, "var_attrs": conv_attrs}
         attrs = data.get("attrs") or {}
         attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
         selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
@@ -3449,6 +3487,7 @@ class DryLBM:
         allow_empty: bool = False,
         *,
         max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        convert_units: bool = False,
     ) -> dict[str, np.ndarray | None]:
         """Read and orient forcing fields from a NetCDF4 or GRIB2 file.
 
@@ -3457,7 +3496,9 @@ class DryLBM:
         tendency ``standard_name`` / SI ``units`` metadata. Short ambiguous
         names such as ``q``/``Q`` or ``q1`` require explicit temperature-tendency
         ``standard_name`` or SI ``units`` (``K s-1``) so metadata-free specific
-        humidity is never coerced into heating.
+        humidity is never coerced into heating. Pass ``convert_units=True`` to
+        convert recognized CF tendency units (e.g. ``K day-1``) to SI in memory;
+        defaults to ``False``.
 
         .. note::
             Legacy forcing files that used bare state names (``T``, ``vor``,
@@ -3469,7 +3510,9 @@ class DryLBM:
         p = Path(path)
         if is_grib_path(p):
             data = read_grib(p, max_bytes=max_bytes)
-            return self._read_forcing_from_io_dict(data, allow_empty=allow_empty)
+            return self._read_forcing_from_io_dict(
+                data, allow_empty=allow_empty, convert_units=convert_units
+            )
 
         data, resolved_meta, _fallback_shapes = _load_metadata_first(
             p,
@@ -3479,6 +3522,7 @@ class DryLBM:
             kind="forcing",
             allow_empty=allow_empty,
             max_bytes=max_bytes,
+            convert_units=convert_units,
         )
         return self._read_forcing_from_io_dict(
             data, allow_empty=allow_empty, resolved=resolved_meta
@@ -3490,13 +3534,16 @@ class DryLBM:
         allow_empty: bool = False,
         *,
         max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        convert_units: bool = False,
     ) -> dict[str, np.ndarray | None]:
         """Read and orient forcing fields from an ``xarray.Dataset``.
 
         Resolves variables to ``forcing_vor``, ``forcing_div``, ``forcing_T``,
         and ``forcing_ps`` using :data:`~openlbm.io.FORCING_ALIASES` and CF-1.8
         tendency ``standard_name`` / SI ``units`` metadata, applying the same
-        axis, unit, and orientation checks as :meth:`read_forcing`.
+        axis, unit, and orientation checks as :meth:`read_forcing`. Pass
+        ``convert_units=True`` to convert recognized CF tendency units (e.g.
+        ``K day-1``) to SI in memory; defaults to ``False``.
         """
         data, resolved_meta, _fallback_shapes = _load_metadata_first(
             dataset,
@@ -3506,6 +3553,7 @@ class DryLBM:
             kind="forcing",
             allow_empty=allow_empty,
             max_bytes=max_bytes,
+            convert_units=convert_units,
         )
         return self._read_forcing_from_io_dict(
             data, allow_empty=allow_empty, resolved=resolved_meta
@@ -3518,13 +3566,16 @@ class DryLBM:
         time_index: int = -1,
         allow_empty: bool = False,
         max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+        convert_units: bool = False,
     ) -> dict[str, np.ndarray | None]:
         """Read and orient a grid-space perturbation state from NetCDF4 or GRIB2.
 
         Resolves variables to ``u``, ``v``, ``vor``, ``div``, ``T``, and ``ps``
         using :data:`~openlbm.io.STATE_ALIASES`. When loading a multi-step
         NetCDF trajectory file with a leading ``time`` dimension, selects
-        ``time_index`` (default ``-1``, the final saved snapshot).
+        ``time_index`` (default ``-1``, the final saved snapshot). Pass
+        ``convert_units=True`` to convert recognized CF units to SI in memory;
+        defaults to ``False``.
         """
         idx = _require_int(time_index, "time_index")
 
@@ -3537,6 +3588,7 @@ class DryLBM:
                 var_attrs=data.get("var_attrs"),
                 kind="state",
                 allow_empty=allow_empty,
+                convert_units=convert_units,
                 stacklevel=3,
             )
             attrs = data.get("attrs") or {}
@@ -3618,6 +3670,7 @@ class DryLBM:
                     var_attrs=meta_attrs,
                     kind="state",
                     allow_empty=allow_empty,
+                    convert_units=convert_units,
                     warn_unrecognized=False,
                     field_ndims=meta_ndims,
                 )
@@ -3674,6 +3727,7 @@ class DryLBM:
                 var_attrs=meta_attrs,
                 kind="state",
                 allow_empty=allow_empty,
+                convert_units=convert_units,
                 warn_unrecognized=True,
                 field_ndims=meta_ndims,
                 stacklevel=3,
@@ -3682,6 +3736,11 @@ class DryLBM:
             attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
             _validate_selected_time_axes(data, selected_vars)
             sliced_data = data
+        if convert_units:
+            conv_fields, conv_attrs = _convert_resolved_fields_to_si(
+                sliced_data["fields"], sliced_data.get("var_attrs"), resolved
+            )
+            sliced_data = {**sliced_data, "fields": conv_fields, "var_attrs": conv_attrs}
         selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
             sliced_data,
             resolved,

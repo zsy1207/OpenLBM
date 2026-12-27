@@ -1,0 +1,491 @@
+"""Tests for public unit conversion API, opt-in loader convert_units, and openlbm.reanalysis."""
+
+from __future__ import annotations
+
+import warnings
+from pathlib import Path
+
+import numpy as np
+import openlbm
+import pytest
+import xarray as xr
+from openlbm import (
+    DryLBM,
+    convert_fields_to_si,
+    interpolate_hybrid_to_sigma,
+    interpolate_pressure_to_sigma,
+    prepare_basic_state,
+    reanalysis,
+    regrid_horizontal_to_gaussian,
+)
+from openlbm.io import write_grib, write_netcdf
+
+
+def _make_si_basic_state_dataset(model: DryLBM) -> tuple[xr.Dataset, dict[str, np.ndarray]]:
+    rng = np.random.default_rng(42)
+    shape_3d = (model.nlev, model.nlat, model.nlon)
+    shape_2d = (model.nlat, model.nlon)
+    u = rng.normal(5.0, 2.0, size=shape_3d)
+    v = rng.normal(0.0, 1.5, size=shape_3d)
+    t = 260.0 + rng.normal(0.0, 5.0, size=shape_3d)
+    ps = 100000.0 + rng.normal(0.0, 500.0, size=shape_2d)
+    fields = {"u": u, "v": v, "T": t, "ps": ps}
+    ds = model.to_xarray(fields)
+    return ds, fields
+
+
+def test_public_exports() -> None:
+    """Top-level openlbm exports convert_fields_to_si, reanalysis, and primary helpers."""
+    assert openlbm.convert_fields_to_si is convert_fields_to_si
+    assert openlbm.reanalysis is reanalysis
+    assert openlbm.prepare_basic_state is prepare_basic_state
+    assert openlbm.regrid_horizontal_to_gaussian is regrid_horizontal_to_gaussian
+    assert openlbm.interpolate_pressure_to_sigma is interpolate_pressure_to_sigma
+    assert openlbm.interpolate_hybrid_to_sigma is interpolate_hybrid_to_sigma
+
+    out_fields, out_attrs = convert_fields_to_si(
+        {
+            "T": np.array([0.0, 20.0]),
+            "ps": np.array([1013.25]),
+            "forcing_T": np.array([8.64]),
+        },
+        {
+            "T": {"units": "degC"},
+            "ps": {"units": "hPa"},
+            "forcing_T": {"units": "K day-1"},
+        },
+    )
+    np.testing.assert_allclose(out_fields["T"], [273.15, 293.15])
+    np.testing.assert_allclose(out_fields["ps"], [101325.0])
+    np.testing.assert_allclose(out_fields["forcing_T"], [1e-4])
+    assert out_attrs["T"]["units"] == "K"
+    assert out_attrs["ps"]["units"] == "Pa"
+    assert out_attrs["forcing_T"]["units"] == "K s-1"
+
+
+def test_from_xarray_and_from_netcdf_convert_units(tmp_path: Path) -> None:
+    """convert_units=True matches pre-converted SI arrays while default False raises ValueError."""
+    with DryLBM(truncation=5, nlev=4) as ref:
+        ds_si, si_fields = _make_si_basic_state_dataset(ref)
+
+    ds_non_si = ds_si.copy(deep=True)
+    ds_non_si["u"] = (ds_si["u"].dims, si_fields["u"] * 3.6, {"units": "km h-1"})
+    ds_non_si["v"] = (ds_si["v"].dims, si_fields["v"], {"units": "m s-1"})
+    ds_non_si["T"] = (
+        ds_si["T"].dims,
+        si_fields["T"] - 273.15,
+        {"units": "degC", "standard_name": "air_temperature"},
+    )
+    ds_non_si["ps"] = (
+        ds_si["ps"].dims,
+        si_fields["ps"] / 100.0,
+        {"units": "hPa", "standard_name": "surface_air_pressure"},
+    )
+
+    # Default strict behavior must still raise ValueError with actionable hints.
+    with pytest.raises(ValueError, match="convert_units=True") as exc_xr:
+        DryLBM.from_xarray(ds_non_si, truncation=5)
+    assert "convert_fields_to_si" in str(exc_xr.value)
+    assert "openlbm convert" in str(exc_xr.value)
+
+    # Opt-in convert_units=True on from_xarray matches SI inputs identically.
+    with DryLBM.from_xarray(ds_si, truncation=5) as m_si:
+        bs_si = m_si.get_basic_state()
+    with DryLBM.from_xarray(ds_non_si, truncation=5, convert_units=True) as m_conv:
+        bs_conv = m_conv.get_basic_state()
+    for name in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(bs_conv[name], bs_si[name], rtol=1e-13, atol=1e-12)
+
+    # Same check through NetCDF4 file on disk.
+    nc_path = tmp_path / "non_si_basic.nc"
+    write_netcdf(
+        nc_path,
+        {
+            "u": si_fields["u"] * 3.6,
+            "v": si_fields["v"],
+            "T": si_fields["T"] - 273.15,
+            "ps": si_fields["ps"] / 100.0,
+        },
+        sigma=ds_si["sigma"].values,
+        sigma_half=ds_si["sigma_half"].values,
+        lat=ds_si["lat"].values,
+        lon=ds_si["lon"].values,
+        attrs={
+            "truncation": 5,
+            "vertical_coord_type": "sigma",
+            "vertical_scheme": "simmons_burridge",
+            "hdiff_momentum_mode": "shifted",
+        },
+        var_attrs={
+            "u": {"units": "km h-1"},
+            "v": {"units": "m s-1"},
+            "T": {"units": "degC", "standard_name": "air_temperature"},
+            "ps": {"units": "hPa", "standard_name": "surface_air_pressure"},
+        },
+    )
+    with pytest.raises(ValueError, match="Unsupported units"):
+        DryLBM.from_netcdf(nc_path, truncation=5)
+    with DryLBM.from_netcdf(nc_path, truncation=5, convert_units=True) as m_nc:
+        bs_nc = m_nc.get_basic_state()
+    for name in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(bs_nc[name], bs_si[name], rtol=1e-13, atol=1e-12)
+
+
+@pytest.mark.grib
+def test_from_grib_accepts_convert_units_flag(tmp_path: Path) -> None:
+    """DryLBM.from_grib accepts convert_units=True and matches default loading."""
+    pytest.importorskip("eccodes")
+    with DryLBM(truncation=5, nlev=4) as ref:
+        _, si_fields = _make_si_basic_state_dataset(ref)
+        grib_path = tmp_path / "basic.grib2"
+        write_grib(grib_path, si_fields, sigma=ref.sigma, lat=ref.lat, lon=ref.lon)
+
+    with (
+        DryLBM.from_grib(
+            grib_path,
+            truncation=5,
+            vertical_scheme="simmons_burridge",
+            hdiff_momentum_mode="shifted",
+        ) as m_default,
+        DryLBM.from_grib(
+            grib_path,
+            truncation=5,
+            vertical_scheme="simmons_burridge",
+            hdiff_momentum_mode="shifted",
+            convert_units=True,
+        ) as m_conv,
+    ):
+        for name in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(
+                m_conv.get_basic_state()[name], m_default.get_basic_state()[name]
+            )
+
+
+def test_read_forcing_and_read_state_convert_units(tmp_path: Path) -> None:
+    """read_forcing_xarray, read_forcing, and read_state convert units only when opted in."""
+    with DryLBM(truncation=5, nlev=4) as model:
+        heating_si = np.full((model.nlev, model.nlat, model.nlon), 2.0 / 86400.0, dtype=np.float64)
+        ds_si = model.to_xarray({"forcing_T": heating_si})
+
+        ds_kday = xr.Dataset(
+            data_vars={
+                "forcing_T": (
+                    ("sigma", "lat", "lon"),
+                    heating_si * 86400.0,
+                    {"units": "K day-1", "standard_name": "tendency_of_air_temperature"},
+                )
+            },
+            coords={"sigma": model.sigma, "lat": model.lat, "lon": model.lon},
+            attrs={"vertical_coord_type": "sigma"},
+        )
+
+        # Default False raises ValueError with updated hints.
+        with pytest.raises(ValueError, match="convert_units=True"):
+            model.read_forcing_xarray(ds_kday)
+
+        # Opt-in True produces identical arrays to SI input.
+        f_si = model.read_forcing_xarray(ds_si)
+        f_conv = model.read_forcing_xarray(ds_kday, convert_units=True)
+        assert f_si["forcing_T"] is not None and f_conv["forcing_T"] is not None
+        np.testing.assert_allclose(f_conv["forcing_T"], f_si["forcing_T"], rtol=1e-14)
+
+        # Metadata-gated alias `q` with K day-1 is accepted with convert_units=True,
+        # while specific humidity `q` in kg kg-1 is still rejected.
+        ds_q_heat = xr.Dataset(
+            data_vars={"q": (("sigma", "lat", "lon"), heating_si * 86400.0, {"units": "K day-1"})},
+            coords={"sigma": model.sigma, "lat": model.lat, "lon": model.lon},
+            attrs={"vertical_coord_type": "sigma"},
+        )
+        with pytest.raises(ValueError):
+            model.read_forcing_xarray(ds_q_heat)
+        f_q = model.read_forcing_xarray(ds_q_heat, convert_units=True)
+        assert f_q["forcing_T"] is not None
+        np.testing.assert_allclose(f_q["forcing_T"], heating_si, rtol=1e-14)
+
+        ds_q_humid = xr.Dataset(
+            data_vars={
+                "q": (("sigma", "lat", "lon"), np.full_like(heating_si, 0.01), {"units": "kg kg-1"})
+            },
+            coords={"sigma": model.sigma, "lat": model.lat, "lon": model.lon},
+            attrs={"vertical_coord_type": "sigma"},
+        )
+        with pytest.raises(ValueError):
+            model.read_forcing_xarray(ds_q_humid, convert_units=True)
+
+        # NetCDF read_forcing with convert_units=True
+        f_nc = tmp_path / "forcing_kday.nc"
+        write_netcdf(
+            f_nc,
+            {"forcing_T": heating_si * 86400.0},
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            var_attrs={"forcing_T": {"units": "K day-1"}},
+        )
+        with pytest.raises(ValueError):
+            model.read_forcing(f_nc)
+        f_nc_conv = model.read_forcing(f_nc, convert_units=True)
+        assert f_nc_conv["forcing_T"] is not None
+        np.testing.assert_allclose(f_nc_conv["forcing_T"], heating_si, rtol=1e-14)
+
+        # NetCDF read_state with convert_units=True (hPa and degC difference/absolute)
+        ps_pa = np.full((model.nlat, model.nlon), 101325.0, dtype=np.float64)
+        t_k = np.full((model.nlev, model.nlat, model.nlon), 280.15, dtype=np.float64)
+        s_nc = tmp_path / "state_non_si.nc"
+        write_netcdf(
+            s_nc,
+            {"T": t_k - 273.15, "ps": ps_pa / 100.0},
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            var_attrs={"T": {"units": "degC"}, "ps": {"units": "hPa"}},
+        )
+        with pytest.raises(ValueError):
+            model.read_state(s_nc)
+        st = model.read_state(s_nc, convert_units=True)
+        assert st["T"] is not None and st["ps"] is not None
+        np.testing.assert_allclose(st["T"], t_k, rtol=1e-14)
+        np.testing.assert_allclose(st["ps"], ps_pa, rtol=1e-14)
+
+
+def test_convert_units_still_rejects_grid_relative_winds() -> None:
+    """x_wind and y_wind remain rejected even when convert_units=True."""
+    with DryLBM(truncation=5, nlev=4) as model:
+        ds = xr.Dataset(
+            data_vars={
+                "u": (
+                    ("sigma", "lat", "lon"),
+                    np.ones((model.nlev, model.nlat, model.nlon)),
+                    {"units": "km h-1", "standard_name": "x_wind"},
+                ),
+            },
+            coords={"sigma": model.sigma, "lat": model.lat, "lon": model.lon},
+            attrs={
+                "vertical_coord_type": "sigma",
+                "vertical_scheme": "simmons_burridge",
+                "hdiff_momentum_mode": "shifted",
+            },
+        )
+        with pytest.raises(ValueError, match="grid-relative CF wind 'x_wind'"):
+            DryLBM.from_xarray(ds, truncation=5, convert_units=True)
+
+
+def test_regrid_horizontal_to_gaussian_and_mask_propagation() -> None:
+    """Horizontal regridding handles descending lat, [-180, 180) lon, NaN propagation, and regional rejection."""
+    src_lat = np.linspace(90.0, -90.0, 19, dtype=np.float64)
+    src_lon = np.linspace(-180.0, 180.0, 36, endpoint=False, dtype=np.float64)
+    field = np.cos(np.deg2rad(src_lat))[:, None] * np.cos(np.deg2rad(src_lon))[None, :]
+
+    with DryLBM(truncation=5, nlev=4) as model:
+        remapped = regrid_horizontal_to_gaussian(field, src_lat, src_lon, model.lat, model.lon)
+        assert remapped.shape == (model.nlat, model.nlon)
+        expected = np.cos(np.deg2rad(model.lat))[:, None] * np.cos(np.deg2rad(model.lon))[None, :]
+        np.testing.assert_allclose(remapped, expected, atol=0.03)
+
+        # Single NaN at lat=+10 deg propagates strictly to the affected T5 stencil (~10.57 deg).
+        field_nan = field.copy()
+        field_nan[8, 18] = np.nan
+        remapped_nan = regrid_horizontal_to_gaussian(
+            field_nan, src_lat, src_lon, model.lat, model.lon
+        )
+        assert np.any(np.isnan(remapped_nan))
+
+        # Regional latitude subset must be rejected.
+        reg_lat = np.linspace(-30.0, 30.0, 13, dtype=np.float64)
+        reg_field = np.ones((reg_lat.size, src_lon.size), dtype=np.float64)
+        with pytest.raises(ValueError, match="global latitude coverage is required"):
+            regrid_horizontal_to_gaussian(reg_field, reg_lat, src_lon, model.lat, model.lon)
+
+
+def test_interpolate_pressure_to_sigma_exact_and_guardrails() -> None:
+    """Pressure-to-sigma reproduces linear-in-ln(p) profiles and enforces top/underground guards."""
+    plev_pa = np.array([1000.0, 10000.0, 50000.0, 85000.0, 95000.0, 100000.0], dtype=np.float64)
+    ps_pa = np.array([[98000.0, 101000.0]], dtype=np.float64)
+    # Field is exact linear function of ln(p): f(p) = 200 + 20 * ln(p / 1000)
+    field_p = np.broadcast_to(
+        (200.0 + 20.0 * np.log(plev_pa / 1000.0))[:, None, None], (plev_pa.size, 1, 2)
+    ).copy()
+
+    target_sigma = np.array([0.05, 0.5, 0.99], dtype=np.float64)
+    # Also test descending plev_pa auto-orientation.
+    out, anchored = interpolate_pressure_to_sigma(field_p[::-1], plev_pa[::-1], ps_pa, target_sigma)
+    assert not np.any(anchored)
+    for k in (0, 1):
+        expected = 200.0 + 20.0 * np.log((target_sigma[k] * ps_pa) / 1000.0)
+        np.testing.assert_allclose(out[k], expected, rtol=1e-13)
+    # Near-surface sigma=0.99 is unbracketed without anchors (970.2 hPa > 950 hPa; 999.9 hPa <= 1000 hPa).
+    assert np.isnan(out[2, 0, 0])
+    assert np.isfinite(out[2, 0, 1])
+
+    # With anchor, sigma=0.99 at column 0 is cleanly bracketed and marked anchored.
+    anchor_p = ps_pa * np.exp(-reanalysis.GRAVITY * 2.0 / (reanalysis.RD_DRY * 290.0))
+    anchor_val = 200.0 + 20.0 * np.log(anchor_p / 1000.0)
+    out_a, anchored_a = interpolate_pressure_to_sigma(
+        field_p, plev_pa, ps_pa, target_sigma, anchor_field=anchor_val, anchor_pressure_pa=anchor_p
+    )
+    assert anchored_a[2, 0, 0] and not anchored_a[2, 0, 1]
+    expected_2 = 200.0 + 20.0 * np.log((target_sigma[2] * ps_pa) / 1000.0)
+    np.testing.assert_allclose(out_a[2], expected_2, rtol=1e-13)
+
+    # Top extrapolation must yield NaN.
+    out_top, _ = interpolate_pressure_to_sigma(
+        field_p, plev_pa, ps_pa, np.array([0.001], dtype=np.float64)
+    )
+    assert np.all(np.isnan(out_top))
+
+
+def test_interpolate_hybrid_to_sigma_ap_and_a_p0() -> None:
+    """Hybrid-sigma-pressure interpolation handles ap/b and a/b/p0, reversed levels, anchors, and NaNs."""
+    p0 = 100000.0
+    a = np.array([0.005, 0.05, 0.15, 0.10, 0.02, 0.0], dtype=np.float64)
+    b = np.array([0.0, 0.0, 0.10, 0.45, 0.80, 0.96], dtype=np.float64)
+    ap = a * p0
+    ps_pa = np.array([[90000.0, 101325.0]], dtype=np.float64)
+
+    p_3d = ap[:, None, None] + b[:, None, None] * ps_pa[None, :, :]
+    # Exact linear function of ln(p)
+    field_hyb = 210.0 + 15.0 * np.log(p_3d / 1000.0)
+    target_sigma = np.array([0.05, 0.5, 0.90], dtype=np.float64)
+
+    out_ap, anchored_ap = interpolate_hybrid_to_sigma(field_hyb, ps_pa, target_sigma, ap=ap, b=b)
+    out_a, anchored_a = interpolate_hybrid_to_sigma(
+        field_hyb[::-1], ps_pa, target_sigma, a=a[::-1], b=b[::-1], p0=p0
+    )
+    assert not np.any(anchored_ap)
+    assert not np.any(anchored_a)
+    np.testing.assert_allclose(out_ap, out_a, rtol=1e-14)
+    for k in range(target_sigma.size):
+        expected = 210.0 + 15.0 * np.log((target_sigma[k] * ps_pa) / 1000.0)
+        np.testing.assert_allclose(out_ap[k], expected, rtol=1e-13)
+
+    # Near-surface sigma=0.99 is deeper than b[-1]=0.96 -> NaN without anchor, exact with anchor.
+    sigma_deep = np.array([0.99], dtype=np.float64)
+    out_no_anc, _ = interpolate_hybrid_to_sigma(field_hyb, ps_pa, sigma_deep, ap=ap, b=b)
+    assert np.all(np.isnan(out_no_anc))
+
+    anchor_p = ps_pa * np.exp(-reanalysis.GRAVITY * 2.0 / (reanalysis.RD_DRY * 290.0))
+    anchor_val = 210.0 + 15.0 * np.log(anchor_p / 1000.0)
+    out_anc, is_anc = interpolate_hybrid_to_sigma(
+        field_hyb,
+        ps_pa,
+        sigma_deep,
+        ap=ap,
+        b=b,
+        anchor_field=anchor_val,
+        anchor_pressure_pa=anchor_p,
+    )
+    assert np.all(is_anc)
+    np.testing.assert_allclose(
+        out_anc[0], 210.0 + 15.0 * np.log((0.99 * ps_pa) / 1000.0), rtol=1e-13
+    )
+
+    # Top extrapolation yields NaN.
+    out_top, _ = interpolate_hybrid_to_sigma(
+        field_hyb, ps_pa, np.array([0.001], dtype=np.float64), ap=ap, b=b
+    )
+    assert np.all(np.isnan(out_top))
+
+    # Missing p0 when a is provided raises clear ValueError.
+    with pytest.raises(ValueError, match="p0"):
+        interpolate_hybrid_to_sigma(field_hyb, ps_pa, target_sigma, a=a, b=b)
+
+
+def test_prepare_basic_state_pressure_and_hybrid_load_zero_warnings(tmp_path: Path) -> None:
+    """prepare_basic_state returns an xarray.Dataset that loads into DryLBM.from_xarray with zero warnings."""
+    # 1. Pressure-level dataset (in-memory xarray.Dataset + optional NetCDF output)
+    ds_pl = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+    out_nc = tmp_path / "prepared_pl.nc"
+    ds_native_pl = prepare_basic_state(
+        ds_pl,
+        truncation=7,
+        nlev=5,
+        use_surface_anchors=True,
+        output_path=out_nc,
+    )
+    assert isinstance(ds_native_pl, xr.Dataset)
+    assert out_nc.exists()
+
+    with warnings.catch_warnings(record=True) as caught_pl:
+        warnings.simplefilter("always")
+        with DryLBM.from_xarray(ds_native_pl, spectral_truncate=True) as model_pl:
+            assert (model_pl.truncation, model_pl.nlev) == (7, 5)
+            bs_pl = model_pl.get_basic_state()
+            assert all(np.isfinite(arr).all() for arr in bs_pl.values())
+    assert not caught_pl, f"Unexpected warnings: {[str(w.message) for w in caught_pl]}"
+
+    # 2. Hybrid-sigma-pressure datasets (both ap/b and a/b/p0 forms)
+    for use_a_p0 in (False, True):
+        ds_hyb = reanalysis.make_synthetic_hybrid_dataset(n_lat=37, n_lon=72, use_a_p0=use_a_p0)
+        ds_native_hyb = prepare_basic_state(ds_hyb, truncation=7, nlev=5)
+        assert isinstance(ds_native_hyb, xr.Dataset)
+        with warnings.catch_warnings(record=True) as caught_hyb:
+            warnings.simplefilter("always")
+            with DryLBM.from_xarray(ds_native_hyb, spectral_truncate=True) as model_hyb:
+                assert (model_hyb.truncation, model_hyb.nlev) == (7, 5)
+                bs_hyb = model_hyb.get_basic_state()
+                assert all(np.isfinite(arr).all() for arr in bs_hyb.values())
+        assert not caught_hyb, f"Unexpected warnings: {[str(w.message) for w in caught_hyb]}"
+
+
+def test_prepare_basic_state_guardrails_mslp_regional_and_top() -> None:
+    """prepare_basic_state rejects MSLP, regional latitude subsets, and unbracketed top sigma."""
+    ds_pl = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+
+    # 1. MSLP instead of true ps -> ValueError
+    ds_mslp = ds_pl.drop_vars("sp").assign(
+        msl=(
+            ("latitude", "longitude"),
+            ds_pl["sp"].values.copy(),
+            {"units": "Pa", "standard_name": "air_pressure_at_mean_sea_level"},
+        )
+    )
+    with pytest.raises(ValueError, match="mean sea-level pressure"):
+        prepare_basic_state(ds_mslp, truncation=7, nlev=5, use_surface_anchors=True)
+
+    # 2. Regional latitude subset -> ValueError
+    ds_regional = ds_pl.sel(latitude=slice(40.0, -40.0))
+    with pytest.raises(ValueError, match="global latitude coverage is required"):
+        prepare_basic_state(ds_regional, truncation=7, nlev=5, use_surface_anchors=True)
+
+    # 3. Unbracketed top sigma level -> ValueError
+    ds_low_top = ds_pl.sel(level=ds_pl["level"] >= 200.0)
+    with pytest.raises(ValueError, match="top extrapolation is disallowed"):
+        prepare_basic_state(ds_low_top, truncation=7, nlev=20, use_surface_anchors=True)
+
+
+def test_model_grid_and_sigma_error_hints_reference_reanalysis() -> None:
+    """DryLBM latitude and sigma mismatch errors point callers to openlbm.reanalysis."""
+    with DryLBM(truncation=5, nlev=4) as model:
+        reg_lat = np.linspace(-90.0, 90.0, model.nlat, dtype=np.float64)
+        ds_bad_lat = xr.Dataset(
+            data_vars={
+                "T": (
+                    ("sigma", "lat", "lon"),
+                    np.full((model.nlev, model.nlat, model.nlon), 270.0),
+                    {"units": "K"},
+                )
+            },
+            coords={"sigma": model.sigma, "lat": reg_lat, "lon": model.lon},
+            attrs={
+                "vertical_coord_type": "sigma",
+                "vertical_scheme": "simmons_burridge",
+                "hdiff_momentum_mode": "shifted",
+            },
+        )
+        with pytest.raises(ValueError, match=r"openlbm\.reanalysis\.regrid_horizontal_to_gaussian"):
+            DryLBM.from_xarray(ds_bad_lat, truncation=5)
+
+        wrong_sigma = np.linspace(0.9, 0.1, model.nlev, dtype=np.float64)
+        ds_bad_sigma = xr.Dataset(
+            data_vars={
+                "forcing_T": (
+                    ("sigma", "lat", "lon"),
+                    np.zeros((model.nlev, model.nlat, model.nlon)),
+                    {"units": "K s-1"},
+                )
+            },
+            coords={"sigma": wrong_sigma, "lat": model.lat, "lon": model.lon},
+            attrs={"vertical_coord_type": "sigma"},
+        )
+        with pytest.raises(ValueError, match=r"openlbm\.reanalysis\.interpolate_pressure_to_sigma"):
+            model.read_forcing_xarray(ds_bad_sigma)
