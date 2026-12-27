@@ -343,14 +343,13 @@ def test_linux_ccache_ci_contract():
         for s in wheels_job["steps"]
         if s.get("name") == "Cache sdist sccache compiler objects (Windows)"
     )
-
     expected_hash = "hashFiles('CMakeLists.txt', 'cpp/**', 'tests/*.cpp', 'tests/*.c')"
     expected_sdist_hash = "hashFiles('CMakeLists.txt', 'cpp/**')"
     expected_compiler_caches = [
         (linux_cache, "${{ runner.os }}-build-ccache-v3-", expected_hash),
         (win_cache, "${{ runner.os }}-build-sccache-v2-", expected_hash),
-        (cpp_linux_cache, "${{ runner.os }}-cpp-ccache-v2-", expected_hash),
-        (cpp_win_cache, "${{ runner.os }}-cpp-sccache-", expected_hash),
+        (cpp_linux_cache, "${{ runner.os }}-cpp-${{ matrix.compiler }}-ccache-v2-", expected_hash),
+        (cpp_win_cache, "${{ runner.os }}-cpp-${{ matrix.compiler }}-sccache-", expected_hash),
         (sdist_linux_cache, "${{ runner.os }}-sdist-ccache-", expected_sdist_hash),
         (sdist_win_cache, "${{ runner.os }}-sdist-sccache-", expected_sdist_hash),
     ]
@@ -395,17 +394,111 @@ def test_linux_ccache_ci_contract():
     assert stats_step["if"] == "runner.os == 'Linux' && always()"
     assert "ccache -s -v || true" in stats_step["run"]
 
+    cpp_linux_compilers = {
+        entry["compiler"]
+        for entry in cpp_job["strategy"]["matrix"]["include"]
+        if entry["os"] == "ubuntu-latest"
+    }
+    assert cpp_linux_compilers == {"gcc", "clang"}
+
     cpp_build = next(
         s
         for s in cpp_job["steps"]
         if s.get("name") == "Configure and build C++ libraries and tests with CMake (Linux)"
     )
+    assert cpp_build["if"] == "runner.os == 'Linux'"
     assert "-DCMAKE_C_COMPILER_LAUNCHER=ccache" in cpp_build["run"]
     assert "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" in cpp_build["run"]
 
     assert "CMAKE_C_COMPILER_LAUNCHER=ccache" in agents_md
     assert "CMAKE_CXX_COMPILER_LAUNCHER=ccache" in agents_md
     assert "/usr/lib/ccache" in agents_md
+
+
+def test_cpp_tests_compiler_matrix_ci_contract():
+    yaml = pytest.importorskip("yaml")
+    repo_root = Path(__file__).resolve().parents[1]
+    ci_doc = yaml.load(
+        (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    cmake_text = (repo_root / "CMakeLists.txt").read_text(encoding="utf-8")
+
+    cpp_job = ci_doc["jobs"]["cpp-tests"]
+    assert "${{ matrix.compiler }}" in cpp_job["name"]
+
+    matrix = cpp_job["strategy"]["matrix"]
+    assert "os" not in matrix
+    assert matrix["include"] == [
+        {"os": "ubuntu-latest", "compiler": "gcc"},
+        {"os": "ubuntu-latest", "compiler": "clang"},
+        {"os": "windows-latest", "compiler": "msvc"},
+        {"os": "windows-latest", "compiler": "clang-cl"},
+    ]
+
+    steps = cpp_job["steps"]
+    expected_hash = "hashFiles('CMakeLists.txt', 'cpp/**', 'tests/*.cpp', 'tests/*.c')"
+    win_cache = next(
+        s for s in steps if s.get("name") == "Cache sccache compiler objects (Windows)"
+    )
+    assert (
+        win_cache["with"]["key"]
+        == f"${{{{ runner.os }}}}-cpp-${{{{ matrix.compiler }}}}-sccache-${{{{ {expected_hash} }}}}"
+    )
+    assert (
+        win_cache["with"]["restore-keys"].strip()
+        == "${{ runner.os }}-cpp-${{ matrix.compiler }}-sccache-"
+    )
+
+    ubuntu_install = next(
+        s for s in steps if s.get("name") == "Install C++ build dependencies (Ubuntu)"
+    )
+    assert "clang" in ubuntu_install["run"]
+    assert "libomp-dev" in ubuntu_install["run"]
+
+    linux_build = next(
+        s
+        for s in steps
+        if s.get("name") == "Configure and build C++ libraries and tests with CMake (Linux)"
+    )
+    assert "-DOPENLBM_WERROR=ON" in linux_build["run"]
+    assert "-DCMAKE_C_COMPILER=clang" in linux_build["run"]
+    assert "-DCMAKE_CXX_COMPILER=clang++" in linux_build["run"]
+
+    win_build = next(
+        s
+        for s in steps
+        if s.get("name") == "Configure and build C++ libraries and tests with CMake (Windows)"
+    )
+    assert win_build["if"] == "runner.os == 'Windows'"
+    assert "export CC=clang-cl" in win_build["run"]
+    assert "export CXX=clang-cl" in win_build["run"]
+    assert "-DCMAKE_C_COMPILER=clang-cl" in win_build["run"]
+    assert "-DCMAKE_CXX_COMPILER=clang-cl" in win_build["run"]
+    assert "run_with_sccache.sh" in win_build["run"]
+    assert "-G Ninja" in win_build["run"]
+    assert "-DOPENLBM_WERROR=ON" in win_build["run"]
+    assert "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded" in win_build["run"]
+
+    ctest_step = next(s for s in steps if s.get("name") == "Run C++ unit and API tests with CTest")
+    assert "if" not in ctest_step
+    assert (
+        "ctest --test-dir build -C Release --output-on-failure --no-tests=error"
+        in ctest_step["run"]
+    )
+
+    clang_cl_block = re.search(
+        r'if\(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"\)(.*?)elseif\(MSVC\)',
+        cmake_text,
+        re.DOTALL,
+    )
+    assert clang_cl_block is not None
+    block_text = clang_cl_block.group(1)
+    assert (
+        'COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma"'
+        in block_text
+    )
+    assert 'COMPILE_OPTIONS "/arch:AVX2;/clang:-fno-lto"' in block_text
 
 
 @pytest.mark.skipif(
