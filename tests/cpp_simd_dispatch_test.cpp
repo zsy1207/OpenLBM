@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 #include "openlbm/c_api.hpp"
@@ -75,9 +76,11 @@ struct DispatchRunResult {
     std::vector<double> op_apply;
     std::vector<double> op_gw;
     std::vector<double> gmres_x;
+    std::vector<double> gmres_lowmem_x;
     std::vector<double> gcrodr_x;
     std::vector<double> bicgstab_x;
     OpenLBMSolveInfoEx gmres_info{};
+    OpenLBMSolveInfoEx gmres_lowmem_info{};
     OpenLBMSolveInfoEx gcrodr_info{};
     OpenLBMSolveInfoEx bicgstab_info{};
 };
@@ -180,6 +183,10 @@ DispatchRunResult run_workload() {
 
     res.gmres_x.assign(N, 0.0);
     openlbm::solve_gmres_ex(g, op, rhs.data(), res.gmres_x.data(), 1e-10, 200, 40, &res.gmres_info);
+
+    res.gmres_lowmem_x.assign(N, 0.0);
+    openlbm::solve_gmres_lowmem_ex(g, op, rhs.data(), res.gmres_lowmem_x.data(), 1e-10, 200, 40,
+                                   &res.gmres_lowmem_info);
 
     res.gcrodr_x.assign(N, 0.0);
     openlbm::solve_gcrodr_ex(g, op, rhs.data(), res.gcrodr_x.data(), 1e-10, 200, 40,
@@ -310,11 +317,11 @@ void test_gcrodr_restart_tile_kernel_parity() {
         int j_cur;
         int k_new;
     };
-    // Cover k_old == 0, k_old/k_new not divisible by 4, full tile (512), multi-subtile
-    // with partial tail (649 = 512 + 137), and single partial sub-tile (19 < 64).
+    // Cover k_old == 0, k_old/k_new not divisible by 4, partial tails (len < 8 and len % 8 != 0),
+    // full tile (512), and multi-tile grids with partial tail (515 = 512 + 3, 649 = 512 + 137).
     const Case cases[] = {
-        {19, 0, 9, 5},  {64, 3, 6, 5},  {65, 3, 6, 5},
-        {137, 7, 6, 5}, {512, 5, 7, 7}, {649, 9, 8, 11},
+        {5, 0, 7, 3},  {7, 3, 5, 1},   {19, 0, 9, 5},  {64, 3, 6, 5},  {65, 3, 6, 5},
+        {67, 4, 7, 6}, {137, 7, 6, 5}, {512, 5, 7, 7}, {515, 4, 6, 6}, {649, 9, 8, 11},
     };
 
     for (const Case& c : cases) {
@@ -365,7 +372,7 @@ void test_gcrodr_restart_tile_kernel_parity() {
             }
         }
 
-        auto run_once = [&](bool force_baseline, std::vector<double>& cross_out,
+        auto run_once = [&](bool force_baseline, bool use_packed, std::vector<double>& cross_out,
                             std::vector<double>& v_out, std::vector<double>& z_out,
                             std::vector<double>& vt_out) {
             set_force_baseline_for_testing(force_baseline);
@@ -400,18 +407,26 @@ void test_gcrodr_restart_tile_kernel_parity() {
 
             const std::size_t slot =
                 openlbm::detail::kRecycleSubTileSize * static_cast<std::size_t>(c.k_new);
+            const std::size_t pack_slot = openlbm::detail::checked_align_up(
+                openlbm::detail::kRecycleSubTileSize * static_cast<std::size_t>(m + 1),
+                openlbm::detail::kAlignDoubles);
             constexpr double guard = -0x1p82;
             std::vector<double> scratch[3];
             for (auto& panel : scratch)
                 panel.assign(slot + 2, guard);
+            std::vector<double> pack_buf(pack_slot + 2, guard);
             for (std::size_t blk = 0; blk < nblk; ++blk) {
                 const std::size_t b = blk * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, c.n - b);
                 dispatch_gcrodr_update_recycled_tile(
                     V, Z, V_tilde, c.k_old, m, c.k_new, Q_C.data(), c.k_new, P_k.data(), c.k_new, b,
-                    len, scratch[0].data() + 1, scratch[1].data() + 1, scratch[2].data() + 1);
+                    len, scratch[0].data() + 1, scratch[1].data() + 1, scratch[2].data() + 1,
+                    use_packed ? (pack_buf.data() + 1) : nullptr);
                 for (const auto& panel : scratch) {
                     CHECK(panel.front() == guard && panel.back() == guard);
+                }
+                if (use_packed) {
+                    CHECK(pack_buf.front() == guard && pack_buf.back() == guard);
                 }
             }
 
@@ -434,8 +449,10 @@ void test_gcrodr_restart_tile_kernel_parity() {
 
         std::vector<double> cross_def, v_def, z_def, vt_def;
         std::vector<double> cross_base, v_base, z_base, vt_base;
-        run_once(false, cross_def, v_def, z_def, vt_def);
-        run_once(true, cross_base, v_base, z_base, vt_base);
+        std::vector<double> cross_compact, v_compact, z_compact, vt_compact;
+        run_once(false, true, cross_def, v_def, z_def, vt_def);
+        run_once(true, true, cross_base, v_base, z_base, vt_base);
+        run_once(false, false, cross_compact, v_compact, z_compact, vt_compact);
 
         if (c.k_old > 0) {
             CHECK(rel_l2_diff(cross_def, cross_base) < 1e-12);
@@ -443,6 +460,257 @@ void test_gcrodr_restart_tile_kernel_parity() {
         CHECK(rel_l2_diff(v_def, v_base) < 1e-12);
         CHECK(rel_l2_diff(z_def, z_base) < 1e-6);
         CHECK(rel_l2_diff(vt_def, vt_base) < 1e-6);
+        CHECK(rel_l2_diff(v_def, v_compact) < 1e-12);
+        CHECK(rel_l2_diff(z_def, z_compact) < 1e-6);
+        CHECK(rel_l2_diff(vt_def, vt_compact) < 1e-6);
+    }
+}
+
+void test_float_basis_tile_kernel_parity() {
+    using openlbm::detail::AlignedPtr;
+    using openlbm::detail::alloc_aligned_doubles;
+    using openlbm::detail::dispatch_axpy_float_tile;
+    using openlbm::detail::dispatch_axpy_tile;
+    using openlbm::detail::dispatch_dot_float_basis_tile_s;
+    using openlbm::detail::dispatch_dot_float_tile;
+    using openlbm::detail::dispatch_dot_tile;
+    using openlbm::detail::dispatch_store_float_unit_tile;
+    using openlbm::detail::dispatch_update_float_basis_tile_s;
+    using openlbm::detail::FloatSlabBasis;
+    using openlbm::detail::kBasisTileSize;
+    using openlbm::detail::set_force_baseline_for_testing;
+
+    const std::size_t lengths[] = {1, 7, 17, 513, 1029};
+    const int col_counts[] = {1, 2, 3, 5, 7, 11};
+    constexpr int kMaxCols = 11;
+    constexpr int kMaxS = 4;
+
+    for (const std::size_t n : lengths) {
+        const std::size_t nblk = (n + kBasisTileSize - 1) / kBasisTileSize;
+        FloatSlabBasis V(n, /*requested_slab_cols=*/4, kMaxCols);
+        for (int q = 0; q < kMaxCols; ++q) {
+            float* vq = V.ensure_col(q);
+            for (std::size_t t = 0; t < n; ++t) {
+                vq[t] = static_cast<float>(
+                    std::sin(0.019 * static_cast<double>(t + 1) + 0.43 * static_cast<double>(q)));
+            }
+        }
+
+        // Test dot_float_basis_tile_s and update_float_basis_tile_s across s = 1..4 and
+        // non-multiple-of-4 column counts.
+        for (int s = 1; s <= kMaxS; ++s) {
+            for (const int count : col_counts) {
+                AlignedPtr w_init_buf[kMaxS];
+                AlignedPtr w_def_buf[kMaxS];
+                AlignedPtr w_base_buf[kMaxS];
+                double* w_def_ptr[kMaxS]{};
+                double* w_base_ptr[kMaxS]{};
+                for (int p = 0; p < s; ++p) {
+                    w_init_buf[p] = alloc_aligned_doubles(n);
+                    w_def_buf[p] = alloc_aligned_doubles(n);
+                    w_base_buf[p] = alloc_aligned_doubles(n);
+                    w_def_ptr[p] = w_def_buf[p].get();
+                    w_base_ptr[p] = w_base_buf[p].get();
+                    for (std::size_t t = 0; t < n; ++t) {
+                        const double val = std::cos(0.023 * static_cast<double>(t + 1) -
+                                                    0.31 * static_cast<double>(p + 1));
+                        w_init_buf[p][t] = val;
+                        w_def_buf[p][t] = val;
+                        w_base_buf[p][t] = val;
+                    }
+                }
+
+                const std::size_t out_len =
+                    static_cast<std::size_t>(s) * static_cast<std::size_t>(count);
+                std::vector<double> dot_ref(out_len, 0.0);
+                for (int p = 0; p < s; ++p) {
+                    for (int q = 0; q < count; ++q) {
+                        const float* vq = V.col(q);
+                        double acc = 0.0;
+                        for (std::size_t t = 0; t < n; ++t) {
+                            acc += static_cast<double>(vq[t]) * w_init_buf[p][t];
+                        }
+                        dot_ref[static_cast<std::size_t>(p) * static_cast<std::size_t>(count) +
+                                static_cast<std::size_t>(q)] = acc;
+                    }
+                }
+
+                auto run_dot = [&](bool force_baseline) {
+                    set_force_baseline_for_testing(force_baseline);
+                    std::vector<double> total(out_len, 0.0);
+                    std::vector<double> tile_out(out_len, 0.0);
+                    for (std::size_t blk = 0; blk < nblk; ++blk) {
+                        const std::size_t b = blk * kBasisTileSize;
+                        const std::size_t len = std::min(kBasisTileSize, n - b);
+                        dispatch_dot_float_basis_tile_s(V, count,
+                                                        force_baseline ? w_base_ptr : w_def_ptr, s,
+                                                        b, len, tile_out.data());
+                        for (std::size_t idx = 0; idx < out_len; ++idx) {
+                            total[idx] += tile_out[idx];
+                        }
+                    }
+                    set_force_baseline_for_testing(false);
+                    return total;
+                };
+
+                const std::vector<double> dot_def = run_dot(false);
+                const std::vector<double> dot_base = run_dot(true);
+                CHECK(rel_l2_diff(dot_def, dot_base) < 1e-12);
+                CHECK(rel_l2_diff(dot_def, dot_ref) < 1e-12);
+                CHECK(rel_l2_diff(dot_base, dot_ref) < 1e-12);
+
+                std::vector<double> coeffs(out_len, 0.0);
+                for (std::size_t idx = 0; idx < out_len; ++idx) {
+                    coeffs[idx] =
+                        ((idx % 2 == 0) ? 1.0 : -1.0) * (0.15 + 0.07 * static_cast<double>(idx));
+                }
+
+                std::vector<double> upd_ref(static_cast<std::size_t>(s) * n, 0.0);
+                for (int p = 0; p < s; ++p) {
+                    for (std::size_t t = 0; t < n; ++t) {
+                        double acc = w_init_buf[p][t];
+                        for (int q = 0; q < count; ++q) {
+                            acc -= coeffs[static_cast<std::size_t>(p) *
+                                              static_cast<std::size_t>(count) +
+                                          static_cast<std::size_t>(q)] *
+                                   static_cast<double>(V.col(q)[t]);
+                        }
+                        upd_ref[static_cast<std::size_t>(p) * n + t] = acc;
+                    }
+                }
+
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b);
+                    dispatch_update_float_basis_tile_s(V, coeffs.data(), count, w_def_ptr, s, b,
+                                                       len);
+                }
+                set_force_baseline_for_testing(true);
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b);
+                    dispatch_update_float_basis_tile_s(V, coeffs.data(), count, w_base_ptr, s, b,
+                                                       len);
+                }
+                set_force_baseline_for_testing(false);
+
+                std::vector<double> upd_def(static_cast<std::size_t>(s) * n, 0.0);
+                std::vector<double> upd_base(static_cast<std::size_t>(s) * n, 0.0);
+                for (int p = 0; p < s; ++p) {
+                    for (std::size_t t = 0; t < n; ++t) {
+                        upd_def[static_cast<std::size_t>(p) * n + t] = w_def_buf[p][t];
+                        upd_base[static_cast<std::size_t>(p) * n + t] = w_base_buf[p][t];
+                    }
+                }
+                CHECK(rel_l2_diff(upd_def, upd_base) < 1e-12);
+                CHECK(rel_l2_diff(upd_def, upd_ref) < 1e-12);
+                CHECK(rel_l2_diff(upd_base, upd_ref) < 1e-12);
+            }
+        }
+
+        // Test dot_tile, dot_float_tile, axpy_tile, axpy_float_tile
+        AlignedPtr a_buf = alloc_aligned_doubles(n);
+        AlignedPtr b_buf = alloc_aligned_doubles(n);
+        AlignedPtr y_def = alloc_aligned_doubles(n);
+        AlignedPtr y_base = alloc_aligned_doubles(n);
+        AlignedPtr yf_def = alloc_aligned_doubles(n);
+        AlignedPtr yf_base = alloc_aligned_doubles(n);
+        for (std::size_t t = 0; t < n; ++t) {
+            a_buf[t] = std::sin(0.031 * static_cast<double>(t + 1));
+            b_buf[t] = std::cos(0.027 * static_cast<double>(t + 1));
+            y_def[t] = b_buf[t];
+            y_base[t] = b_buf[t];
+            yf_def[t] = b_buf[t];
+            yf_base[t] = b_buf[t];
+        }
+        const float* vf0 = V.col(0);
+        constexpr double kAlpha = -0.375;
+
+        double dd_def = 0.0, dd_base = 0.0, df_def = 0.0, df_base = 0.0;
+        for (std::size_t blk = 0; blk < nblk; ++blk) {
+            const std::size_t off = blk * kBasisTileSize;
+            const std::size_t len = std::min(kBasisTileSize, n - off);
+            dd_def += dispatch_dot_tile(a_buf.get() + off, b_buf.get() + off, len);
+            df_def += dispatch_dot_float_tile(vf0 + off, b_buf.get() + off, len);
+            dispatch_axpy_tile(kAlpha, a_buf.get() + off, y_def.get() + off, len);
+            dispatch_axpy_float_tile(kAlpha, vf0 + off, yf_def.get() + off, len);
+        }
+        set_force_baseline_for_testing(true);
+        for (std::size_t blk = 0; blk < nblk; ++blk) {
+            const std::size_t off = blk * kBasisTileSize;
+            const std::size_t len = std::min(kBasisTileSize, n - off);
+            dd_base += dispatch_dot_tile(a_buf.get() + off, b_buf.get() + off, len);
+            df_base += dispatch_dot_float_tile(vf0 + off, b_buf.get() + off, len);
+            dispatch_axpy_tile(kAlpha, a_buf.get() + off, y_base.get() + off, len);
+            dispatch_axpy_float_tile(kAlpha, vf0 + off, yf_base.get() + off, len);
+        }
+        set_force_baseline_for_testing(false);
+
+        CHECK(std::abs(dd_def - dd_base) / std::max(std::abs(dd_base), 1e-30) < 1e-12);
+        CHECK(std::abs(df_def - df_base) / std::max(std::abs(df_base), 1e-30) < 1e-12);
+        std::vector<double> y_def_v(y_def.get(), y_def.get() + n);
+        std::vector<double> y_base_v(y_base.get(), y_base.get() + n);
+        std::vector<double> yf_def_v(yf_def.get(), yf_def.get() + n);
+        std::vector<double> yf_base_v(yf_base.get(), yf_base.get() + n);
+        CHECK(rel_l2_diff(y_def_v, y_base_v) < 1e-12);
+        CHECK(rel_l2_diff(yf_def_v, yf_base_v) < 1e-12);
+
+        // Test store_float_unit_tile across both use_inv=true and use_inv=false, including
+        // subnormal flushing, non-finite inputs, and an unaligned input buffer offset.
+        FloatSlabBasis out_def_basis(n, 2, 2);
+        FloatSlabBasis out_base_basis(n, 2, 2);
+        const double norms[2] = {3.25, 1e-305};
+        const bool use_invs[2] = {true, false};
+        for (int mode = 0; mode < 2; ++mode) {
+            const double norm = norms[mode];
+            const bool use_inv = use_invs[mode];
+            const double inv = use_inv ? (1.0 / norm) : 0.0;
+            std::vector<double> w_mode(n + 1, 0.0);
+            double* w_mode_unaligned = w_mode.data() + 1;
+            const double scale = use_inv ? 1.0 : norm;
+            for (std::size_t t = 0; t < n; ++t) {
+                w_mode_unaligned[t] =
+                    (use_inv ? 1.0 : 0.5) * scale * std::sin(0.041 * static_cast<double>(t + 1));
+            }
+            if (n >= 4) {
+                w_mode_unaligned[0] = 1e-45 * scale; // flushes to 0.0f (subnormal in float32)
+                w_mode_unaligned[1] = std::numeric_limits<double>::quiet_NaN();
+                w_mode_unaligned[2] = std::numeric_limits<double>::infinity();
+                w_mode_unaligned[3] = -std::numeric_limits<double>::infinity();
+            }
+            float* dst_def = out_def_basis.ensure_col(mode);
+            float* dst_base = out_base_basis.ensure_col(mode);
+
+            for (std::size_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t off = blk * kBasisTileSize;
+                const std::size_t len = std::min(kBasisTileSize, n - off);
+                dispatch_store_float_unit_tile(w_mode_unaligned + off, norm, inv, use_inv,
+                                               dst_def + off, len);
+            }
+            set_force_baseline_for_testing(true);
+            for (std::size_t blk = 0; blk < nblk; ++blk) {
+                const std::size_t off = blk * kBasisTileSize;
+                const std::size_t len = std::min(kBasisTileSize, n - off);
+                dispatch_store_float_unit_tile(w_mode_unaligned + off, norm, inv, use_inv,
+                                               dst_base + off, len);
+            }
+            set_force_baseline_for_testing(false);
+
+            std::vector<double> d_def(n, 0.0), d_base(n, 0.0);
+            for (std::size_t t = 0; t < n; ++t) {
+                CHECK(std::isfinite(dst_def[t]));
+                CHECK(std::isfinite(dst_base[t]));
+                d_def[t] = static_cast<double>(dst_def[t]);
+                d_base[t] = static_cast<double>(dst_base[t]);
+            }
+            if (n >= 4) {
+                CHECK(dst_def[0] == 0.0f && dst_base[0] == 0.0f);
+                CHECK(dst_def[1] == 0.0f && dst_base[1] == 0.0f);
+                CHECK(dst_def[2] == 0.0f && dst_base[2] == 0.0f);
+                CHECK(dst_def[3] == 0.0f && dst_base[3] == 0.0f);
+            }
+            CHECK(rel_l2_diff(d_def, d_base) < 1e-12);
+        }
     }
 }
 #endif
@@ -461,10 +729,13 @@ int main() {
     DispatchRunResult default_res = run_workload();
     CHECK(default_res.gmres_info.pinned_converged == 1);
     CHECK(default_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(default_res.gmres_lowmem_info.pinned_converged == 1);
+    CHECK(default_res.gmres_lowmem_info.pinned_rel_residual <= 1e-10);
     CHECK(default_res.gcrodr_info.pinned_converged == 1);
     CHECK(default_res.gcrodr_info.pinned_rel_residual <= 1e-10);
     CHECK(default_res.bicgstab_info.pinned_converged == 1);
     CHECK(default_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+    CHECK(rel_l2_diff(default_res.gmres_x, default_res.gmres_lowmem_x) < 1e-8);
     CHECK(rel_l2_diff(default_res.gmres_x, default_res.gcrodr_x) < 1e-8);
     CHECK(rel_l2_diff(default_res.gmres_x, default_res.bicgstab_x) < 1e-8);
 
@@ -586,6 +857,8 @@ int main() {
 
     CHECK(baseline_res.gmres_info.pinned_converged == 1);
     CHECK(baseline_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(baseline_res.gmres_lowmem_info.pinned_converged == 1);
+    CHECK(baseline_res.gmres_lowmem_info.pinned_rel_residual <= 1e-10);
     CHECK(baseline_res.gcrodr_info.pinned_converged == 1);
     CHECK(baseline_res.gcrodr_info.pinned_rel_residual <= 1e-10);
     CHECK(baseline_res.bicgstab_info.pinned_converged == 1);
@@ -610,11 +883,13 @@ int main() {
     CHECK(rel_l2_diff(default_res.op_apply, baseline_res.op_apply) < 1e-12);
     CHECK(rel_l2_diff(default_res.op_gw, baseline_res.op_gw) < 1e-12);
     CHECK(rel_l2_diff(default_res.gmres_x, baseline_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(default_res.gmres_lowmem_x, baseline_res.gmres_lowmem_x) < 1e-9);
     CHECK(rel_l2_diff(default_res.gcrodr_x, baseline_res.gcrodr_x) < 1e-9);
     CHECK(rel_l2_diff(default_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
     CHECK(rel_l2_diff(default_recycle.gcrodr_x, baseline_recycle.gcrodr_x) < 1e-9);
 
     test_gcrodr_restart_tile_kernel_parity();
+    test_float_basis_tile_kernel_parity();
 
     // Exercise the opted-in AVX2+FMA horizontal-reduction analysis panels and verify
     // parity against both the default path and forced SSE2 baseline.
@@ -628,6 +903,8 @@ int main() {
 
     CHECK(panels_res.gmres_info.pinned_converged == 1);
     CHECK(panels_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(panels_res.gmres_lowmem_info.pinned_converged == 1);
+    CHECK(panels_res.gmres_lowmem_info.pinned_rel_residual <= 1e-10);
     CHECK(panels_res.gcrodr_info.pinned_converged == 1);
     CHECK(panels_res.gcrodr_info.pinned_rel_residual <= 1e-10);
     CHECK(panels_res.bicgstab_info.pinned_converged == 1);
@@ -642,6 +919,7 @@ int main() {
     CHECK(rel_l2_diff(panels_res.op_apply, baseline_res.op_apply) < 1e-12);
     CHECK(rel_l2_diff(panels_res.op_gw, baseline_res.op_gw) < 1e-12);
     CHECK(rel_l2_diff(panels_res.gmres_x, baseline_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(panels_res.gmres_lowmem_x, baseline_res.gmres_lowmem_x) < 1e-9);
     CHECK(rel_l2_diff(panels_res.gcrodr_x, baseline_res.gcrodr_x) < 1e-9);
     CHECK(rel_l2_diff(panels_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
 
@@ -654,6 +932,7 @@ int main() {
     CHECK(rel_l2_diff(panels_res.op_apply, default_res.op_apply) < 1e-12);
     CHECK(rel_l2_diff(panels_res.op_gw, default_res.op_gw) < 1e-12);
     CHECK(rel_l2_diff(panels_res.gmres_x, default_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(panels_res.gmres_lowmem_x, default_res.gmres_lowmem_x) < 1e-9);
     CHECK(rel_l2_diff(panels_res.gcrodr_x, default_res.gcrodr_x) < 1e-9);
     CHECK(rel_l2_diff(panels_res.bicgstab_x, default_res.bicgstab_x) < 1e-9);
 
@@ -666,8 +945,8 @@ int main() {
         using openlbm::detail::kBasisTileSize;
 
         const std::size_t odd_lengths[] = {1, 7, 17, 513, 1029};
-        const int col_counts[] = {0, 1, 2, 3, 5, 7, 11};
-        constexpr int kMaxCols = 11;
+        const int col_counts[] = {0, 1, 2, 3, 5, 7, 11, 12, 15, 24, 60};
+        constexpr int kMaxCols = 60;
 
         for (const std::size_t n : odd_lengths) {
             FloatSlabBasis basis(n, /*requested_slab_cols=*/4, kMaxCols);
@@ -715,6 +994,81 @@ int main() {
                 }
                 openlbm::detail::set_force_baseline_for_testing(false);
 
+                CHECK(rel_l2_diff(out_default, ref) < 1e-13);
+                CHECK(rel_l2_diff(out_baseline, ref) < 1e-13);
+                CHECK(rel_l2_diff(out_default, out_baseline) < 1e-13);
+            }
+        }
+    }
+
+    // Direct coverage of dispatch_update_basis_tile_4way across odd/tile-aligned lengths
+    // and column counts including count >= 12 (where GCC unroll-and-jam previously broke
+    // inner-loop AVX2 vectorization).
+    {
+        using openlbm::detail::alloc_aligned_doubles;
+        using openlbm::detail::dispatch_update_basis_tile_4way;
+        using openlbm::detail::kBasisTileSize;
+        using openlbm::detail::SlabBasis;
+
+        const std::size_t lengths[] = {1, 7, 17, 512, 513, 1029};
+        const int col_counts[] = {0, 1, 2, 3, 4, 5, 7, 11, 12, 15, 24, 60};
+        constexpr int kMaxCols = 60;
+
+        for (const std::size_t n : lengths) {
+            SlabBasis basis(n, /*requested_slab_cols=*/4, kMaxCols);
+            for (int c = 0; c < kMaxCols; ++c) {
+                double* col = basis.ensure_col(c);
+                for (std::size_t t = 0; t < n; ++t) {
+                    col[t] =
+                        std::sin(0.11 * static_cast<double>(t + 1) + 0.53 * static_cast<double>(c));
+                }
+            }
+
+            std::vector<double> coeffs(kMaxCols, 0.0);
+            for (int c = 0; c < kMaxCols; ++c) {
+                coeffs[static_cast<std::size_t>(c)] =
+                    ((c % 2 == 0) ? 1.0 : -1.0) * (0.19 + 0.13 * static_cast<double>(c));
+            }
+
+            std::vector<double> init_w(n, 0.0);
+            for (std::size_t t = 0; t < n; ++t) {
+                init_w[t] = std::cos(0.17 * static_cast<double>(t + 1));
+            }
+
+            auto wb_default = alloc_aligned_doubles(n);
+            auto wb_baseline = alloc_aligned_doubles(n);
+            const std::size_t nblk = (n + kBasisTileSize - 1) / kBasisTileSize;
+
+            for (const int count : col_counts) {
+                std::vector<double> ref = init_w;
+                for (int c = 0; c < count; ++c) {
+                    const double* col = basis.col(c);
+                    const double ci = coeffs[static_cast<std::size_t>(c)];
+                    for (std::size_t t = 0; t < n; ++t) {
+                        ref[t] -= ci * col[t];
+                    }
+                }
+
+                std::copy(init_w.begin(), init_w.end(), wb_default.get());
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_update_basis_tile_4way(basis, coeffs.data(), count,
+                                                    wb_default.get() + b0, b0, len);
+                }
+
+                openlbm::detail::set_force_baseline_for_testing(true);
+                std::copy(init_w.begin(), init_w.end(), wb_baseline.get());
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_update_basis_tile_4way(basis, coeffs.data(), count,
+                                                    wb_baseline.get() + b0, b0, len);
+                }
+                openlbm::detail::set_force_baseline_for_testing(false);
+
+                const std::vector<double> out_default(wb_default.get(), wb_default.get() + n);
+                const std::vector<double> out_baseline(wb_baseline.get(), wb_baseline.get() + n);
                 CHECK(rel_l2_diff(out_default, ref) < 1e-13);
                 CHECK(rel_l2_diff(out_baseline, ref) < 1e-13);
                 CHECK(rel_l2_diff(out_default, out_baseline) < 1e-13);

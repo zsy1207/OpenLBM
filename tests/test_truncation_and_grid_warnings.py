@@ -230,6 +230,9 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
         "openlbm_set_basic_state_grid_checked",
+        "openlbm_prepare_basic_state_grid_checked",
+        "openlbm_commit_prepared_basic_state",
+        "openlbm_free_prepared_basic_state",
         "openlbm_truncate_basic_state",
     }
 
@@ -249,6 +252,7 @@ def test_v01_library_without_new_symbols_fallback_and_truncation_error(
     assert wrapper.has_is_grid_quadratic is False
     assert wrapper.has_set_basic_state_grid_ex is False
     assert wrapper.has_set_basic_state_grid_checked is False
+    assert wrapper.has_staged_basic_state_grid_checked is False
     assert wrapper.has_truncate_basic_state is False
 
     # 2. Quadratic grid (T21 default 32x64) -> True via Python fallback, no warning
@@ -574,14 +578,14 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
             np.testing.assert_array_equal(bs_after_bad_ps[key], bs_before[key])
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
 
-        # 3a. Diagnostic failure on the default C++ checked-setter path preserves state/operator
+        # 3a. Diagnostic failure on the default C++ staged prepare path preserves state/operator
         def _fail_checked_setter(*_args: object) -> int:
             raise RuntimeError(
                 "OpenLBM C API error (code=-1): simulated diagnostic allocation failure"
             )
 
         with monkeypatch.context() as mp:
-            mp.setattr(model._lib, "openlbm_set_basic_state_grid_checked", _fail_checked_setter)
+            mp.setattr(model._lib, "openlbm_prepare_basic_state_grid_checked", _fail_checked_setter)
             with pytest.raises(RuntimeError, match="simulated diagnostic allocation failure"):
                 model.set_basic_state(
                     u=u_m25,
@@ -597,6 +601,25 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
             np.testing.assert_array_equal(bs_after_oom[key], bs_before[key])
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
 
+        # 3a-legacy. Diagnostic failure on the legacy C++ checked-setter fallback preserves state/operator
+        with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_staged_basic_state_grid_checked", False)
+            mp.setattr(model._lib, "openlbm_set_basic_state_grid_checked", _fail_checked_setter)
+            with pytest.raises(RuntimeError, match="simulated diagnostic allocation failure"):
+                model.set_basic_state(
+                    u=u_m25,
+                    v=v_new,
+                    T=T_new,
+                    ps=ps_new,
+                    spectral_truncate=False,
+                    warn_subtruncation=True,
+                )
+
+        bs_after_legacy_oom = model.get_basic_state()
+        for key in ("u", "v", "T", "ps"):
+            np.testing.assert_array_equal(bs_after_legacy_oom[key], bs_before[key])
+        np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
         # 3b. Diagnostic failure on the v0.1 Python fallback path also preserves state/operator
         def _fail_uv_to_vordiv(_u: np.ndarray, _v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             raise RuntimeError(
@@ -604,6 +627,7 @@ def test_raw_subtruncation_warning_as_error_preserves_state_and_operator(
             )
 
         with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_staged_basic_state_grid_checked", False)
             mp.setattr(model._core, "has_set_basic_state_grid_checked", False)
             mp.setattr(model, "uv_to_vordiv", _fail_uv_to_vordiv)
             with pytest.raises(RuntimeError, match="simulated diagnostic allocation failure"):
@@ -888,6 +912,7 @@ def test_cpp_subtruncation_residuals_match_python_and_c_api_edge_cases(
         with pytest.warns(UserWarning) as rec_cpp:
             model.set_basic_state(u=u_m25, v=v_m25, T=T_m25, ps=ps_m25)
         with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_staged_basic_state_grid_checked", False)
             mp.setattr(model._core, "has_set_basic_state_grid_checked", False)
             with pytest.warns(UserWarning) as rec_py:
                 model.set_basic_state(u=u_m25, v=v_m25, T=T_m25, ps=ps_m25)
@@ -897,6 +922,7 @@ def test_cpp_subtruncation_residuals_match_python_and_c_api_edge_cases(
         with pytest.warns(UserWarning) as rec_cpp_sub1:
             model.set_basic_state(ps=ps_sub1_m25)
         with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_staged_basic_state_grid_checked", False)
             mp.setattr(model._core, "has_set_basic_state_grid_checked", False)
             with pytest.warns(UserWarning) as rec_py_sub1:
                 model.set_basic_state(ps=ps_sub1_m25)
@@ -1042,6 +1068,7 @@ def test_weak_pressure_modes_centered_residual_and_roundoff_threshold_across_bac
         with pytest.warns(UserWarning) as rec_cpp:
             model.set_basic_state(ps=ps_weak_unresolved)
         with monkeypatch.context() as mp:
+            mp.setattr(model._core, "has_staged_basic_state_grid_checked", False)
             mp.setattr(model._core, "has_set_basic_state_grid_checked", False)
             with pytest.warns(UserWarning) as rec_py:
                 model.set_basic_state(ps=ps_weak_unresolved)
@@ -1156,3 +1183,284 @@ def test_checked_setter_preserves_lazy_resting_memory_and_rollback() -> None:
                 model.set_basic_state(u=u_unresolved)
         assert model.memory_bytes == mem_rest_warm
         np.testing.assert_array_equal(model.apply_operator(x_spec), y_rest)
+
+
+def test_staged_basic_state_avoids_duplicate_retry_and_frees_on_warning_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Staged prepare-commit avoids retrying openlbm_set_basic_state_grid_ex and preserves state on warning error."""
+    with DryLBM(truncation=15, nlev=5, num_threads=1, pi_damping=1e-6) as model:
+        assert model._core.has_staged_basic_state_grid_checked is True
+
+        lat_rad = np.deg2rad(model.lat)
+        lon_rad = np.deg2rad(model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m20 = env * np.cos(20.0 * lon_rad)[None, :]
+        u_resolved = np.ascontiguousarray(
+            np.broadcast_to(
+                (10.0 * np.cos(lat_rad))[None, :, None], (model.nlev, model.nlat, model.nlon)
+            )
+        )
+        u_unresolved = np.ascontiguousarray(
+            np.broadcast_to((10.0 * m20)[None, :, :], (model.nlev, model.nlat, model.nlon))
+        )
+
+        # Spy on C API calls
+        calls: list[str] = []
+        orig_prepare = model._lib.openlbm_prepare_basic_state_grid_checked
+        orig_commit = model._lib.openlbm_commit_prepared_basic_state
+        orig_free = model._lib.openlbm_free_prepared_basic_state
+        orig_ex = model._lib.openlbm_set_basic_state_grid_ex
+        orig_grid = model._lib.openlbm_set_basic_state_grid
+
+        def _spy(name: str, fn):
+            def _wrapped(*args):
+                calls.append(name)
+                return fn(*args)
+
+            return _wrapped
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                model._lib,
+                "openlbm_prepare_basic_state_grid_checked",
+                _spy("prepare", orig_prepare),
+            )
+            mp.setattr(
+                model._lib, "openlbm_commit_prepared_basic_state", _spy("commit", orig_commit)
+            )
+            mp.setattr(model._lib, "openlbm_free_prepared_basic_state", _spy("free", orig_free))
+            mp.setattr(model._lib, "openlbm_set_basic_state_grid_ex", _spy("set_ex", orig_ex))
+            mp.setattr(model._lib, "openlbm_set_basic_state_grid", _spy("set_grid", orig_grid))
+
+            # 1. Resolved basic state commits immediately in prepare without commit/free/retry
+            model.set_basic_state(u=u_resolved, spectral_truncate=False, warn_subtruncation=True)
+            assert calls == ["prepare"]
+            np.testing.assert_array_equal(model.get_basic_state()["u"], u_resolved)
+
+            # Capture committed state, operator output, memory, and metadata
+            bs_before = {k: v.copy() for k, v in model.get_basic_state().items()}
+            x_spec = _make_wavenumber4_temp_perturbation(model, amplitude_k=1e-2)
+            y_before = model.apply_operator(x_spec)
+            mem_before = model.memory_bytes
+            rev_before = model._basic_state_revision
+            trunc_before = model.spectral_truncate
+
+            # 2. Warning escalated to error: prepare + free only, no commit or retry, all state intact
+            calls.clear()
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                with pytest.raises(UserWarning, match=r"sub-truncation power beyond T15.*u="):
+                    model.set_basic_state(
+                        u=u_unresolved, spectral_truncate=False, warn_subtruncation=True
+                    )
+            assert calls == ["prepare", "free"]
+            assert model.memory_bytes == mem_before
+            assert model._basic_state_revision == rev_before
+            assert model.spectral_truncate is trunc_before
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_array_equal(model.get_basic_state()[key], bs_before[key])
+            np.testing.assert_array_equal(model.apply_operator(x_spec), y_before)
+
+            # 3. Unresolved basic state with warning allowed: prepare -> warn -> commit -> free (no retry)
+            calls.clear()
+            with pytest.warns(UserWarning, match=r"sub-truncation power beyond T15.*u="):
+                model.set_basic_state(
+                    u=u_unresolved, spectral_truncate=False, warn_subtruncation=True
+                )
+            assert calls == ["prepare", "commit", "free"]
+            assert "set_ex" not in calls
+            assert "set_grid" not in calls
+            assert model._basic_state_revision == rev_before + 1
+            assert model.spectral_truncate is False
+            np.testing.assert_array_equal(model.get_basic_state()["u"], u_unresolved)
+            assert not np.array_equal(model.apply_operator(x_spec), y_before)
+
+
+def test_staged_basic_state_c_api_validation_and_error_cases() -> None:
+    """Direct C API tests for null, double-commit, and mismatched-handle staged commits."""
+    with (
+        DryLBM(truncation=15, nlev=5, num_threads=1, pi_damping=1e-6) as model_a,
+        DryLBM(truncation=15, nlev=5, num_threads=1, pi_damping=1e-6) as model_b,
+    ):
+        lib = model_a._lib
+        ha = model_a._require_handle()
+        hb = model_b._require_handle()
+
+        lat_rad = np.deg2rad(model_a.lat)
+        lon_rad = np.deg2rad(model_a.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m20 = env * np.cos(20.0 * lon_rad)[None, :]
+        u_unresolved = np.ascontiguousarray(
+            np.broadcast_to((10.0 * m20)[None, :, :], (model_a.nlev, model_a.nlat, model_a.nlon))
+        )
+        u_ptr = u_unresolved.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+        # Freeing NULL is a safe no-op
+        lib.openlbm_free_prepared_basic_state(None)
+
+        # Invalid arguments to prepare
+        staged = ctypes.c_void_p(0x1234)
+        assert (
+            lib.openlbm_prepare_basic_state_grid_checked(
+                None, None, None, None, None, 1e-6, None, None, ctypes.byref(staged)
+            )
+            == -1
+        )
+        assert staged.value is None
+
+        assert (
+            lib.openlbm_prepare_basic_state_grid_checked(
+                ha, None, None, None, None, 1e-6, None, None, None
+            )
+            == -1
+        )
+        assert (
+            lib.openlbm_prepare_basic_state_grid_checked(
+                ha, None, None, None, None, -1.0, None, None, ctypes.byref(staged)
+            )
+            == -1
+        )
+        assert staged.value is None
+        assert (
+            lib.openlbm_prepare_basic_state_grid_checked(
+                ha, None, None, None, None, float("nan"), None, None, ctypes.byref(staged)
+            )
+            == -1
+        )
+        assert staged.value is None
+
+        # Null prepared handle commit is rejected with handle error
+        bs_a_before = {k: v.copy() for k, v in model_a.get_basic_state().items()}
+        bs_b_before = {k: v.copy() for k, v in model_b.get_basic_state().items()}
+        assert lib.openlbm_commit_prepared_basic_state(ha, None) == -1
+        assert "must not be NULL" in lib.openlbm_last_error(ha).decode("utf-8")
+        assert lib.openlbm_commit_prepared_basic_state(None, None) == -1
+
+        # Stage unresolved field on handle A
+        res = (ctypes.c_double * 4)()
+        exceeded = ctypes.c_int(0)
+        staged = ctypes.c_void_p()
+        try:
+            assert (
+                lib.openlbm_prepare_basic_state_grid_checked(
+                    ha,
+                    u_ptr,
+                    None,
+                    None,
+                    None,
+                    1e-6,
+                    res,
+                    ctypes.byref(exceeded),
+                    ctypes.byref(staged),
+                )
+                == 0
+            )
+            assert exceeded.value == 1
+            assert res[0] > 1e-6
+            assert staged.value is not None
+            # Handle A is still untouched before commit
+            np.testing.assert_array_equal(model_a.get_basic_state()["u"], bs_a_before["u"])
+
+            # Mismatched handle B must reject commit without corrupting B or consuming staged
+            assert lib.openlbm_commit_prepared_basic_state(hb, staged) == -1
+            assert "different handle" in lib.openlbm_last_error(hb).decode("utf-8")
+            np.testing.assert_array_equal(model_b.get_basic_state()["u"], bs_b_before["u"])
+            np.testing.assert_array_equal(model_a.get_basic_state()["u"], bs_a_before["u"])
+
+            # Valid commit on handle A succeeds
+            assert lib.openlbm_commit_prepared_basic_state(ha, staged) == 0
+            np.testing.assert_array_equal(model_a.get_basic_state()["u"], u_unresolved)
+
+            # Double-commit on already-committed staged handle is rejected and leaves A intact
+            assert lib.openlbm_commit_prepared_basic_state(ha, staged) == -1
+            assert "already been committed" in lib.openlbm_last_error(ha).decode("utf-8")
+            np.testing.assert_array_equal(model_a.get_basic_state()["u"], u_unresolved)
+        finally:
+            if staged.value:
+                lib.openlbm_free_prepared_basic_state(staged)
+
+        # Failed first valid commit (underflowing derived ps0 during finish_basic_state_diagnostics)
+        # preserves handle state/operator and consumes the staged handle (single-use).
+        bs_a_before_fail = {k: v.copy() for k, v in model_a.get_basic_state().items()}
+        x_spec = _make_wavenumber4_temp_perturbation(model_a, amplitude_k=1e-2)
+        y_a_before_fail = model_a.apply_operator(x_spec)
+        ps_subnormal = np.full(
+            (model_a.nlat, model_a.nlon), np.nextafter(0.0, 1.0), dtype=np.float64
+        )
+        ps_subnormal_ptr = ps_subnormal.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        staged_fail = ctypes.c_void_p()
+        exceeded_fail = ctypes.c_int(0)
+        try:
+            assert (
+                lib.openlbm_prepare_basic_state_grid_checked(
+                    ha,
+                    u_ptr,
+                    None,
+                    None,
+                    ps_subnormal_ptr,
+                    1e-6,
+                    None,
+                    ctypes.byref(exceeded_fail),
+                    ctypes.byref(staged_fail),
+                )
+                == 0
+            )
+            assert exceeded_fail.value == 1
+            assert staged_fail.value is not None
+
+            assert lib.openlbm_commit_prepared_basic_state(ha, staged_fail) == -1
+            assert "derived ps0 must be finite and strictly positive" in lib.openlbm_last_error(
+                ha
+            ).decode("utf-8")
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_array_equal(model_a.get_basic_state()[key], bs_a_before_fail[key])
+            np.testing.assert_array_equal(model_a.apply_operator(x_spec), y_a_before_fail)
+
+            # Subsequent commit attempt must be rejected because the failed first valid commit
+            # consumed the stage.
+            assert lib.openlbm_commit_prepared_basic_state(ha, staged_fail) == -1
+            assert "already been committed or consumed" in lib.openlbm_last_error(ha).decode(
+                "utf-8"
+            )
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_array_equal(model_a.get_basic_state()[key], bs_a_before_fail[key])
+            np.testing.assert_array_equal(model_a.apply_operator(x_spec), y_a_before_fail)
+        finally:
+            if staged_fail.value:
+                lib.openlbm_free_prepared_basic_state(staged_fail)
+
+    # Freeing a staged handle after its owning OpenLBMHandle has been destroyed is safe.
+    staged_after_destroy = ctypes.c_void_p()
+    exceeded_after_destroy = ctypes.c_int(0)
+    with DryLBM(truncation=15, nlev=5, num_threads=1, pi_damping=1e-6) as temp_model:
+        temp_lib = temp_model._lib
+        temp_h = temp_model._require_handle()
+        lat_rad = np.deg2rad(temp_model.lat)
+        lon_rad = np.deg2rad(temp_model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m20 = env * np.cos(20.0 * lon_rad)[None, :]
+        u_temp = np.ascontiguousarray(
+            np.broadcast_to(
+                (10.0 * m20)[None, :, :], (temp_model.nlev, temp_model.nlat, temp_model.nlon)
+            )
+        )
+        u_temp_ptr = u_temp.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        assert (
+            temp_lib.openlbm_prepare_basic_state_grid_checked(
+                temp_h,
+                u_temp_ptr,
+                None,
+                None,
+                None,
+                1e-6,
+                None,
+                ctypes.byref(exceeded_after_destroy),
+                ctypes.byref(staged_after_destroy),
+            )
+            == 0
+        )
+        assert exceeded_after_destroy.value == 1
+        assert staged_after_destroy.value is not None
+    # temp_model handle is now destroyed; freeing staged_after_destroy must remain safe
+    temp_lib.openlbm_free_prepared_basic_state(staged_after_destroy)

@@ -469,6 +469,37 @@ def test_packed_midpoint_does_not_contract_empty_triangular_tail(t, k, monkeypat
     assert len(calls) == (4 * chunks_per_step if k > 1 else 0)
 
 
+def test_legacy_two_level_time_inverse_plan_preserves_triangular_solver(monkeypatch):
+    try:
+        import scipy.linalg.lapack as lapack
+    except ImportError:
+        lapack = None
+
+    def forbid_dgetrs(*args, **kwargs):
+        raise AssertionError("LegacyTwoLevelTime must not invoke scipy.linalg.lapack.dgetrs")
+
+    with monkeypatch.context() as ctx:
+        if lapack is not None:
+            ctx.setattr(lapack, "dgetrs", forbid_dgetrs)
+        t, k, delta = 3, 4, 1200
+        split = _make_split(t, k)
+        stepper = _toy(t, k, delta, split)
+        assert all(plan[0] == "inv" for plan in stepper._plans.values())
+        from openlbm.legacy_history import _ModeLU
+
+        hm = split["hydro"] @ split["temperature_divergence"]
+        eye = np.eye(k, dtype=np.float64)
+        for dt, plan in stepper._plans.items():
+            invs = plan[1]
+            for j in range(t + 1):
+                b = 1 + 2 * dt * split["rayleigh_div"][:, j]
+                c = 1 + 2 * dt * split["newtonian_T"][:, j]
+                a = np.diag(b * c) - (dt * stepper._lap[j]) * dt * (
+                    hm + np.outer(c * split["pressure_geopotential"], split["sigma_thickness"])
+                )
+                np.testing.assert_array_equal(invs[j], _ModeLU(a).solve(eye))
+
+
 @pytest.mark.parametrize("kappa", [1e8, 1e10])
 def test_ill_conditioned_spd_coupling_falls_back_to_lu_with_tight_residual(kappa):
     # A legal positive-definite nonsingular 4x4 coupling with high condition
