@@ -332,6 +332,7 @@ class OpenLBMLib:
         self.has_vertical_grid: bool = False
         self.has_hdiff_momentum_mode: bool = False
         self.has_avx2_analysis_panels_enabled: bool = False
+        self.has_avx2_analysis_packed_enabled: bool = False
         self.has_get_num_threads: bool = False
         self.has_solve_steady_spec_ex: bool = False
         self.has_solve_steady_grid_ex: bool = False
@@ -345,6 +346,7 @@ class OpenLBMLib:
         self.has_is_grid_quadratic: bool = False
         self.has_set_basic_state_grid_ex: bool = False
         self.has_set_basic_state_grid_checked: bool = False
+        self.has_staged_basic_state_grid_checked: bool = False
         self.has_truncate_basic_state: bool = False
         self.has_supports_solver_type: bool = False
         self._experimental_weak_ft_lock = threading.Lock()
@@ -471,6 +473,17 @@ class OpenLBMLib:
             return bool(self.lib.openlbm_avx2_analysis_panels_enabled())
         return False
 
+    def avx2_analysis_packed_enabled(self) -> bool:
+        """Return whether opt-in AVX2+FMA exact-order packed analysis is active.
+
+        Older native libraries lacking ``openlbm_avx2_analysis_packed_enabled`` do
+        not implement the opt-in AVX2+FMA packed analysis path, so this returns
+        ``False`` to preserve default checkpoint fingerprints.
+        """
+        if self.has_avx2_analysis_packed_enabled:
+            return bool(self.lib.openlbm_avx2_analysis_packed_enabled())
+        return False
+
     def _bind(self) -> None:
         lib = self.lib
         c_vp = ctypes.c_void_p
@@ -513,6 +526,9 @@ class OpenLBMLib:
 
         self.has_avx2_analysis_panels_enabled = self._bind_optional(
             "openlbm_avx2_analysis_panels_enabled", [], c_i
+        )
+        self.has_avx2_analysis_packed_enabled = self._bind_optional(
+            "openlbm_avx2_analysis_packed_enabled", [], c_i
         )
 
         lib.openlbm_memory_bytes.argtypes = [c_vp]
@@ -563,6 +579,28 @@ class OpenLBMLib:
             "openlbm_set_basic_state_grid_checked",
             [c_vp, c_dp, c_dp, c_dp, c_dp, c_d, c_i, c_dp, c_ip],
             c_i,
+        )
+
+        c_vpp = ctypes.POINTER(c_vp)
+        has_prepare_basic_state_grid_checked = self._bind_optional(
+            "openlbm_prepare_basic_state_grid_checked",
+            [c_vp, c_dp, c_dp, c_dp, c_dp, c_d, c_dp, c_ip, c_vpp],
+            c_i,
+        )
+        has_commit_prepared_basic_state = self._bind_optional(
+            "openlbm_commit_prepared_basic_state",
+            [c_vp, c_vp],
+            c_i,
+        )
+        has_free_prepared_basic_state = self._bind_optional(
+            "openlbm_free_prepared_basic_state",
+            [c_vp],
+            None,
+        )
+        self.has_staged_basic_state_grid_checked = (
+            has_prepare_basic_state_grid_checked
+            and has_commit_prepared_basic_state
+            and has_free_prepared_basic_state
         )
 
         lib.openlbm_get_basic_state_grid.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp]

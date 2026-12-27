@@ -18,10 +18,19 @@ import sys
 import warnings
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
 
 import numpy as np
+
+cftime: Any
+try:
+    import cftime as _cftime
+except ImportError:  # pragma: no cover
+    cftime = None
+else:
+    cftime = _cftime
 
 netCDF4: Any
 try:
@@ -1637,6 +1646,107 @@ def _validate_time_coord(time: Any, *, allow_negative: bool = False) -> np.ndarr
     return t
 
 
+_CF_SINCE_RE = re.compile(r"^\s*(?P<unit>.+?)\s+since\s+(?P<origin>.+?)\s*$", re.IGNORECASE)
+_CF_ORIGIN_RE = re.compile(
+    r"^(?P<year>\d{1,4})-(?P<month>\d{1,2})-(?P<day>\d{1,2})"
+    r"(?:[Tt ](?P<hour>\d{1,2}):(?P<minute>\d{1,2})"
+    r"(?::(?P<second>\d{1,2})(?:\.(?P<frac>\d+))?)?)?"
+    r"(?:\s*(?P<tz>Z|UTC|[+-]\d{2}(?::?\d{2})?))?$",
+    re.IGNORECASE,
+)
+_GREGORIAN_SWITCH_UTC = datetime(1582, 10, 15, tzinfo=timezone.utc)
+
+
+def _parse_cf_since_units(units: str) -> tuple[float, str] | None:
+    """Parse CF ``'<unit> since <origin>'`` into ``(scale_seconds, origin)`` or ``None``."""
+    m_since = _CF_SINCE_RE.match(units)
+    if m_since is None:
+        return None
+    unit_part = m_since.group("unit").strip()
+    scale_sec = _DURATION_UNIT_SECONDS.get(_normalize_unit(unit_part))
+    if scale_sec is None:
+        raise ValueError(
+            f"Unsupported CF time units {units!r}: cannot convert {unit_part!r} to seconds"
+        )
+    return scale_sec, m_since.group("origin").strip()
+
+
+def _cf_num2date_stdlib(values: Any, units: str, *, calendar: str) -> np.ndarray:
+    """Parse CF-1.8 ``<unit> since <origin>`` timestamps using stdlib ``datetime``.
+
+    Supports ``standard`` (``gregorian``) for dates on or after 1582-10-15 and
+    ``proleptic_gregorian``. Raises ``ValueError`` for invalid origins, unknown
+    units, or unsupported non-Gregorian calendars.
+    """
+    cal = _normalize_cf_calendar(calendar)
+    if cal not in ("standard", "proleptic_gregorian"):
+        raise ValueError(
+            f"Unsupported CF calendar {calendar!r} without 'cftime' or 'netCDF4' installed"
+        )
+
+    parsed = _parse_cf_since_units(units)
+    if parsed is None:
+        raise ValueError(
+            f"Invalid CF reference time units {units!r}: expected '<unit> since <origin>'"
+        )
+    scale_sec, origin_str = parsed
+    m_origin = _CF_ORIGIN_RE.match(origin_str)
+    if m_origin is None:
+        raise ValueError(f"Invalid CF reference time origin {origin_str!r}")
+
+    year = int(m_origin.group("year"))
+    month = int(m_origin.group("month"))
+    day = int(m_origin.group("day"))
+    hour = int(m_origin.group("hour") or 0)
+    minute = int(m_origin.group("minute") or 0)
+    second = int(m_origin.group("second") or 0)
+    frac_str = m_origin.group("frac")
+    microsecond = round(float(f"0.{frac_str}") * 1_000_000) if frac_str else 0
+
+    tz_str = m_origin.group("tz")
+    if tz_str is None or tz_str.upper() in ("Z", "UTC"):
+        tzinfo = timezone.utc
+    else:
+        sign = 1 if tz_str[0] == "+" else -1
+        digits = tz_str[1:].replace(":", "")
+        tz_hours = int(digits[:2])
+        tz_mins = int(digits[2:4]) if len(digits) == 4 else 0
+        if tz_hours > 23 or tz_mins > 59:
+            raise ValueError(
+                f"Invalid timezone offset {tz_str!r} in CF reference time {origin_str!r}"
+            )
+        tzinfo = timezone(timedelta(hours=sign * tz_hours, minutes=sign * tz_mins))
+
+    origin_dt = (
+        datetime(year, month, day, hour, minute, second, tzinfo=tzinfo)
+        + timedelta(microseconds=microsecond)
+    ).astimezone(timezone.utc)
+    if cal == "standard" and origin_dt < _GREGORIAN_SWITCH_UTC:
+        raise ValueError("Standard Gregorian dates before 1582-10-15 require 'cftime' or 'netCDF4'")
+
+    arr = np.atleast_1d(np.asarray(values, dtype=np.float64))
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("CF time values must be finite")
+    dates: list[datetime] = []
+    for val in arr.flat:
+        dt = origin_dt + timedelta(seconds=float(val) * scale_sec)
+        if cal == "standard" and dt < _GREGORIAN_SWITCH_UTC:
+            raise ValueError(
+                "Standard Gregorian dates before 1582-10-15 require 'cftime' or 'netCDF4'"
+            )
+        dates.append(dt)
+    return np.array(dates, dtype=object)
+
+
+def _cf_num2date(values: Any, units: str, *, calendar: str = "standard") -> np.ndarray:
+    """Convert numeric CF reference times using ``cftime``, ``netCDF4``, or stdlib ``datetime``."""
+    if cftime is not None:
+        return np.atleast_1d(cftime.num2date(values, units, calendar=calendar))
+    if netCDF4 is not None:
+        return np.atleast_1d(netCDF4.num2date(values, units, calendar=calendar))
+    return _cf_num2date_stdlib(values, units, calendar=calendar)
+
+
 def _normalize_cf_time_for_write(
     time: np.ndarray | None,
     time_attrs: Mapping[str, Any] | None = None,
@@ -1656,23 +1766,16 @@ def _normalize_cf_time_for_write(
     if not units:
         return t_arr, None, "proleptic_gregorian"
 
-    lower_units = units.lower()
-    since_idx = lower_units.find(" since ")
-    if since_idx != -1:
-        unit_part = units[:since_idx].strip()
-        origin_part = units[since_idx + len(" since ") :].strip()
-        scale = _DURATION_UNIT_SECONDS.get(_normalize_unit(unit_part))
-        if scale is None:
-            raise ValueError(
-                f"Unsupported CF time units {units!r}: cannot convert {unit_part!r} to seconds"
-            )
-        if not origin_part:
-            raise ValueError(
-                f"Invalid CF time units {units!r}: missing reference date after 'since'"
-            )
+    parsed = _parse_cf_since_units(units)
+    if parsed is not None:
+        scale_sec, origin_part = parsed
         cal_raw = _decode_str_attr(attrs.get("calendar"))
         calendar = _normalize_cf_calendar(cal_raw)
-        return t_arr * scale, origin_part, calendar
+        _resolve_time_meta(origin_part, calendar)
+        return t_arr * scale_sec, origin_part, calendar
+
+    if re.search(r"\bsince\b", units, re.IGNORECASE):
+        raise ValueError(f"Invalid CF time units {units!r}: expected '<unit> since <origin>'")
 
     scale = _DURATION_UNIT_SECONDS.get(_normalize_unit(units))
     if scale is None:
@@ -1690,8 +1793,9 @@ def _resolve_time_meta(
     epoch), returns duration metadata (``long_name`` and ``units='seconds'``)
     without ``standard_name='time'`` or ``axis='T'``, complying with CF-1.8 §4.4.
     When ``time_origin`` is provided (e.g. ``'2000-01-01 00:00:00'``), validates
-    ``seconds since <time_origin>`` against ``netCDF4.num2date`` when available
-    and returns full CF-1.8 §4.4 time-coordinate metadata.
+    ``seconds since <time_origin>`` via :func:`_cf_num2date` (``cftime``,
+    ``netCDF4``, or stdlib Gregorian fallback) and returns full CF-1.8 §4.4
+    time-coordinate metadata.
     """
     if time_origin is None:
         return dict(_COORD_META["time"])
@@ -1702,13 +1806,12 @@ def _resolve_time_meta(
     origin = time_origin.strip()
     cal = calendar.strip()
     units = f"seconds since {origin}"
-    if netCDF4 is not None:
-        try:
-            netCDF4.num2date(0.0, units, calendar=cal)
-        except Exception as exc:
-            raise ValueError(
-                f"Invalid CF-1.8 time_origin/calendar ({time_origin!r}, {calendar!r}): {exc}"
-            ) from exc
+    try:
+        _cf_num2date(0.0, units, calendar=cal)
+    except (ValueError, TypeError, OverflowError, RuntimeError) as exc:
+        raise ValueError(
+            f"Invalid CF-1.8 time_origin/calendar ({time_origin!r}, {calendar!r}): {exc}"
+        ) from exc
     return {
         "long_name": "elapsed model time",
         "standard_name": "time",
@@ -2360,11 +2463,9 @@ def _time_coords_equivalent(
         return False
 
     if is_ref_a:
-        if netCDF4 is None:
-            return False
         try:
-            dates_a = np.atleast_1d(netCDF4.num2date(vals_a, units_a, calendar=cal_a))
-            dates_b = np.atleast_1d(netCDF4.num2date(vals_b, units_b, calendar=cal_b))
+            dates_a = _cf_num2date(vals_a, units_a, calendar=cal_a)
+            dates_b = _cf_num2date(vals_b, units_b, calendar=cal_b)
             return all(
                 abs((da - db).total_seconds()) <= 1e-6
                 for da, db in zip(dates_a, dates_b, strict=True)
@@ -3055,6 +3156,7 @@ def _budget_dataset_variables(
     data_vars: Sequence[tuple[str, Any]],
     *,
     time_var: Any = None,
+    time_var_is_numeric: bool = True,
     shape_overrides: Mapping[str, tuple[int, ...]] | None = None,
 ) -> set[str]:
     """Validate 1D coordinate shapes and charge ``budget`` in canonical pre-read order."""
@@ -3065,10 +3167,15 @@ def _budget_dataset_variables(
             _validate_1d_coord_shape(tuple(int(d) for d in getattr(cvar, "shape", ())), cname)
             budget.charge(cname, cvar)
             charged.add(cname)
-    for cname, cvar in (("sigma_half", sigma_half_var), ("time", time_var)):
-        if cvar is not None:
-            budget.charge(cname, cvar)
-            charged.add(cname)
+    if sigma_half_var is not None:
+        budget.charge("sigma_half", sigma_half_var)
+        charged.add("sigma_half")
+    if time_var is not None:
+        if time_var_is_numeric:
+            budget.charge("time", time_var)
+        else:
+            budget.charge("time", shape=tuple(int(d) for d in getattr(time_var, "shape", ())))
+        charged.add("time")
     for pname, pvar in damping_profile_vars.items():
         budget.charge(pname, pvar)
         charged.add(pname)
@@ -3682,6 +3789,7 @@ def from_xarray(
     *,
     max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
     variables: Collection[str] | None = None,
+    time_slices: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Extract an OpenLBM I/O dictionary from an ``xarray.Dataset``.
 
@@ -3700,11 +3808,17 @@ def from_xarray(
         are validated, budgeted, and loaded. When provided, only coordinates,
         mandatory grid/damping metadata (``sigma_half`` and persisted damping
         profiles), and the requested data variables (plus any alternate 1D
-        vertical coordinate referenced by a selected 3D variable) are
+        vertical coordinate referenced by a selected 3D/4D variable) are
         validated, budgeted, and materialized.
+    time_slices : Mapping[str, int] or None, default None
+        Optional mapping from selected data-variable name to an integer index
+        along its leading time dimension. When provided, each mapped variable
+        is validated, budgeted at its post-slice shape, and sliced lazily
+        before calling ``.values``.
     """
     limit_bytes = _validate_max_bytes(max_bytes)
     selected_vars = _normalize_variable_allowlist(variables)
+    raw_time_slices = _normalize_time_slices(time_slices)
 
     coord_specs = {
         k: m
@@ -3715,6 +3829,24 @@ def from_xarray(
     sigma_half_da = (
         ds.coords["sigma_half"] if "sigma_half" in ds.coords else ds.data_vars.get("sigma_half")
     )
+    time_da: Any = None
+    time_da_is_numeric = False
+    if "time" in ds.coords:
+        cand_time = ds.coords["time"]
+        if len(getattr(cand_time, "shape", ())) == 1 and not _has_undecoded_cf_attrs(
+            getattr(cand_time, "attrs", {})
+        ):
+            raw_time_dtype = getattr(cand_time, "dtype", None)
+            if _has_numeric_dtype(cand_time):
+                time_da = cand_time
+                time_da_is_numeric = True
+            elif raw_time_dtype is not None and (
+                np.issubdtype(raw_time_dtype, np.datetime64)
+                or np.issubdtype(raw_time_dtype, np.timedelta64)
+                or np.dtype(raw_time_dtype).kind == "O"
+            ):
+                time_da = cand_time
+
     damping_profile_das = {
         p: ds.data_vars[p] if p in ds.data_vars else ds.coords[p]
         for p in DAMPING_PROFILE_NAMES
@@ -3732,16 +3864,59 @@ def from_xarray(
         )
         data_var_items = [(name, da) for name, da in data_var_items if name in selected_vars]
 
-    # Validate individual and cumulative uncompressed float64 byte sizes from
-    # shape metadata BEFORE materializing any lazy DataArray.values.
-    budget = _DatasetByteBudget("xarray", limit_bytes)
-    already_budgeted = _budget_dataset_variables(
-        budget, coord_specs, sigma_half_da, damping_profile_das, data_var_items
-    )
-
     ds_variables = getattr(ds, "variables", {**ds.coords, **ds.data_vars})
     coord_info = _io_coordinate_info(ds.coords, ds_variables, lambda v: getattr(v, "attrs", {}))
     time_dims = coord_info["time_dims"]
+
+    resolved_time_slices: dict[str, int] = {}
+    if raw_time_slices:
+        entry_by_name = dict(data_var_items)
+        missing_slice_vars = sorted(set(raw_time_slices) - set(entry_by_name))
+        if missing_slice_vars:
+            raise ValueError(
+                f"time_slices references variable(s) not selected from xarray dataset: "
+                f"{missing_slice_vars}"
+            )
+        for name, tidx in raw_time_slices.items():
+            da = entry_by_name[name]
+            shape = tuple(int(d) for d in getattr(da, "shape", ()))
+            dims = tuple(getattr(da, "dims", ()))
+            if (
+                not shape
+                or not dims
+                or len(dims) != len(shape)
+                or not _is_time_dim(dims[0], time_dims)
+            ):
+                raise ValueError(
+                    f"Cannot time-slice xarray variable '{name}' with dims {dims} and "
+                    f"shape {shape}: missing leading time dimension"
+                )
+            ntime = shape[0]
+            if tidx < -ntime or tidx >= ntime:
+                raise ValueError(
+                    f"time_index={tidx} is out of bounds for variable '{name}' "
+                    f"with time dimension '{dims[0]}' of length {ntime}"
+                )
+            resolved_time_slices[name] = tidx + ntime if tidx < 0 else tidx
+
+    # Validate individual and cumulative uncompressed float64 byte sizes from
+    # shape metadata BEFORE materializing any lazy DataArray.values.
+    budget = _DatasetByteBudget("xarray", limit_bytes)
+    shape_overrides = {
+        name: tuple(int(d) for d in getattr(da, "shape", ()))[1:]
+        for name, da in data_var_items
+        if name in resolved_time_slices
+    }
+    already_budgeted = _budget_dataset_variables(
+        budget,
+        coord_specs,
+        sigma_half_da,
+        damping_profile_das,
+        data_var_items,
+        time_var=time_da,
+        time_var_is_numeric=time_da_is_numeric,
+        shape_overrides=shape_overrides,
+    )
 
     def _xr_var(key: str) -> Any:
         if key in ds.coords:
@@ -3781,7 +3956,6 @@ def from_xarray(
             if str(cname) not in dims and str(cname) not in explicitly_referenced_coords
         ),
     )
-
     time_coord_das: dict[str, Any] = {}
     xr_time_expected_dims = time_info["time_coord_expected_dims"]
     distinct_xr_time_keys = time_info["distinct_time_keys"]
@@ -3821,7 +3995,7 @@ def from_xarray(
         get_dims=lambda v: getattr(v, "dims", ()),
         get_attrs=lambda v: getattr(v, "attrs", {}),
         attrs_predicate=lambda a: not _has_undecoded_cf_attrs(a),
-        include_4d_time=False,
+        include_4d_time=True,
     )
     for label, var in (
         *((f"Coordinate '{c}'", v) for c, v in coord_specs.values()),
@@ -3841,6 +4015,27 @@ def from_xarray(
         get_dims=lambda v: getattr(v, "dims", ()),
         get_encoding=lambda v: getattr(v, "encoding", {}) or {},
     )
+    time: np.ndarray | None = None
+    time_kind: str | None = None
+    if time_da is not None:
+        if time_da_is_numeric:
+            time = _unmask_float64(time_da.values)
+            time_kind = "numeric"
+        else:
+            raw_tvals = np.asarray(time_da.values)
+            if np.issubdtype(raw_tvals.dtype, np.datetime64):
+                time = raw_tvals
+                time_kind = "datetime64"
+            elif np.issubdtype(raw_tvals.dtype, np.timedelta64):
+                time = raw_tvals
+                time_kind = "timedelta64"
+            elif (
+                raw_tvals.dtype.kind == "O"
+                and raw_tvals.size > 0
+                and all(hasattr(v, "calendar") for v in np.atleast_1d(raw_tvals))
+            ):
+                time = raw_tvals
+                time_kind = "cftime"
 
     var_dims: dict[str, tuple[str, ...]] = {}
     packed_fields: set[str] = set()
@@ -3849,14 +4044,23 @@ def from_xarray(
     var_attrs: dict[str, dict[str, Any]] = {}
     var_vertical_coord_types: dict[str, str] = {}
     three_d_var_names: list[str] = []
+    time_3d_var_names: list[str] = []
     sigma_name = coord_info["chosen_coords"].get("sigma")
     for name, da in data_var_items:
-        arr = _unmask_float64(da.values)
-        da_dims = getattr(da, "dims", ())
-        squeezed = _squeeze_singleton_time(arr, da_dims, time_dims=time_dims)
+        da_dims = tuple(getattr(da, "dims", ()))
+        if name in resolved_time_slices:
+            tidx = resolved_time_slices[name]
+            sliced_da = da.isel({da_dims[0]: tidx}) if hasattr(da, "isel") else da[tidx]
+            arr = _unmask_float64(getattr(sliced_da, "values", sliced_da))
+            squeezed = np.ascontiguousarray(arr)
+            dims = da_dims[1:]
+        else:
+            arr = _unmask_float64(da.values)
+            squeezed = _squeeze_singleton_time(arr, da_dims, time_dims=time_dims)
+            dims = _io_field_dims(arr, da_dims, time_dims=time_dims)
         fields[name] = squeezed
         var_attrs[name] = dict(getattr(da, "attrs", {}))
-        var_dims[name] = _io_field_dims(arr, da_dims, time_dims=time_dims)
+        var_dims[name] = dims
         if _has_undecoded_cf_attrs(var_attrs[name]):
             packed_fields.add(name)
         refs = _decode_str_attr(var_attrs[name].get("coordinates")) or _decode_str_attr(
@@ -3872,6 +4076,7 @@ def from_xarray(
             sigma_name,
             var_vertical_coord_types,
             three_d_var_names,
+            time_3d_var_names,
         )
 
     time_coords: dict[str, dict[str, Any]] = {}
@@ -3899,6 +4104,9 @@ def from_xarray(
                     }
                 continue
             tattrs = dict(getattr(tvar, "attrs", {}))
+            if tkey == "time" and time is not None and time_kind is not None:
+                time_coords[tkey] = {"values": time, "attrs": tattrs, "kind": time_kind}
+                continue
             raw_tvals = np.asarray(tvar.values)
             if np.issubdtype(raw_tvals.dtype, np.datetime64):
                 time_coords[tkey] = {"values": raw_tvals, "attrs": tattrs, "kind": "datetime64"}
@@ -3936,8 +4144,13 @@ def from_xarray(
         coords=ds.coords,
         get_attrs=lambda c: getattr(c, "attrs", {}),
         get_dims=lambda c: getattr(c, "dims", ()),
+        time_3d_var_names=time_3d_var_names,
         skip_cached_fields=packed_fields,
-        extra={"packed_fields": packed_fields, "var_coordinate_refs": var_coordinate_refs},
+        extra={
+            "time": time,
+            "packed_fields": packed_fields,
+            "var_coordinate_refs": var_coordinate_refs,
+        },
     )
 
 

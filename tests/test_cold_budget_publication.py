@@ -2,28 +2,16 @@
 
 from __future__ import annotations
 
-import os
-import shutil
-import subprocess
-import sys
 from pathlib import Path
 
-import openlbm
 import pytest
-from _native_helpers import run_native_binary
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from _native_helpers import run_inline_cpp_harness
 
 
 def test_cold_budget_commit_and_lazy_publication_are_serialized(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Force the lazy-reader interleaving at the setter's publication mutex."""
-    if sys.platform != "linux":
-        pytest.skip("deterministic pthread interposition fixture is Linux-only")
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
     monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
 
     # This separate TU intercepts only the armed writer's first mutex unlock.
@@ -173,32 +161,15 @@ int main() {
     return 0;
 }
 """
-    source = tmp_path / "cold_budget_publication.cpp"
-    hook_source = tmp_path / "cold_budget_unlock_hook.cpp"
-    source.write_text(cpp, encoding="utf-8")
-    hook_source.write_text(hook, encoding="utf-8")
-    exe = tmp_path / "cold_budget_publication"
-    lib = openlbm.find_library().resolve()
-    command = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-pthread",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(source),
-        str(hook_source),
-        f"-L{lib.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib.parent}",
-        "-ldl",
-        "-o",
-        str(exe),
-    ]
-    comp = subprocess.run(command, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, f"Native fixture compilation failed:\n{comp.stderr}"
-    result = run_native_binary(exe)
-    assert result.returncode == 0, f"Native publication fixture failed:\n{result.stderr}"
-    assert "Cold budget publication retained the completed request." in result.stdout
+    run_inline_cpp_harness(
+        "cold_budget_publication",
+        cpp,
+        tmp_path,
+        platform="linux",
+        platform_skip_reason="deterministic pthread interposition fixture is Linux-only",
+        extra_sources={"cold_budget_unlock_hook.cpp": hook},
+        extra_compile_flags=("-O2", "-pthread"),
+        extra_link_flags=("-ldl",),
+        expected_stdout="Cold budget publication retained the completed request.",
+        failure_context="Native publication fixture failed",
+    )

@@ -61,21 +61,22 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
 
     # Find all function declarations starting with a return type and openlbm_*
     all_decls = re.findall(
-        r"^[ \t]*(?:OPENLBM_(?:C_)?API[ \t]+)?(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*\b(openlbm_[a-z0-9_]+)\s*\(",
+        r"^[ \t]*(?:OPENLBM_(?:C_)?API[ \t]+)?(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*(?:\n[ \t]*)?\b(openlbm_[a-z0-9_]+)\s*\(",
         text,
         flags=re.MULTILINE,
     )
     annotated_decls = re.findall(
-        r"^[ \t]*OPENLBM_C_API[ \t]+(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*\b(openlbm_[a-z0-9_]+)\s*\(",
+        r"^[ \t]*OPENLBM_C_API[ \t]+(?:const[ \t]+)?[A-Za-z_][A-Za-z0-9_* \t]*(?:\n[ \t]*)?\b(openlbm_[a-z0-9_]+)\s*\(",
         text,
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 53, (
-        f"Expected 53 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 57, (
+        f"Expected 57 C API declarations, found {len(all_decls)}: {all_decls}"
     )
-    assert len(set(all_decls)) == 53
+    assert len(set(all_decls)) == 57
     for expected_fn in (
+        "openlbm_avx2_analysis_packed_enabled",
         "openlbm_avx2_analysis_panels_enabled",
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
@@ -89,6 +90,9 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         "openlbm_is_grid_quadratic",
         "openlbm_set_basic_state_grid_ex",
         "openlbm_set_basic_state_grid_checked",
+        "openlbm_prepare_basic_state_grid_checked",
+        "openlbm_commit_prepared_basic_state",
+        "openlbm_free_prepared_basic_state",
         "openlbm_truncate_basic_state",
         "openlbm_supports_solver_type",
         "openlbm_solve_steady_spec_ex",
@@ -1398,6 +1402,7 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
     assert int(SolverType.GCRODR) == 3
     assert real_core.has_supports_solver_type is True
     assert real_core.has_avx2_analysis_panels_enabled is True
+    assert real_core.has_avx2_analysis_packed_enabled is True
     assert real_core.has_integrate_skips_null_info is True
     assert real_core.supports_solver_type(SolverType.GMRES) is True
     assert real_core.supports_solver_type(SolverType.BICGSTAB) is True
@@ -1408,6 +1413,7 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
 
     # 1. Faithful v0.1 library proxy: lacks openlbm_supports_solver_type, V2, *_ex, and *_with_norm
     v01_hidden = {
+        "openlbm_avx2_analysis_packed_enabled",
         "openlbm_avx2_analysis_panels_enabled",
         "openlbm_supports_solver_type",
         "openlbm_default_config_v2",
@@ -1415,6 +1421,9 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
         "openlbm_get_vertical_grid",
         "openlbm_get_hdiff_momentum_mode",
         "openlbm_set_basic_state_grid_checked",
+        "openlbm_prepare_basic_state_grid_checked",
+        "openlbm_commit_prepared_basic_state",
+        "openlbm_free_prepared_basic_state",
         "openlbm_solve_steady_spec_ex",
         "openlbm_solve_steady_grid_ex",
         "openlbm_solve_steady_spec_with_norm",
@@ -1451,6 +1460,8 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
     assert v01_core.has_supports_solver_type is False
     assert v01_core.has_avx2_analysis_panels_enabled is False
     assert v01_core.avx2_analysis_panels_enabled() is False
+    assert v01_core.has_avx2_analysis_packed_enabled is False
+    assert v01_core.avx2_analysis_packed_enabled() is False
     assert v01_core.has_integrate_skips_null_info is False
     assert v01_core.integrate_skips_null_info() is False
     assert v01_core.supports_solver_type(SolverType.GMRES) is True

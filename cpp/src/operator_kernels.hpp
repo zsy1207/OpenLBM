@@ -31,15 +31,9 @@ struct ApplyPhase2TileContext {
     const Grid& grid;
     std::size_t level_stride;
     const double* T0;
-    const double* bs_u;
-    const double* bs_v;
-    const double* bs_abs_vor;
-    const double* bs_div;
-    const double* bs_T;
+    const double* bs_packed; // [ntiles][K][7][kApplyTile], ordered by grid.top_to_bot
     const double* bs_dpx;
     const double* bs_dpy;
-    const double* bs_sd;
-    const double* bs_op;
     double* u_p;
     double* v_p;
     double* vor_p;

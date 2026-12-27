@@ -68,6 +68,10 @@ out = {
         model._core.has_avx2_analysis_panels_enabled
         and model._lib.openlbm_avx2_analysis_panels_enabled()
     ),
+    "avx2_analysis_packed_enabled": bool(
+        model._core.has_avx2_analysis_packed_enabled
+        and model._lib.openlbm_avx2_analysis_packed_enabled()
+    ),
     "gmres_converged": bool(res_gmres["info"].converged),
     "gmres_rel_residual": float(res_gmres["info"].rel_residual),
     "gmres_T": res_gmres["T"].ravel().tolist(),
@@ -100,17 +104,23 @@ def _run_worker(simd_env: str | None) -> dict:
 
 
 def test_simd_dispatch_auto_vs_sse2_parity():
-    """Default AVX2+FMA path, opt-in avx2-fma-panels, and forced sse2 must agree tightly."""
+    """Default AVX2+FMA path, opt-in panels/packed, and forced sse2 must agree tightly."""
     res_default = _run_worker(None)
     res_auto = _run_worker("auto")
     res_sse2 = _run_worker("sse2")
     res_panels = _run_worker("avx2-fma-panels")
+    res_packed = _run_worker("avx2-fma-packed")
 
     assert not res_default["avx2_analysis_panels_enabled"]
     assert not res_auto["avx2_analysis_panels_enabled"]
     assert not res_sse2["avx2_analysis_panels_enabled"]
+    assert not res_packed["avx2_analysis_panels_enabled"]
+    assert not res_default["avx2_analysis_packed_enabled"]
+    assert not res_auto["avx2_analysis_packed_enabled"]
+    assert not res_sse2["avx2_analysis_packed_enabled"]
+    assert not res_panels["avx2_analysis_packed_enabled"]
 
-    for res in (res_default, res_auto, res_sse2, res_panels):
+    for res in (res_default, res_auto, res_sse2, res_panels, res_packed):
         assert res["gmres_converged"]
         assert res["gmres_rel_residual"] <= 1e-10
         assert res["bicg_converged"]
@@ -122,7 +132,11 @@ def test_simd_dispatch_auto_vs_sse2_parity():
             np.asarray(res_auto[key], dtype=np.float64),
         ), f"unset default differed from OPENLBM_SIMD=auto on {key}"
 
-    for label, candidate in (("auto", res_auto), ("avx2-fma-panels", res_panels)):
+    for label, candidate in (
+        ("auto", res_auto),
+        ("avx2-fma-panels", res_panels),
+        ("avx2-fma-packed", res_packed),
+    ):
         for key, rtol in [
             ("gmres_T", 1e-9),
             ("gmres_u", 1e-9),
@@ -138,6 +152,9 @@ def test_simd_dispatch_auto_vs_sse2_parity():
 _AVX2_SECTION_NAME = ".text.openlbm.avx2"
 _YMM_RE = re.compile(r"\bymm\d+\b")
 _FMA_RE = re.compile(r"^vf(?:n)?m(?:add|sub)\d*(?:pd|ps|sd|ss)$")
+_PACKED_PD_FMA_RE = re.compile(r"^vf(?:n)?madd\d*pd$")
+_SCALAR_231SD_FMA_RE = re.compile(r"^vf(?:n)?madd231sd$")
+_JUMP_TARGET_RE = re.compile(r"^j[a-z]+\s+([0-9a-f]+)\b")
 _INSN_RE = re.compile(r"^\s*([0-9a-f]+):\t[^\t]+\t(.+)$")
 _SECTION_RE = re.compile(
     r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+[0-9a-f]+\s+(\S+)"
@@ -285,6 +302,9 @@ def _audit_elf_isa_isolation(
     avx2_kernel_stats: dict[str, list[int]] = {
         name: [0, 0, 0] for _, _, name in avx2_syms_for_stats
     }
+    avx2_kernel_insns: dict[str, list[tuple[int, str]]] = {
+        name: [] for _, _, name in avx2_syms_for_stats
+    }
 
     for sec_name in sorted(exec_sections):
         disasm = subprocess.check_output(
@@ -316,6 +336,7 @@ def _audit_elf_isa_isolation(
                 if idx >= 0:
                     _, end, sym_name = avx2_syms_for_stats[idx]
                     if pc < end:
+                        avx2_kernel_insns[sym_name].append((pc, insn))
                         if has_ymm:
                             avx2_kernel_stats[sym_name][0] += 1
                         if has_fma:
@@ -354,6 +375,8 @@ def _audit_elf_isa_isolation(
             "zonal_preconditioner_build_wavenumber",
             "apply_phase2_tile_impl",
             "apply_phase4_tile_impl",
+            "update_basis_tile_4way_impl",
+            "float_basis_combine_tile_impl",
             "solve_bicgstab_ex_impl",
         ]
         for kernel in required_avx2_entrypoints:
@@ -368,11 +391,50 @@ def _audit_elf_isa_isolation(
             "zonal_preconditioner_build_wavenumber",
             "apply_phase2_tile_impl",
             "apply_phase4_tile_impl",
+            "update_basis_tile_4way_impl",
+            "float_basis_combine_tile_impl",
             "solve_bicgstab_ex_impl",
         ):
             matches = [counts for fn, counts in avx2_kernel_stats.items() if kernel in fn]
             assert sum(c[0] for c in matches) > 0, f"Expected YMM instructions in avx2::{kernel}"
             assert sum(c[1] for c in matches) > 0, f"Expected FMA instructions in avx2::{kernel}"
+
+        # Guard against GCC -floop-unroll-and-jam breaking inner-loop AVX2 vectorization
+        # in basis tile kernels (falling back to scalar vfnmadd231sd / vfmadd231sd loops).
+        avx2_sym_bounds = {name: (start, end) for start, end, name in avx2_syms_for_stats}
+        for kernel in ("update_basis_tile_4way_impl", "float_basis_combine_tile_impl"):
+            sym_matches = [fn for fn in avx2_kernel_insns if kernel in fn]
+            assert sym_matches, f"Missing avx2 kernel symbol for {kernel} in {lib_path}"
+            packed_pd_ymm_count = 0
+            scalar_231sd_loops: list[tuple[str, str, str]] = []
+            for fn in sym_matches:
+                sym_start, _ = avx2_sym_bounds[fn]
+                insns = avx2_kernel_insns[fn]
+                for pc, insn in insns:
+                    mnemonic = insn.split()[0]
+                    if _YMM_RE.search(insn) and _PACKED_PD_FMA_RE.match(mnemonic):
+                        packed_pd_ymm_count += 1
+                    jm = _JUMP_TARGET_RE.match(insn)
+                    if jm:
+                        target = int(jm.group(1), 16)
+                        if sym_start <= target < pc:
+                            body = [bi for bpc, bi in insns if target <= bpc <= pc]
+                            has_scalar_231sd = any(
+                                _SCALAR_231SD_FMA_RE.match(bi.split()[0]) for bi in body
+                            )
+                            has_packed_pd_ymm = any(
+                                _YMM_RE.search(bi) and _PACKED_PD_FMA_RE.match(bi.split()[0])
+                                for bi in body
+                            )
+                            if has_scalar_231sd and not has_packed_pd_ymm:
+                                scalar_231sd_loops.append((fn, hex(target), hex(pc)))
+            assert packed_pd_ymm_count > 0, (
+                f"Expected packed 256-bit vfnmadd*pd/vfmadd*pd YMM instructions in avx2::{kernel}"
+            )
+            assert not scalar_231sd_loops, (
+                f"Unexpected scalar vfnmadd231sd/vfmadd231sd loop in avx2::{kernel}: "
+                f"{scalar_231sd_loops}"
+            )
 
     return section_counts
 
@@ -482,7 +544,7 @@ def test_cmake_portable_x86_64_compile_commands_and_elevated_cxxflags(tmp_path: 
                 )
 
     assert baseline_checked == 11, f"Expected 11 baseline TUs, checked {baseline_checked}"
-    assert avx2_checked == 5, f"Expected 5 AVX2 TUs, checked {avx2_checked}"
+    assert avx2_checked == 6, f"Expected 6 AVX2 TUs, checked {avx2_checked}"
 
     # Build libopenlbm.so under elevated CXXFLAGS and verify full-section ELF ISA isolation.
     subprocess.run(
@@ -909,3 +971,74 @@ def test_cmake_ninja_multi_config_release_linker_validation(tmp_path: Path):
     if readelf is not None:
         reconfigured_sections, _ = _read_exec_sections(readelf, release_lib)
         assert _AVX2_SECTION_NAME in reconfigured_sections
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="Linux x86-64 GNU CMake compile_commands scoping check",
+)
+def test_cmake_native_arch_unroll_jam_scoped_to_gnu_x86_64(tmp_path: Path):
+    """OPENLBM_NATIVE_ARCH -fno-loop-unroll-and-jam must apply only to GNU x86-64, not ARM64."""
+    cmake = shutil.which("cmake")
+    gxx = shutil.which("g++")
+    if cmake is None or gxx is None:
+        pytest.skip("cmake or g++ not available")
+
+    def _configure_and_read(build_name: str, extra_args: list[str]) -> list[dict]:
+        build_dir = tmp_path / build_name
+        subprocess.run(
+            [
+                cmake,
+                "-S",
+                str(_REPO_ROOT),
+                "-B",
+                str(build_dir),
+                "-DSKBUILD=OFF",
+                "-DBUILD_TESTING=OFF",
+                "-DOPENLBM_BUILD_STATIC=OFF",
+                "-DOPENLBM_NATIVE_ARCH=ON",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+                f"-DCMAKE_CXX_COMPILER={gxx}",
+                *extra_args,
+            ],
+            check=True,
+        )
+        compile_commands_path = build_dir / "compile_commands.json"
+        assert compile_commands_path.is_file(), f"Missing {compile_commands_path}"
+        entries = json.loads(compile_commands_path.read_text(encoding="utf-8"))
+        assert entries, "compile_commands.json is empty"
+        return entries
+
+    # Native GNU x86-64: flag applies exclusively to solver_kernels.cpp.
+    x86_entries = _configure_and_read("native-gnu-x86_64", [])
+    x86_flagged = [
+        Path(e["file"]).name
+        for e in x86_entries
+        if "-fno-loop-unroll-and-jam" in shlex.split(e["command"])
+    ]
+    assert x86_flagged == ["solver_kernels.cpp"], (
+        f"Expected -fno-loop-unroll-and-jam only on solver_kernels.cpp for native GNU x86-64, "
+        f"got {x86_flagged}"
+    )
+
+    # Simulated ARM64 native GNU: flag must not be added to solver_kernels.cpp or any other TU.
+    arm64_entries = _configure_and_read(
+        "native-gnu-arm64",
+        ["-D_openlbm_target_is_x86_64=0", "-D_openlbm_target_is_arm64=1"],
+    )
+    arm64_flagged = [
+        Path(e["file"]).name
+        for e in arm64_entries
+        if "-fno-loop-unroll-and-jam" in shlex.split(e["command"])
+    ]
+    assert arm64_flagged == [], (
+        f"Unexpected -fno-loop-unroll-and-jam on ARM64 native build: {arm64_flagged}"
+    )
+    arm64_solver = [
+        shlex.split(e["command"])
+        for e in arm64_entries
+        if Path(e["file"]).name == "solver_kernels.cpp"
+    ]
+    assert len(arm64_solver) == 1
+    assert "-mcpu=native" in arm64_solver[0]

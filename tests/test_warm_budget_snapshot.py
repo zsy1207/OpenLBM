@@ -2,17 +2,10 @@
 
 from __future__ import annotations
 
-import os
-import shutil
-import subprocess
-import sys
 from pathlib import Path
 
-import openlbm
 import pytest
-from _native_helpers import run_native_binary
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from _native_helpers import run_inline_cpp_harness
 
 
 @pytest.mark.parametrize("simd", ["auto", "sse2"])
@@ -20,12 +13,6 @@ def test_warm_budget_changes_publish_complete_native_snapshots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, simd: str
 ) -> None:
     """Each concurrent direct preconditioner result must match one complete budget snapshot."""
-    if sys.platform != "linux":
-        pytest.skip("downstream C++20 fixture requires the Linux shared-library toolchain")
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
     monkeypatch.delenv("OPENLBM_SCHUR_CUTOFF", raising=False)
     monkeypatch.setenv("OPENLBM_SIMD", simd)
 
@@ -151,29 +138,13 @@ int main() {
     return 0;
 }
 """
-    cpp_path = tmp_path / "warm_budget_snapshots.cpp"
-    cpp_path.write_text(cpp, encoding="utf-8")
-    exe = tmp_path / "warm_budget_snapshots"
-    lib = openlbm.find_library().resolve()
-    command = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-pthread",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(cpp_path),
-        f"-L{lib.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib.parent}",
-        "-o",
-        str(exe),
-    ]
-    compiled = subprocess.run(command, check=False, capture_output=True, text=True)
-    assert compiled.returncode == 0, f"Native fixture compilation failed:\n{compiled.stderr}"
-
-    result = run_native_binary(exe)
-    assert result.returncode == 0, f"Native fixture failed:\n{result.stdout}\n{result.stderr}"
-    assert "All 24 warm budget snapshots matched complete references." in result.stdout
+    run_inline_cpp_harness(
+        "warm_budget_snapshots",
+        cpp,
+        tmp_path,
+        platform="linux",
+        platform_skip_reason="downstream C++20 fixture requires the Linux shared-library toolchain",
+        extra_compile_flags=("-O2", "-pthread"),
+        expected_stdout="All 24 warm budget snapshots matched complete references.",
+        failure_context="Native fixture failed",
+    )

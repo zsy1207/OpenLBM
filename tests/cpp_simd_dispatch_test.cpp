@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <vector>
@@ -53,6 +54,20 @@ bool env_requests_avx2_fma_analysis_panels() noexcept {
     env_val = std::getenv("OPENLBM_SIMD");
 #endif
     return env_val != nullptr && equals_ignore_case(env_val, "avx2-fma-panels");
+}
+
+bool env_requests_avx2_fma_analysis_packed() noexcept {
+    const char* env_val = nullptr;
+#if defined(_MSC_VER)
+    char env_buf[64] = {};
+    std::size_t env_len = 0;
+    if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OPENLBM_SIMD") == 0 && env_len > 1) {
+        env_val = env_buf;
+    }
+#else
+    env_val = std::getenv("OPENLBM_SIMD");
+#endif
+    return env_val != nullptr && equals_ignore_case(env_val, "avx2-fma-packed");
 }
 
 double rel_l2_diff(const std::vector<double>& a, const std::vector<double>& b) {
@@ -715,16 +730,133 @@ void test_float_basis_tile_kernel_parity() {
 }
 #endif
 
+void test_legendre_analysis_level_slices() {
+    using namespace openlbm;
+
+    const int nlevs[] = {1, 2, 3, 4, 5, 20};
+    for (const int nlev : nlevs) {
+        Config cfg = Config::make_default(15, nlev);
+        Grid g = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                              cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+        SpectralTransform spec(g);
+
+        const std::size_t nmodes = static_cast<std::size_t>(g.nmodes);
+        const std::size_t ngrid =
+            static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
+        const std::size_t nl = static_cast<std::size_t>(nlev);
+
+        std::vector<double> A_grid(nl * ngrid, 0.0);
+        std::vector<double> B_grid(nl * ngrid, 0.0);
+        std::vector<double> F0_grid(nl * ngrid, 0.0);
+        std::vector<double> F1_grid(nl * ngrid, 0.0);
+        for (int k = 0; k < nlev; ++k) {
+            const double scale = (k % 2 == 0 ? 1.0 : -1.0) * (0.5 + 0.37 * static_cast<double>(k));
+            for (int j = 0; j < g.nlat; ++j) {
+                const double phi = g.lat_rad[static_cast<std::size_t>(j)];
+                for (int i = 0; i < g.nlon; ++i) {
+                    const double lon = g.lon_rad[static_cast<std::size_t>(i)];
+                    const std::size_t idx =
+                        static_cast<std::size_t>(k) * ngrid +
+                        static_cast<std::size_t>(j) * static_cast<std::size_t>(g.nlon) +
+                        static_cast<std::size_t>(i);
+                    A_grid[idx] = scale * std::cos(phi) * std::sin(2.0 * lon + 0.3 * k);
+                    B_grid[idx] = scale * std::sin(2.0 * phi) * std::cos(3.0 * lon - 0.2 * k);
+                    F0_grid[idx] =
+                        scale * (std::cos(phi) * std::cos(lon + 0.1 * k) + 0.4 * std::sin(phi));
+                    F1_grid[idx] =
+                        -scale * (std::sin(2.0 * phi) * std::sin(4.0 * lon) - 0.25 * std::cos(phi));
+                }
+            }
+        }
+
+        auto run_slice = [&](std::vector<double>& curl_both, std::vector<double>& div_both,
+                             std::vector<double>& s0_out, std::vector<double>& s1_out) {
+            curl_both.assign(nl * nmodes, 0.0);
+            div_both.assign(nl * nmodes, 0.0);
+            std::vector<double> curl_only(nl * nmodes, -777.0);
+            std::vector<double> div_only(nl * nmodes, -888.0);
+
+            spec.curl_div_batch(A_grid.data(), B_grid.data(), curl_both.data(), div_both.data(),
+                                nlev);
+            spec.curl_div_batch(A_grid.data(), B_grid.data(), curl_only.data(), nullptr, nlev);
+            spec.curl_div_batch(A_grid.data(), B_grid.data(), nullptr, div_only.data(), nlev);
+
+            // Optional-output bitwise equality: dual output must match single outputs bit-for-bit.
+            CHECK(std::memcmp(curl_both.data(), curl_only.data(),
+                              curl_both.size() * sizeof(double)) == 0);
+            CHECK(std::memcmp(div_both.data(), div_only.data(), div_both.size() * sizeof(double)) ==
+                  0);
+
+            s0_out.assign(nl * nmodes, 0.0);
+            s1_out.assign(nl * nmodes, 0.0);
+            const double* grid_ptrs[2] = {F0_grid.data(), F1_grid.data()};
+            double* spec_ptrs[2] = {s0_out.data(), s1_out.data()};
+            spec.g2s_batch_multi(grid_ptrs, spec_ptrs, 2, nlev);
+
+            // Verify g2s_batch_multi matches per-level g2s_2d tightly.
+            std::vector<double> s0_2d(nl * nmodes, 0.0);
+            std::vector<double> s1_2d(nl * nmodes, 0.0);
+            for (int k = 0; k < nlev; ++k) {
+                spec.g2s_2d(F0_grid.data() + static_cast<std::size_t>(k) * ngrid,
+                            s0_2d.data() + static_cast<std::size_t>(k) * nmodes);
+                spec.g2s_2d(F1_grid.data() + static_cast<std::size_t>(k) * ngrid,
+                            s1_2d.data() + static_cast<std::size_t>(k) * nmodes);
+            }
+            CHECK(rel_l2_diff(s0_out, s0_2d) < 1e-13);
+            CHECK(rel_l2_diff(s1_out, s1_2d) < 1e-13);
+        };
+
+        std::vector<double> curl_def, div_def, s0_def, s1_def;
+        run_slice(curl_def, div_def, s0_def, s1_def);
+
+#ifdef OPENLBM_STATIC
+        openlbm::detail::set_force_baseline_for_testing(true);
+        std::vector<double> curl_base, div_base, s0_base, s1_base;
+        run_slice(curl_base, div_base, s0_base, s1_base);
+        openlbm::detail::set_force_baseline_for_testing(false);
+
+        CHECK(rel_l2_diff(curl_def, curl_base) < 1e-13);
+        CHECK(rel_l2_diff(div_def, div_base) < 1e-13);
+        CHECK(rel_l2_diff(s0_def, s0_base) < 1e-13);
+        CHECK(rel_l2_diff(s1_def, s1_base) < 1e-13);
+
+        openlbm::detail::set_avx2_fma_analysis_packed_for_testing(true);
+        std::vector<double> curl_packed, div_packed, s0_packed, s1_packed;
+        run_slice(curl_packed, div_packed, s0_packed, s1_packed);
+        openlbm::detail::set_avx2_fma_analysis_packed_for_testing(false);
+
+        CHECK(rel_l2_diff(curl_packed, curl_base) < 1e-13);
+        CHECK(rel_l2_diff(div_packed, div_base) < 1e-13);
+        CHECK(rel_l2_diff(s0_packed, s0_base) < 1e-13);
+        CHECK(rel_l2_diff(s1_packed, s1_base) < 1e-13);
+        CHECK(rel_l2_diff(curl_packed, curl_def) < 1e-13);
+        CHECK(rel_l2_diff(div_packed, div_def) < 1e-13);
+        CHECK(rel_l2_diff(s0_packed, s0_def) < 1e-13);
+        CHECK(rel_l2_diff(s1_packed, s1_def) < 1e-13);
+#endif
+    }
+}
+
 } // namespace
 
 int main() {
+    test_legendre_analysis_level_slices();
+
     const bool env_requests_panels = env_requests_avx2_fma_analysis_panels();
+    const bool env_requests_packed = env_requests_avx2_fma_analysis_packed();
     const int initial_panels_c_api = openlbm_avx2_analysis_panels_enabled();
+    const int initial_packed_c_api = openlbm_avx2_analysis_packed_enabled();
     if (!env_requests_panels) {
         CHECK(initial_panels_c_api == 0);
     } else {
         CHECK(initial_panels_c_api == 0 || initial_panels_c_api == 1);
     }
+    if (!env_requests_packed) {
+        CHECK(initial_packed_c_api == 0);
+    } else {
+        CHECK(initial_packed_c_api == 0 || initial_packed_c_api == 1);
+    }
+    CHECK(!(initial_panels_c_api != 0 && initial_packed_c_api != 0));
 
     DispatchRunResult default_res = run_workload();
     CHECK(default_res.gmres_info.pinned_converged == 1);
@@ -841,16 +973,26 @@ int main() {
     // Exercise both runtime-dispatched AVX2+FMA (when supported) and forced SSE2 baseline
     // in the same process and verify numerical parity across every hot kernel.
     const bool expected_initial_panels = env_requests_panels && openlbm::detail::use_avx2_fma();
+    const bool expected_initial_packed =
+        env_requests_packed && openlbm::detail::use_avx2_fma() && !expected_initial_panels;
     CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == expected_initial_panels);
     CHECK(openlbm_avx2_analysis_panels_enabled() == (expected_initial_panels ? 1 : 0));
+    CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_initial_packed);
+    CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_initial_packed ? 1 : 0));
     openlbm::detail::set_force_baseline_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma());
     CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
     CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_packed());
+    CHECK(openlbm_avx2_analysis_packed_enabled() == 0);
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
     CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
+    openlbm::detail::set_avx2_fma_analysis_packed_for_testing(true);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_packed());
+    CHECK(openlbm_avx2_analysis_packed_enabled() == 0);
+    openlbm::detail::set_avx2_fma_analysis_packed_for_testing(false);
     DispatchRunResult baseline_res = run_workload();
     const GcroDrRecycleResult baseline_recycle = run_gcrodr_recycling_workload();
     openlbm::detail::set_force_baseline_for_testing(false);
@@ -936,6 +1078,55 @@ int main() {
     CHECK(rel_l2_diff(panels_res.gcrodr_x, default_res.gcrodr_x) < 1e-9);
     CHECK(rel_l2_diff(panels_res.bicgstab_x, default_res.bicgstab_x) < 1e-9);
 
+    // Exercise the opted-in AVX2+FMA exact-order packed analysis and verify
+    // parity against both the default path and forced SSE2 baseline, as well as
+    // mutual exclusion with panels.
+    openlbm::detail::set_avx2_fma_analysis_packed_for_testing(true);
+    const bool expected_packed_active =
+        openlbm::detail::use_avx2_fma() && !openlbm::detail::use_avx2_fma_analysis_panels();
+    CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_packed_active);
+    CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_packed_active ? 1 : 0));
+    openlbm::detail::set_avx2_fma_analysis_panels_for_testing(true);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_packed());
+    CHECK(openlbm_avx2_analysis_packed_enabled() == 0);
+    openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_packed_active);
+    DispatchRunResult packed_res = run_workload();
+    openlbm::detail::set_avx2_fma_analysis_packed_for_testing(false);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_initial_packed);
+    CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_initial_packed ? 1 : 0));
+
+    CHECK(packed_res.gmres_info.pinned_converged == 1);
+    CHECK(packed_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(packed_res.gcrodr_info.pinned_converged == 1);
+    CHECK(packed_res.gcrodr_info.pinned_rel_residual <= 1e-10);
+    CHECK(packed_res.bicgstab_info.pinned_converged == 1);
+    CHECK(packed_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+
+    CHECK(rel_l2_diff(packed_res.s2g_out, baseline_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.g2s_out, baseline_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.uv_u, baseline_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.uv_v, baseline_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.curl_out, baseline_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.div_out, baseline_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.op_apply, baseline_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.op_gw, baseline_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.gmres_x, baseline_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(packed_res.gcrodr_x, baseline_res.gcrodr_x) < 1e-9);
+    CHECK(rel_l2_diff(packed_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
+
+    CHECK(rel_l2_diff(packed_res.s2g_out, default_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.g2s_out, default_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.uv_u, default_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.uv_v, default_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.curl_out, default_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.div_out, default_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.op_apply, default_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.op_gw, default_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(packed_res.gmres_x, default_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(packed_res.gcrodr_x, default_res.gcrodr_x) < 1e-9);
+    CHECK(rel_l2_diff(packed_res.bicgstab_x, default_res.bicgstab_x) < 1e-9);
+
     // Direct coverage of dispatch_float_basis_combine_tile across odd vector lengths and
     // column counts not divisible by 4, verifying both default (AVX2 when available) and
     // forced baseline against an exact double-precision reference.
@@ -945,8 +1136,8 @@ int main() {
         using openlbm::detail::kBasisTileSize;
 
         const std::size_t odd_lengths[] = {1, 7, 17, 513, 1029};
-        const int col_counts[] = {0, 1, 2, 3, 5, 7, 11};
-        constexpr int kMaxCols = 11;
+        const int col_counts[] = {0, 1, 2, 3, 5, 7, 11, 12, 15, 24, 60};
+        constexpr int kMaxCols = 60;
 
         for (const std::size_t n : odd_lengths) {
             FloatSlabBasis basis(n, /*requested_slab_cols=*/4, kMaxCols);
@@ -994,6 +1185,81 @@ int main() {
                 }
                 openlbm::detail::set_force_baseline_for_testing(false);
 
+                CHECK(rel_l2_diff(out_default, ref) < 1e-13);
+                CHECK(rel_l2_diff(out_baseline, ref) < 1e-13);
+                CHECK(rel_l2_diff(out_default, out_baseline) < 1e-13);
+            }
+        }
+    }
+
+    // Direct coverage of dispatch_update_basis_tile_4way across odd/tile-aligned lengths
+    // and column counts including count >= 12 (where GCC unroll-and-jam previously broke
+    // inner-loop AVX2 vectorization).
+    {
+        using openlbm::detail::alloc_aligned_doubles;
+        using openlbm::detail::dispatch_update_basis_tile_4way;
+        using openlbm::detail::kBasisTileSize;
+        using openlbm::detail::SlabBasis;
+
+        const std::size_t lengths[] = {1, 7, 17, 512, 513, 1029};
+        const int col_counts[] = {0, 1, 2, 3, 4, 5, 7, 11, 12, 15, 24, 60};
+        constexpr int kMaxCols = 60;
+
+        for (const std::size_t n : lengths) {
+            SlabBasis basis(n, /*requested_slab_cols=*/4, kMaxCols);
+            for (int c = 0; c < kMaxCols; ++c) {
+                double* col = basis.ensure_col(c);
+                for (std::size_t t = 0; t < n; ++t) {
+                    col[t] =
+                        std::sin(0.11 * static_cast<double>(t + 1) + 0.53 * static_cast<double>(c));
+                }
+            }
+
+            std::vector<double> coeffs(kMaxCols, 0.0);
+            for (int c = 0; c < kMaxCols; ++c) {
+                coeffs[static_cast<std::size_t>(c)] =
+                    ((c % 2 == 0) ? 1.0 : -1.0) * (0.19 + 0.13 * static_cast<double>(c));
+            }
+
+            std::vector<double> init_w(n, 0.0);
+            for (std::size_t t = 0; t < n; ++t) {
+                init_w[t] = std::cos(0.17 * static_cast<double>(t + 1));
+            }
+
+            auto wb_default = alloc_aligned_doubles(n);
+            auto wb_baseline = alloc_aligned_doubles(n);
+            const std::size_t nblk = (n + kBasisTileSize - 1) / kBasisTileSize;
+
+            for (const int count : col_counts) {
+                std::vector<double> ref = init_w;
+                for (int c = 0; c < count; ++c) {
+                    const double* col = basis.col(c);
+                    const double ci = coeffs[static_cast<std::size_t>(c)];
+                    for (std::size_t t = 0; t < n; ++t) {
+                        ref[t] -= ci * col[t];
+                    }
+                }
+
+                std::copy(init_w.begin(), init_w.end(), wb_default.get());
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_update_basis_tile_4way(basis, coeffs.data(), count,
+                                                    wb_default.get() + b0, b0, len);
+                }
+
+                openlbm::detail::set_force_baseline_for_testing(true);
+                std::copy(init_w.begin(), init_w.end(), wb_baseline.get());
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_update_basis_tile_4way(basis, coeffs.data(), count,
+                                                    wb_baseline.get() + b0, b0, len);
+                }
+                openlbm::detail::set_force_baseline_for_testing(false);
+
+                const std::vector<double> out_default(wb_default.get(), wb_default.get() + n);
+                const std::vector<double> out_baseline(wb_baseline.get(), wb_baseline.get() + n);
                 CHECK(rel_l2_diff(out_default, ref) < 1e-13);
                 CHECK(rel_l2_diff(out_baseline, ref) < 1e-13);
                 CHECK(rel_l2_diff(out_default, out_baseline) < 1e-13);

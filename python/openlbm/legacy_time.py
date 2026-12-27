@@ -8,18 +8,55 @@ filtering. It changes no DryLBM default, steady solver or native ABI.
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 from numbers import Integral, Real
-from typing import TYPE_CHECKING
+from typing import TypeVar
 
 import numpy as np
+from numpy.typing import ArrayLike
 
-from .model import MAX_NLEV, MAX_TRUNCATION
+from .model import MAX_NLEV, MAX_TRUNCATION, DryLBM, SolveInfo
 
-if TYPE_CHECKING:
-    from .model import DryLBM, SolveInfo
+__all__ = [
+    "LegacyVerticalDiffusion",
+    "LegacyVerticalDiffusionStep",
+]
 
 _SECONDS_PER_DAY = 86400.0
+
+_T = TypeVar("_T")
+
+
+class _UnsetType:
+    """Sentinel type for omitted parameters with deprecated aliases."""
+
+
+_UNSET = _UnsetType()
+
+
+def _resolve_alias(
+    value: _T | _UnsetType,
+    alias: _T | _UnsetType,
+    *,
+    canonical_name: str,
+    alias_name: str,
+    stacklevel: int = 3,
+) -> _T:
+    if not isinstance(value, _UnsetType) and not isinstance(alias, _UnsetType):
+        raise TypeError(
+            f"Cannot specify both '{canonical_name}' and deprecated alias '{alias_name}'"
+        )
+    if not isinstance(alias, _UnsetType):
+        warnings.warn(
+            f"Parameter '{alias_name}' is deprecated; use '{canonical_name}' instead.",
+            DeprecationWarning,
+            stacklevel=stacklevel,
+        )
+        return alias
+    if isinstance(value, _UnsetType):
+        raise TypeError(f"missing required argument: '{canonical_name}'")
+    return value
 
 
 def _finite_real_array(value, label):
@@ -168,27 +205,29 @@ class LegacyVerticalDiffusion:
         self,
         *,
         truncation: int,
-        sigma,
-        sigma_half,
-        delta: float,
-        vor_tau_days=None,
-        div_tau_days=None,
-        temperature_tau_days=None,
+        sigma: ArrayLike,
+        sigma_half: ArrayLike,
+        dt: float | _UnsetType = _UNSET,
+        delta: float | _UnsetType = _UNSET,
+        vor_tau_days: float | ArrayLike | None = None,
+        div_tau_days: float | ArrayLike | None = None,
+        temperature_tau_days: float | ArrayLike | None = None,
     ) -> None:
+        dt_val = _resolve_alias(dt, delta, canonical_name="dt", alias_name="delta")
         if (
             isinstance(truncation, (bool, np.bool_))
             or not isinstance(truncation, Integral)
             or not 1 <= truncation <= MAX_TRUNCATION
         ):
             raise ValueError(f"truncation must be an integer in [1, {MAX_TRUNCATION}]")
-        if isinstance(delta, (bool, np.bool_)) or not isinstance(delta, Real):
-            raise ValueError("delta must be a positive finite number of seconds")
+        if isinstance(dt_val, (bool, np.bool_)) or not isinstance(dt_val, Real):
+            raise ValueError("dt (delta) must be a positive finite number of seconds")
         try:
-            stage_delta = float(delta)
+            stage_delta = float(dt_val)
         except (OverflowError, ValueError) as exc:
-            raise ValueError("delta must be representable in float64 seconds") from exc
+            raise ValueError("dt (delta) must be representable in float64 seconds") from exc
         if not math.isfinite(stage_delta) or stage_delta <= 0.0:
-            raise ValueError("delta must be a positive finite number of seconds")
+            raise ValueError("dt (delta) must be a positive finite number of seconds")
         s, h, descending, thickness, spacing = _grid_geometry(sigma, sigma_half)
         self._truncation: int = int(truncation)
         self._delta: float = stage_delta
@@ -225,21 +264,38 @@ class LegacyVerticalDiffusion:
                 self._factors.append(factor)
 
     @classmethod
-    def from_model(cls, model: DryLBM, *, delta: float, **timescales) -> LegacyVerticalDiffusion:
+    def from_model(
+        cls,
+        model: DryLBM,
+        *,
+        dt: float | _UnsetType = _UNSET,
+        delta: float | _UnsetType = _UNSET,
+        vor_tau_days: float | ArrayLike | None = None,
+        div_tau_days: float | ArrayLike | None = None,
+        temperature_tau_days: float | ArrayLike | None = None,
+    ) -> LegacyVerticalDiffusion:
         """Create factors for the actual model grid and declared real packing."""
+        dt_val = _resolve_alias(dt, delta, canonical_name="dt", alias_name="delta")
         result = cls(
             truncation=model.truncation,
             sigma=model.sigma,
             sigma_half=model.sigma_half,
-            delta=delta,
-            **timescales,
+            dt=dt_val,
+            vor_tau_days=vor_tau_days,
+            div_tau_days=div_tau_days,
+            temperature_tau_days=temperature_tau_days,
         )
         result._require_model_grid(model)
         return result
 
     @property
-    def delta(self) -> float:
+    def dt(self) -> float:
         """The single stage clock interval, in seconds."""
+        return self._delta
+
+    @property
+    def delta(self) -> float:
+        """Alias for :attr:`dt` (single stage clock interval, in seconds)."""
         return self._delta
 
     def _require_model_grid(self, model):
@@ -259,13 +315,19 @@ class LegacyVerticalDiffusion:
             raise ValueError(f"{label} must be a packed vector of shape ({self._state_size},)")
         return raw
 
-    def apply(self, state_spec: np.ndarray) -> np.ndarray:
+    def apply(
+        self,
+        x_spec: ArrayLike | _UnsetType = _UNSET,
+        *,
+        state_spec: ArrayLike | _UnsetType = _UNSET,
+    ) -> np.ndarray:
         """Return a new packed state after one experimental vertical post-step.
 
         The input is not changed. Pressure and velocity n<=1 remain exactly
         unchanged for float64 input, including both real components of m=1.
         """
-        raw = self._check_state(state_spec, "state_spec")
+        spec = _resolve_alias(x_spec, state_spec, canonical_name="x_spec", alias_name="state_spec")
+        raw = self._check_state(spec, "x_spec")
         got = np.array(raw, dtype=np.float64, copy=True, order="C")
         fields = got.reshape(3 * self._nlev + 1, self._nmodes)
         # Real triangular storage: m=0 degrees 0..T, then m=1 degrees

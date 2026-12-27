@@ -7122,3 +7122,53 @@ def test_cli_convert_mixed_static_3d_and_trajectory_netcdf(
         np.testing.assert_allclose(ds_snap.variables["u"][:], u_static_3d)
         np.testing.assert_allclose(ds_snap.variables["ps"][:], ps_time_3d[1])
         np.testing.assert_allclose(ds_snap.variables["orog"][:], orog_static_2d)
+
+
+def test_normalize_cf_time_for_write_integrates_cf_origin_and_calendar_helpers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_normalize_cf_time_for_write shares _CF_SINCE_RE, _cf_num2date, and calendar helpers."""
+    import openlbm.io as io_mod
+
+    # Arbitrary whitespace around 'since' and gregorian -> standard calendar normalization
+    t_sec, origin, cal = io_mod._normalize_cf_time_for_write(
+        np.array([0.0, 6.0], dtype=np.float64),
+        {"units": "hours\tsince  2000-01-01 00:00:00", "calendar": "gregorian"},
+    )
+    assert t_sec is not None
+    np.testing.assert_allclose(t_sec, [0.0, 21600.0])
+    assert origin == "2000-01-01 00:00:00"
+    assert cal == "standard"
+
+    # Missing origin after 'since' fails closed
+    with pytest.raises(ValueError, match="Invalid CF time units"):
+        io_mod._normalize_cf_time_for_write(
+            np.array([0.0], dtype=np.float64),
+            {"units": "hours since   "},
+        )
+
+    # Stdlib fallback (no cftime, no netCDF4) still validates origins and fails closed on non-Gregorian calendars
+    monkeypatch.setattr(io_mod, "cftime", None)
+    monkeypatch.setattr(io_mod, "netCDF4", None)
+
+    t_std, origin_std, cal_std = io_mod._normalize_cf_time_for_write(
+        np.array([-1.0, 1.0], dtype=np.float64),
+        {"units": "days since 2000-01-01T00:00:00Z", "calendar": "proleptic_gregorian"},
+    )
+    assert t_std is not None
+    np.testing.assert_allclose(t_std, [-86400.0, 86400.0])
+    assert origin_std == "2000-01-01T00:00:00Z"
+    assert cal_std == "proleptic_gregorian"
+
+    for bad_origin in ("not-a-date", "2000-02-30 00:00:00"):
+        with pytest.raises(ValueError, match=r"Invalid CF-1\.8 time_origin/calendar"):
+            io_mod._normalize_cf_time_for_write(
+                np.array([0.0], dtype=np.float64),
+                {"units": f"hours since {bad_origin}", "calendar": "proleptic_gregorian"},
+            )
+
+    with pytest.raises(ValueError, match=r"Invalid CF-1\.8 time_origin/calendar"):
+        io_mod._normalize_cf_time_for_write(
+            np.array([0.0], dtype=np.float64),
+            {"units": "hours since 2000-01-01 00:00:00", "calendar": "360_day"},
+        )
