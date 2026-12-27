@@ -331,15 +331,25 @@ def _parse_formula_terms(raw: object | None) -> dict[str, str]:
     return terms
 
 
+def _as_float64_preserving_mask(arr: Any) -> np.ndarray:
+    """Convert array-like to float64 ndarray, replacing MaskedArray masked entries with NaN."""
+    if np.ma.isMaskedArray(arr):
+        return np.asarray(
+            np.ma.filled(np.ma.asarray(arr, dtype=np.float64), np.nan),
+            dtype=np.float64,
+        )
+    return np.asarray(arr, dtype=np.float64)
+
+
 def _normalize_lat_lon_grid(
     arr: np.ndarray,
     lat: np.ndarray,
     lon: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Orient trailing ``(..., lat, lon)`` to ascending lat and unique ``[0, 360)`` lon."""
-    arr = np.asarray(arr, dtype=np.float64)
-    lat = np.asarray(lat, dtype=np.float64)
-    lon = np.asarray(lon, dtype=np.float64)
+    arr = _as_float64_preserving_mask(arr)
+    lat = _as_float64_preserving_mask(lat)
+    lon = _as_float64_preserving_mask(lon)
     if arr.ndim < 2:
         raise ValueError(
             f"Expected array with at least 2 dimensions (..., lat, lon), got {arr.ndim}D"
@@ -413,7 +423,7 @@ def _assert_same_grid(
 
 
 def _validate_target_sigma(target_sigma: np.ndarray) -> np.ndarray:
-    sigma_arr = np.asarray(target_sigma, dtype=np.float64)
+    sigma_arr = _as_float64_preserving_mask(target_sigma)
     if sigma_arr.ndim != 1 or sigma_arr.size < 1:
         raise ValueError("target_sigma must be a non-empty 1D array")
     if not np.all(np.isfinite(sigma_arr)):
@@ -434,8 +444,8 @@ def _validate_anchor_inputs(
         )
     if anchor_field is None or anchor_pressure_pa is None:
         return None, None
-    af = np.asarray(anchor_field, dtype=np.float64)
-    ap = np.asarray(anchor_pressure_pa, dtype=np.float64)
+    af = _as_float64_preserving_mask(anchor_field)
+    ap = _as_float64_preserving_mask(anchor_pressure_pa)
     if af.shape != horiz_shape or ap.shape != horiz_shape:
         raise ValueError(
             f"Anchor arrays must match horizontal shape {horiz_shape}, "
@@ -481,9 +491,9 @@ def interpolate_pressure_to_sigma(
         Boolean array of shape ``(nlev, nlat, nlon)`` marking points that used
         the near-surface anchor bracket.
     """
-    field_arr = np.asarray(field_p, dtype=np.float64)
-    plev_arr = np.asarray(plev_pa, dtype=np.float64)
-    ps_arr = np.asarray(ps_pa, dtype=np.float64)
+    field_arr = _as_float64_preserving_mask(field_p)
+    plev_arr = _as_float64_preserving_mask(plev_pa)
+    ps_arr = _as_float64_preserving_mask(ps_pa)
     sigma_arr = _validate_target_sigma(target_sigma)
 
     if field_arr.ndim != 3:
@@ -654,9 +664,9 @@ def interpolate_hybrid_to_sigma(
         Boolean array of shape ``(nlev, nlat, nlon)`` marking points that used
         the near-surface anchor bracket.
     """
-    field_arr = np.asarray(field_hybrid, dtype=np.float64)
-    ps_arr = np.asarray(ps_pa, dtype=np.float64)
-    b_arr = np.asarray(b, dtype=np.float64)
+    field_arr = _as_float64_preserving_mask(field_hybrid)
+    ps_arr = _as_float64_preserving_mask(ps_pa)
+    b_arr = _as_float64_preserving_mask(b)
     sigma_arr = _validate_target_sigma(target_sigma)
 
     if field_arr.ndim != 3:
@@ -673,7 +683,7 @@ def interpolate_hybrid_to_sigma(
     if ap is not None and a is not None:
         raise ValueError("Provide either 'ap' (in Pa) or 'a' with 'p0', not both")
     if ap is not None:
-        ap_pa = np.asarray(ap, dtype=np.float64)
+        ap_pa = _as_float64_preserving_mask(ap)
     elif a is not None:
         if p0 is None:
             raise ValueError(
@@ -683,7 +693,7 @@ def interpolate_hybrid_to_sigma(
         p0_val = float(p0)
         if not np.isfinite(p0_val) or p0_val <= 0.0:
             raise ValueError(f"Reference pressure p0 must be finite and positive, got {p0!r}")
-        ap_pa = np.asarray(a, dtype=np.float64) * p0_val
+        ap_pa = _as_float64_preserving_mask(a) * p0_val
     else:
         raise ValueError("Hybrid-sigma-pressure interpolation requires 'ap' (Pa) or 'a' and 'p0'")
 
@@ -825,8 +835,8 @@ def regrid_horizontal_to_gaussian(
     are strictly retained.
     """
     field_norm, lat_norm, lon_norm = _normalize_lat_lon_grid(field, src_lat, src_lon)
-    dst_lat_arr = np.asarray(dst_lat, dtype=np.float64)
-    dst_lon_arr = np.asarray(dst_lon, dtype=np.float64)
+    dst_lat_arr = _as_float64_preserving_mask(dst_lat)
+    dst_lon_arr = _as_float64_preserving_mask(dst_lon)
 
     if dst_lat_arr.ndim != 1 or dst_lat_arr.size < 1 or not np.all(np.isfinite(dst_lat_arr)):
         raise ValueError("Target latitude coordinate must be a finite 1D array")
@@ -1094,6 +1104,29 @@ def _detect_is_hybrid(
         is not None
     )
     return has_b and has_a_or_ap
+
+
+def _extract_formula_terms_ps(
+    ds: xr.Dataset,
+    var_name: str,
+    *,
+    time_index: int | None,
+) -> str | None:
+    """Return the ``ps`` variable name declared in CF ``formula_terms`` on ``var_name``'s vdim."""
+    da, _ = _select_time_slice(ds[var_name], time_index)
+    if da.ndim != 3:
+        return None
+    latdim = _find_dim_name(da, _LAT_COORD_ALIASES, "latitude")
+    londim = _find_dim_name(da, _LON_COORD_ALIASES, "longitude")
+    remaining = [str(d) for d in da.dims if d not in (latdim, londim)]
+    if len(remaining) != 1:
+        return None
+    vdim = remaining[0]
+    vcoord = ds.coords[vdim] if vdim in ds.coords else None
+    if vcoord is None:
+        return None
+    terms = _parse_formula_terms(vcoord.attrs.get("formula_terms"))
+    return terms.get("ps")
 
 
 def _extract_3d_hybrid_field(
@@ -1441,15 +1474,87 @@ def _prepare_basic_state_with_diagnostics(
         ds_sfc = datasets["sfc"]
         assert ds_u is not None and ds_v is not None and ds_t is not None and ds_ps is not None  # noqa: S101
 
+        resolved_u = _find_var_name(ds_u, u_var, _U_ALIASES, ("eastward_wind",), "zonal wind u")
+        resolved_v = _find_var_name(
+            ds_v, v_var, _V_ALIASES, ("northward_wind",), "meridional wind v"
+        )
+        resolved_t = _find_var_name(ds_t, t_var, _T_ALIASES, ("air_temperature",), "temperature T")
+        if resolved_u is None or resolved_v is None or resolved_t is None:
+            # Check for grid-relative winds before reporting missing u/v.
+            for ds_check in (ds_u, ds_v):
+                for vname, da in ds_check.data_vars.items():
+                    _reject_grid_relative_wind(str(vname), dict(da.attrs))
+            missing = [
+                role
+                for role, val in (("u", resolved_u), ("v", resolved_v), ("T", resolved_t))
+                if val is None
+            ]
+            raise ValueError(f"Missing required 3D atmospheric variables: {', '.join(missing)}")
+
+        _reject_grid_relative_wind(resolved_u, dict(ds_u[resolved_u].attrs))
+        _reject_grid_relative_wind(resolved_v, dict(ds_v[resolved_v].attrs))
+
+        is_hybrid = _detect_is_hybrid(
+            ds_u,
+            resolved_u,
+            time_index=time_index,
+            vertical_coord=vertical_coord,
+            ap_var=ap_var,
+            a_var=a_var,
+            b_var=b_var,
+        )
+
+        # If hybrid coordinates declare `ps` in CF `formula_terms`, resolve and validate
+        # that declared variable instead of silently selecting another pressure field.
+        formula_ps: str | None = None
+        formula_ps_datasets: list[xr.Dataset] = []
+        if is_hybrid:
+            declared_ps_entries: list[tuple[str, xr.Dataset, str]] = []
+            for label, ds_3d, vname in (
+                ("u", ds_u, resolved_u),
+                ("v", ds_v, resolved_v),
+                ("T", ds_t, resolved_t),
+            ):
+                ps_term = _extract_formula_terms_ps(ds_3d, vname, time_index=time_index)
+                if ps_term is not None:
+                    declared_ps_entries.append((label, ds_3d, ps_term))
+            unique_ps_terms = {entry[2] for entry in declared_ps_entries}
+            if len(unique_ps_terms) > 1:
+                summary = ", ".join(f"{lbl}={name!r}" for lbl, _, name in declared_ps_entries)
+                raise ValueError(
+                    f"Inconsistent CF hybrid-coordinate formula_terms surface pressure "
+                    f"declarations across 3D variables: {summary}"
+                )
+            if unique_ps_terms:
+                formula_ps = next(iter(unique_ps_terms))
+                formula_ps_datasets = [entry[1] for entry in declared_ps_entries]
+
         # Validate true surface pressure presence and reject mean sea-level pressure.
         resolved_ps: str | None
         if ps_var is not None:
-            if ps_var not in ds_ps.data_vars:
+            if (
+                formula_ps is not None
+                and ps_var != formula_ps
+                and any(ds_ps is ds_src for ds_src in formula_ps_datasets)
+            ):
+                raise ValueError(
+                    f"Requested surface pressure variable ps_var={ps_var!r} conflicts with "
+                    f"CF hybrid-coordinate formula_terms declaration ps: {formula_ps!r}"
+                )
+            if ps_var not in ds_ps.data_vars and ps_var not in ds_ps.coords:
                 raise ValueError(
                     f"Requested surface pressure variable {ps_var!r} not found; "
                     f"available variables: {list(ds_ps.data_vars)}"
                 )
             resolved_ps = ps_var
+        elif formula_ps is not None:
+            if formula_ps not in ds_ps.data_vars and formula_ps not in ds_ps.coords:
+                raise ValueError(
+                    f"CF hybrid-coordinate formula_terms declares surface pressure variable "
+                    f"{formula_ps!r}, which was not found in the surface-pressure dataset "
+                    f"(available variables: {list(ds_ps.data_vars)})."
+                )
+            resolved_ps = formula_ps
         else:
             resolved_ps = _find_var_name(
                 ds_ps,
@@ -1483,36 +1588,6 @@ def _prepare_basic_state_with_diagnostics(
                 "OpenLBM requires true surface pressure (sp / ps in Pa) so terrain and sigma "
                 "levels match the atmosphere."
             )
-
-        resolved_u = _find_var_name(ds_u, u_var, _U_ALIASES, ("eastward_wind",), "zonal wind u")
-        resolved_v = _find_var_name(
-            ds_v, v_var, _V_ALIASES, ("northward_wind",), "meridional wind v"
-        )
-        resolved_t = _find_var_name(ds_t, t_var, _T_ALIASES, ("air_temperature",), "temperature T")
-        if resolved_u is None or resolved_v is None or resolved_t is None:
-            # Check for grid-relative winds before reporting missing u/v.
-            for ds_check in (ds_u, ds_v):
-                for vname, da in ds_check.data_vars.items():
-                    _reject_grid_relative_wind(str(vname), dict(da.attrs))
-            missing = [
-                role
-                for role, val in (("u", resolved_u), ("v", resolved_v), ("T", resolved_t))
-                if val is None
-            ]
-            raise ValueError(f"Missing required 3D atmospheric variables: {', '.join(missing)}")
-
-        _reject_grid_relative_wind(resolved_u, dict(ds_u[resolved_u].attrs))
-        _reject_grid_relative_wind(resolved_v, dict(ds_v[resolved_v].attrs))
-
-        is_hybrid = _detect_is_hybrid(
-            ds_u,
-            resolved_u,
-            time_index=time_index,
-            vertical_coord=vertical_coord,
-            ap_var=ap_var,
-            a_var=a_var,
-            b_var=b_var,
-        )
 
         ps_src, lat_ps, lon_ps, ts_ps = _extract_2d_field(
             ds_ps, resolved_ps, time_index=time_index, unit_converter=_convert_pressure_to_pa

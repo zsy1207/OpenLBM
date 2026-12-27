@@ -3574,8 +3574,10 @@ class DryLBM:
         using :data:`~openlbm.io.STATE_ALIASES`. When loading a multi-step
         NetCDF trajectory file with a leading ``time`` dimension, selects
         ``time_index`` (default ``-1``, the final saved snapshot). Pass
-        ``convert_units=True`` to convert recognized CF units to SI in memory;
-        defaults to ``False``.
+        ``convert_units=True`` to convert recognized CF units to SI in memory
+        using scale-only conversion for perturbations (e.g. ``degC``
+        temperature perturbations convert 1:1 to ``K`` without adding
+        ``273.15 K``); defaults to ``False``.
         """
         idx = _require_int(time_index, "time_index")
 
@@ -3738,7 +3740,10 @@ class DryLBM:
             sliced_data = data
         if convert_units:
             conv_fields, conv_attrs = _convert_resolved_fields_to_si(
-                sliced_data["fields"], sliced_data.get("var_attrs"), resolved
+                sliced_data["fields"],
+                sliced_data.get("var_attrs"),
+                resolved,
+                scale_only=True,
             )
             sliced_data = {**sliced_data, "fields": conv_fields, "var_attrs": conv_attrs}
         selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(

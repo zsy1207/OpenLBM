@@ -956,6 +956,8 @@ def _convert_single_field_to_si(
     value: Any,
     attrs: Mapping[str, Any],
     role: str,
+    *,
+    scale_only: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """Convert a single field array and its attribute dict to the SI units of ``role``."""
     out_attrs = dict(attrs)
@@ -970,7 +972,7 @@ def _convert_single_field_to_si(
     if parsed is None or parsed[0] != si_unit:
         return value, out_attrs
     _, factor, offset = parsed
-    if _is_difference(out_attrs):
+    if scale_only or _is_difference(out_attrs):
         offset = 0.0
     out_val = value
     if (factor, offset) != (1.0, 0.0):
@@ -1012,6 +1014,8 @@ def _convert_resolved_fields_to_si(
     fields: Mapping[str, np.ndarray],
     var_attrs: Mapping[str, Mapping[str, Any]] | None,
     resolved: Mapping[str, str | None],
+    *,
+    scale_only: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, dict[str, Any]]]:
     """Convert selected fields to SI using their resolved canonical roles."""
     out_fields = dict(fields)
@@ -1023,7 +1027,7 @@ def _convert_resolved_fields_to_si(
         if not attrs:
             continue
         out_fields[src_name], out_attrs[src_name] = _convert_single_field_to_si(
-            out_fields[src_name], attrs, role
+            out_fields[src_name], attrs, role, scale_only=scale_only
         )
     return out_fields, out_attrs
 

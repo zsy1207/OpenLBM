@@ -228,24 +228,36 @@ def test_read_forcing_and_read_state_convert_units(tmp_path: Path) -> None:
         assert f_nc_conv["forcing_T"] is not None
         np.testing.assert_allclose(f_nc_conv["forcing_T"], heating_si, rtol=1e-14)
 
-        # NetCDF read_state with convert_units=True (hPa and degC difference/absolute)
-        ps_pa = np.full((model.nlat, model.nlon), 101325.0, dtype=np.float64)
-        t_k = np.full((model.nlev, model.nlat, model.nlon), 280.15, dtype=np.float64)
+        # NetCDF read_state with convert_units=True uses scale-only conversion for
+        # perturbations: 0.0 degC -> 0.0 K (not 273.15 K), while hPa and km h-1 scale.
+        t_pert_c = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        t_pert_c[0, 0, 0] = 0.0
+        t_pert_c[1, 0, 0] = 2.5
+        t_pert_c[2, 0, 0] = -1.5
+        ps_pert_pa = np.full((model.nlat, model.nlon), 150.0, dtype=np.float64)
+        ps_pert_pa[0, 0] = 0.0
+        u_pert_ms = np.full((model.nlev, model.nlat, model.nlon), 1.0, dtype=np.float64)
         s_nc = tmp_path / "state_non_si.nc"
         write_netcdf(
             s_nc,
-            {"T": t_k - 273.15, "ps": ps_pa / 100.0},
+            {"T": t_pert_c, "ps": ps_pert_pa / 100.0, "u": u_pert_ms * 3.6},
             sigma=model.sigma,
             lat=model.lat,
             lon=model.lon,
-            var_attrs={"T": {"units": "degC"}, "ps": {"units": "hPa"}},
+            var_attrs={
+                "T": {"units": "degC"},
+                "ps": {"units": "hPa"},
+                "u": {"units": "km h-1"},
+            },
         )
         with pytest.raises(ValueError):
             model.read_state(s_nc)
         st = model.read_state(s_nc, convert_units=True)
-        assert st["T"] is not None and st["ps"] is not None
-        np.testing.assert_allclose(st["T"], t_k, rtol=1e-14)
-        np.testing.assert_allclose(st["ps"], ps_pa, rtol=1e-14)
+        assert st["T"] is not None and st["ps"] is not None and st["u"] is not None
+        np.testing.assert_allclose(st["T"], t_pert_c, rtol=1e-14, atol=1e-14)
+        assert st["T"][0, 0, 0] == 0.0
+        np.testing.assert_allclose(st["ps"], ps_pert_pa, rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(st["u"], u_pert_ms, rtol=1e-14, atol=1e-14)
 
 
 def test_convert_units_still_rejects_grid_relative_winds() -> None:
@@ -489,3 +501,173 @@ def test_model_grid_and_sigma_error_hints_reference_reanalysis() -> None:
         )
         with pytest.raises(ValueError, match=r"openlbm\.reanalysis\.interpolate_pressure_to_sigma"):
             model.read_forcing_xarray(ds_bad_sigma)
+
+
+def test_prepare_basic_state_hybrid_formula_terms_ps_resolution_and_validation() -> None:
+    """CF hybrid formula_terms resolves and validates the declared ps variable instead of fallback."""
+    ds_base = reanalysis.make_synthetic_hybrid_dataset(n_lat=37, n_lon=72, use_a_p0=False)
+
+    # 1. Dataset contains both `ps` (distractor) and `ps_hyb` (declared in formula_terms).
+    ps_hyb_vals = ds_base["ps"].values.copy()
+    distractor_ps_vals = ps_hyb_vals * 0.85
+    ds_declared = ds_base.assign(
+        ps_hyb=(
+            ("lat", "lon"),
+            ps_hyb_vals,
+            {"units": "Pa", "long_name": "hybrid_surface_pressure"},
+        ),
+        ps=(
+            ("lat", "lon"),
+            distractor_ps_vals,
+            {"units": "Pa", "standard_name": "surface_air_pressure"},
+        ),
+    )
+    ds_declared["lev"] = ds_declared["lev"].assign_attrs(formula_terms="ap: ap b: b ps: ps_hyb")
+    ds_out = prepare_basic_state(ds_declared, truncation=7, nlev=5)
+    # Output ps must match ps_hyb (mean ~1000 hPa), NOT the 0.85x distractor ps.
+    assert float(ds_out["ps"].mean()) > 95000.0
+    assert abs(float(ds_out["ps"].mean()) - float(ps_hyb_vals.mean())) < 500.0
+
+    # 2. Declared ps missing in dataset must raise ValueError rather than silently selecting `ps`.
+    ds_missing_ps = ds_base.copy(deep=True)
+    ds_missing_ps["lev"] = ds_missing_ps["lev"].assign_attrs(
+        formula_terms="ap: ap b: b ps: missing_ps"
+    )
+    with pytest.raises(ValueError, match="missing_ps"):
+        prepare_basic_state(ds_missing_ps, truncation=7, nlev=5)
+
+    # 3. Declared ps pointing to an MSLP variable must be rejected rather than selecting `ps`.
+    ds_mslp_term = ds_base.assign(
+        msl=(
+            ("lat", "lon"),
+            ps_hyb_vals.copy(),
+            {"units": "Pa", "standard_name": "air_pressure_at_mean_sea_level"},
+        )
+    )
+    ds_mslp_term["lev"] = ds_mslp_term["lev"].assign_attrs(formula_terms="ap: ap b: b ps: msl")
+    with pytest.raises(ValueError, match="mean sea-level pressure"):
+        prepare_basic_state(ds_mslp_term, truncation=7, nlev=5)
+
+    # 4. Explicit ps_var conflicting with formula_terms on the same dataset must be rejected.
+    with pytest.raises(ValueError, match="conflicts with CF hybrid-coordinate formula_terms"):
+        prepare_basic_state(ds_declared, truncation=7, nlev=5, ps_var="ps")
+
+
+def test_remap_apis_preserve_masked_array_missingness() -> None:
+    """Horizontal and vertical remap APIs preserve MaskedArray missingness without interpolating fill values."""
+    fill = 1.0e20
+
+    # 1. Horizontal regridding: MaskedArray with extreme fill value matches NaN-masked input.
+    src_lat = np.linspace(90.0, -90.0, 19, dtype=np.float64)
+    src_lon = np.linspace(-180.0, 180.0, 36, endpoint=False, dtype=np.float64)
+    base_h = np.cos(np.deg2rad(src_lat))[:, None] * np.cos(np.deg2rad(src_lon))[None, :]
+
+    mask_h = np.zeros_like(base_h, dtype=bool)
+    mask_h[8, 18] = True
+    field_h_masked = np.ma.array(np.where(mask_h, fill, base_h), mask=mask_h)
+    field_h_nan = np.where(mask_h, np.nan, base_h)
+
+    with DryLBM(truncation=5, nlev=4) as model:
+        out_h_masked = regrid_horizontal_to_gaussian(
+            field_h_masked, src_lat, src_lon, model.lat, model.lon
+        )
+        out_h_nan = regrid_horizontal_to_gaussian(
+            field_h_nan, src_lat, src_lon, model.lat, model.lon
+        )
+        assert np.any(np.isnan(out_h_masked))
+        np.testing.assert_allclose(out_h_masked, out_h_nan, equal_nan=True)
+        finite_vals = out_h_masked[np.isfinite(out_h_masked)]
+        assert finite_vals.size > 0
+        assert float(np.max(np.abs(finite_vals))) < 10.0
+
+        bad_lat = np.ma.array(src_lat.copy(), mask=np.arange(src_lat.size) == 0)
+        with pytest.raises(ValueError, match="non-finite"):
+            regrid_horizontal_to_gaussian(base_h, bad_lat, src_lon, model.lat, model.lon)
+
+    # 2. Pressure-to-sigma interpolation: masked field level, masked ps column, and masked anchor.
+    plev_pa = np.array([1000.0, 10000.0, 50000.0, 85000.0, 95000.0, 100000.0], dtype=np.float64)
+    ps_pa = np.array([[98000.0, 101000.0]], dtype=np.float64)
+    field_p = np.broadcast_to(
+        (200.0 + 20.0 * np.log(plev_pa / 1000.0))[:, None, None], (plev_pa.size, 1, 2)
+    ).copy()
+    target_sigma = np.array([0.05, 0.5, 0.99], dtype=np.float64)
+
+    mask_p = np.zeros_like(field_p, dtype=bool)
+    mask_p[2, 0, 0] = True  # Mask 500 hPa in column 0 with huge fill value.
+    field_p_masked = np.ma.array(np.where(mask_p, fill, field_p), mask=mask_p)
+    out_p, _ = interpolate_pressure_to_sigma(field_p_masked, plev_pa, ps_pa, target_sigma)
+    # Column 0 at sigma=0.5 (490 hPa) brackets 500 hPa -> must be NaN, not ~1e20.
+    assert np.isnan(out_p[1, 0, 0])
+    # Column 1 at sigma=0.5 (505 hPa) is unaffected and exact.
+    expected_c1 = 200.0 + 20.0 * np.log((0.5 * ps_pa[0, 1]) / 1000.0)
+    np.testing.assert_allclose(out_p[1, 0, 1], expected_c1, rtol=1e-13)
+    assert float(np.nanmax(np.abs(out_p))) < 1000.0
+
+    # Masked ps column -> entire masked column is NaN.
+    ps_masked = np.ma.array([[fill, 101000.0]], mask=[[True, False]])
+    out_ps_m, _ = interpolate_pressure_to_sigma(field_p, plev_pa, ps_masked, target_sigma)
+    assert np.all(np.isnan(out_ps_m[:, 0, 0]))
+    assert np.all(np.isfinite(out_ps_m[:, 0, 1]))
+
+    # Masked anchor field -> must not interpolate hidden anchor fill value.
+    anchor_p = ps_pa * np.exp(-reanalysis.GRAVITY * 2.0 / (reanalysis.RD_DRY * 290.0))
+    anchor_masked = np.ma.array([[fill, 290.0]], mask=[[True, False]])
+    out_anc_p, is_anc_p = interpolate_pressure_to_sigma(
+        field_p,
+        plev_pa,
+        ps_pa,
+        target_sigma,
+        anchor_field=anchor_masked,
+        anchor_pressure_pa=anchor_p,
+    )
+    assert np.isnan(out_anc_p[2, 0, 0])
+    assert not is_anc_p[2, 0, 0]
+
+    # Masked plev_pa / target_sigma must be rejected.
+    plev_masked = np.ma.array(plev_pa.copy(), mask=[False, True, False, False, False, False])
+    with pytest.raises(ValueError, match="plev_pa"):
+        interpolate_pressure_to_sigma(field_p, plev_masked, ps_pa, target_sigma)
+
+    # 3. Hybrid-to-sigma interpolation: masked field level, masked anchor, and masked ps/coeffs.
+    p0 = 100000.0
+    a = np.array([0.005, 0.05, 0.15, 0.10, 0.02, 0.0], dtype=np.float64)
+    b = np.array([0.0, 0.0, 0.10, 0.45, 0.80, 0.96], dtype=np.float64)
+    ap = a * p0
+    ps_hyb = np.array([[90000.0, 101325.0]], dtype=np.float64)
+    p_3d = ap[:, None, None] + b[:, None, None] * ps_hyb[None, :, :]
+    field_hyb = 210.0 + 15.0 * np.log(p_3d / 1000.0)
+    sigma_hyb = np.array([0.05, 0.5, 0.99], dtype=np.float64)
+
+    mask_hyb = np.zeros_like(field_hyb, dtype=bool)
+    mask_hyb[3, 0, 0] = True  # Mask mid-tropospheric level in column 0.
+    field_hyb_masked = np.ma.array(np.where(mask_hyb, fill, field_hyb), mask=mask_hyb)
+    out_hyb, _ = interpolate_hybrid_to_sigma(field_hyb_masked, ps_hyb, sigma_hyb, ap=ap, b=b)
+    assert np.isnan(out_hyb[1, 0, 0])
+    expected_hyb_c1 = 210.0 + 15.0 * np.log((0.5 * ps_hyb[0, 1]) / 1000.0)
+    np.testing.assert_allclose(out_hyb[1, 0, 1], expected_hyb_c1, rtol=1e-13)
+    assert float(np.nanmax(np.abs(out_hyb))) < 1000.0
+
+    # Masked anchor in hybrid interpolation -> stays NaN and unanchored.
+    anc_p_hyb = ps_hyb * np.exp(-reanalysis.GRAVITY * 2.0 / (reanalysis.RD_DRY * 290.0))
+    anc_f_hyb = np.ma.array([[fill, 290.0]], mask=[[True, False]])
+    out_hyb_anc, is_hyb_anc = interpolate_hybrid_to_sigma(
+        field_hyb,
+        ps_hyb,
+        np.array([0.99], dtype=np.float64),
+        ap=ap,
+        b=b,
+        anchor_field=anc_f_hyb,
+        anchor_pressure_pa=anc_p_hyb,
+    )
+    assert np.isnan(out_hyb_anc[0, 0, 0])
+    assert not is_hyb_anc[0, 0, 0]
+    assert np.isfinite(out_hyb_anc[0, 0, 1])
+    assert is_hyb_anc[0, 0, 1]
+
+    # Masked ps_pa and masked hybrid coefficients must be rejected.
+    ps_hyb_masked = np.ma.array([[fill, 101325.0]], mask=[[True, False]])
+    with pytest.raises(ValueError, match="ps_pa"):
+        interpolate_hybrid_to_sigma(field_hyb, ps_hyb_masked, sigma_hyb, ap=ap, b=b)
+    b_masked = np.ma.array(b.copy(), mask=[False, True, False, False, False, False])
+    with pytest.raises(ValueError, match="finite"):
+        interpolate_hybrid_to_sigma(field_hyb, ps_hyb, sigma_hyb, ap=ap, b=b_masked)
