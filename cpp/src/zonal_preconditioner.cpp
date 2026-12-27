@@ -546,6 +546,7 @@ void ZonalPreconditioner::build_wavenumber(int m, const BuildInput& in, BuildScr
         sc.work.data(),
         &dense_pool,
         &DenseScratchPool::acquire_hook,
+        &DenseScratchPool::transition_to_float_hook,
         &DenseScratchPool::release_hook,
         sc.row_scale.data(),
         sc.col_scale.data(),

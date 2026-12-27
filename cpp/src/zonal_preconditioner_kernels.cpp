@@ -322,19 +322,25 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
     const std::size_t lds = usz(split_ld(dim));
     struct ScopedDenseBuffer {
         const detail::ZonalBuildScratchView& sc;
-        double* ptr = nullptr;
+        void* raw = nullptr;
+        double* as_double = nullptr;
+        float* transition_to_float(std::size_t float_elements) noexcept {
+            as_double = nullptr;
+            return sc.transition_dense_to_float(sc.dense_pool, raw, float_elements);
+        }
         void release() noexcept {
-            if (ptr != nullptr) {
-                sc.release_dense(sc.dense_pool, ptr);
-                ptr = nullptr;
+            if (raw != nullptr) {
+                sc.release_dense(sc.dense_pool, raw);
+                raw = nullptr;
+                as_double = nullptr;
             }
         }
         ~ScopedDenseBuffer() { release(); }
     };
     const std::size_t dense_elems = (Ns > 0) ? split_size(dim, dim) : 0;
-    ScopedDenseBuffer dense_guard{sc, (Ns > 0) ? sc.acquire_dense(sc.dense_pool, dense_elems)
-                                               : nullptr};
-    double* dense = dense_guard.ptr;
+    double* dense_initial = (Ns > 0) ? sc.acquire_dense(sc.dense_pool, dense_elems) : nullptr;
+    ScopedDenseBuffer dense_guard{sc, static_cast<void*>(dense_initial), dense_initial};
+    double* dense = dense_guard.as_double;
     if (Ns > 0) {
         std::fill_n(dense, dense_elems, 0.0);
         for (int l = 0; l < K; ++l) {
@@ -464,36 +470,51 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
     }
     unsigned char* schur_dst = ctx.schur_lu + ctx.schur_offset[usz(m)];
     if (ctx.use_fp16_schur) {
-        // Narrow in-place into the first half of the pooled FP64 dense scratch buffer so
-        // FP16 Schur staging adds zero per-thread memory. For column 0, writing the real part
-        // (bytes [0, 4*lds)) before the imaginary part (bytes [4*lds, 8*lds)) never overwrites
-        // unread doubles (re at [0, 8*lds), im at [8*lds, 16*lds)); for j >= 1 the ranges are
-        // completely disjoint. Using memcpy onto unsigned char* avoids strict-aliasing UB.
-        unsigned char* dst_bytes = reinterpret_cast<unsigned char*>(dense);
+        // Narrow in-place into the first half of the pooled slot's raw aligned byte storage so
+        // FP16 Schur staging adds zero per-thread memory. Both reads and writes go through the
+        // underlying unsigned char* storage via std::memcpy so the double[] array is never
+        // dereferenced after its lifetime ends on the first float byte write. For column 0, peak
+        // is computed before any write, re[i] (byte 8*i) is copied out before writing float i
+        // (byte 4*i, with 4*i + 4 <= 8*i for i >= 1), and im[i] (byte 8*(lds+i)) is disjoint from
+        // float im[i] (byte 4*(lds+i)); for j >= 1 source and destination ranges are completely
+        // disjoint. Finally, transition_to_float() explicitly starts the lifetime of
+        // float[dense_elems].
+        unsigned char* raw_bytes = static_cast<unsigned char*>(dense_guard.raw);
+        dense = nullptr;
+        const float zero_f = 0.0f;
         for (std::size_t j = 0; j < usz(dim); ++j) {
-            const double* re = dense + 2 * j * lds;
-            const double* im = re + lds;
+            const unsigned char* src_re = raw_bytes + 2 * j * lds * sizeof(double);
+            const unsigned char* src_im = src_re + lds * sizeof(double);
             double peak = 0.0;
             for (std::size_t i = 0; i < usz(dim); ++i) {
-                peak = std::max(peak, sc.row_scale[i] * std::max(std::abs(re[i]), std::abs(im[i])));
+                double r_val = 0.0;
+                double im_val = 0.0;
+                std::memcpy(&r_val, src_re + i * sizeof(double), sizeof(double));
+                std::memcpy(&im_val, src_im + i * sizeof(double), sizeof(double));
+                peak =
+                    std::max(peak, sc.row_scale[i] * std::max(std::abs(r_val), std::abs(im_val)));
             }
             const double scale = (peak > 0.0) ? 1.0 / peak : 1.0;
             sc.col_scale[j] = scale;
-            unsigned char* dst_re = dst_bytes + 2 * j * lds * sizeof(float);
+            unsigned char* dst_re = raw_bytes + 2 * j * lds * sizeof(float);
             unsigned char* dst_im = dst_re + lds * sizeof(float);
             for (std::size_t i = 0; i < usz(dim); ++i) {
-                const float v = static_cast<float>(re[i] * sc.row_scale[i] * scale);
+                double r_val = 0.0;
+                std::memcpy(&r_val, src_re + i * sizeof(double), sizeof(double));
+                const float v = static_cast<float>(r_val * sc.row_scale[i] * scale);
                 std::memcpy(dst_re + i * sizeof(float), &v, sizeof(float));
             }
-            if (lds > usz(dim)) {
-                std::memset(dst_re + usz(dim) * sizeof(float), 0, (lds - usz(dim)) * sizeof(float));
+            for (std::size_t i = usz(dim); i < lds; ++i) {
+                std::memcpy(dst_re + i * sizeof(float), &zero_f, sizeof(float));
             }
             for (std::size_t i = 0; i < usz(dim); ++i) {
-                const float v = static_cast<float>(im[i] * sc.row_scale[i] * scale);
+                double im_val = 0.0;
+                std::memcpy(&im_val, src_im + i * sizeof(double), sizeof(double));
+                const float v = static_cast<float>(im_val * sc.row_scale[i] * scale);
                 std::memcpy(dst_im + i * sizeof(float), &v, sizeof(float));
             }
-            if (lds > usz(dim)) {
-                std::memset(dst_im + usz(dim) * sizeof(float), 0, (lds - usz(dim)) * sizeof(float));
+            for (std::size_t i = usz(dim); i < lds; ++i) {
+                std::memcpy(dst_im + i * sizeof(float), &zero_f, sizeof(float));
             }
         }
         const std::size_t scale_off = ctx.scale_offset[usz(m)];
@@ -501,11 +522,10 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
             ctx.schur_row[scale_off + i] = static_cast<float>(sc.row_scale[i]);
             ctx.schur_col[scale_off + i] = static_cast<float>(sc.col_scale[i]);
         }
-        float* lu = reinterpret_cast<float*>(dense);
+        float* lu = dense_guard.transition_to_float(dense_elems);
         split_lu_factor(dim, lu, lds, ctx.schur_perm + scale_off);
         split_lu_pack_fp16(dim, lu, lds, schur_dst);
         dense_guard.release();
-        dense = nullptr;
     } else {
         float* lu = reinterpret_cast<float*>(schur_dst);
         for (std::size_t j = 0; j < usz(dim); ++j) {

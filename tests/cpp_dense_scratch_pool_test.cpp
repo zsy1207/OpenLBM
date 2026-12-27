@@ -264,6 +264,70 @@ void test_concurrent_pool_contention_and_disjointness() {
     CHECK(pool.in_use_count() == 0);
 }
 
+void test_explicit_double_float_lifetime_transitions() {
+    // Exercise both < 1 MiB aligned ::operator new storage and >= 1 MiB mmap storage.
+    struct Case {
+        int B;
+        int n_schur;
+        bool expect_mmap;
+    };
+    const Case cases[] = {
+        {6, 4, false},  // dim = 24 -> ~10 KiB (< 1 MiB)
+        {21, 16, true}, // dim = 336 -> ~1.8 MiB (>= 1 MiB)
+    };
+    for (const auto& c : cases) {
+        DenseScratchPool pool;
+        pool.allocate(1, c.B, c.n_schur);
+        CHECK(pool.slot_count() == 1);
+#if defined(__unix__) || defined(__APPLE__)
+        CHECK(pool.slots[0].uses_mmap() == c.expect_mmap);
+#endif
+        const int dim = c.B * c.n_schur;
+        const std::size_t elems = split_size(dim, dim);
+        CHECK(pool.slot_bytes(0) == elems * sizeof(double));
+
+        // Round 1: acquire as double[], populate, narrow via unsigned char* memcpy,
+        // transition explicitly to float[], verify values, and release.
+        double* d1 = DenseScratchPool::acquire_hook(&pool, elems);
+        CHECK(d1 != nullptr);
+        CHECK((reinterpret_cast<std::uintptr_t>(d1) % alignof(double)) == 0);
+        for (std::size_t i = 0; i < elems; ++i) {
+            d1[i] = static_cast<double>((i % 97) + 1) * 0.25;
+        }
+        unsigned char* raw = static_cast<unsigned char*>(static_cast<void*>(d1));
+        for (std::size_t i = 0; i < elems; ++i) {
+            double src_val = 0.0;
+            std::memcpy(&src_val, raw + i * sizeof(double), sizeof(double));
+            const float narrowed = static_cast<float>(src_val);
+            std::memcpy(raw + i * sizeof(float), &narrowed, sizeof(float));
+        }
+        float* f1 = DenseScratchPool::transition_to_float_hook(&pool, raw, elems);
+        CHECK(f1 != nullptr);
+        CHECK((reinterpret_cast<std::uintptr_t>(f1) % alignof(float)) == 0);
+        CHECK(pool.lifetime[0] == DenseScratchPool::SlotLifetime::Float);
+        for (std::size_t i = 0; i < elems; ++i) {
+            const float expected = static_cast<float>(static_cast<double>((i % 97) + 1) * 0.25);
+            CHECK(f1[i] == expected);
+        }
+        DenseScratchPool::release_hook(&pool, raw);
+        CHECK(pool.in_use_count() == 0);
+
+        // Round 2: re-acquire as double[]; pool must explicitly transition storage back
+        // to double[] with zero-initialized bytes and preserve the exact slot memory bound.
+        double* d2 = DenseScratchPool::acquire_hook(&pool, elems);
+        CHECK(d2 != nullptr);
+        CHECK(pool.lifetime[0] == DenseScratchPool::SlotLifetime::Double);
+        CHECK(d2[0] == 0.0);
+        CHECK(d2[elems - 1] == 0.0);
+        d2[0] = 3.5;
+        d2[elems - 1] = -7.25;
+        CHECK(d2[0] == 3.5);
+        CHECK(d2[elems - 1] == -7.25);
+        DenseScratchPool::release_hook(&pool, d2);
+        CHECK(pool.total_bytes() == elems * sizeof(double));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -272,6 +336,7 @@ int main() {
     test_uninit_buffer_mmap_threshold_and_lifecycle();
     test_smallest_fitting_slot_and_edge_allocations();
     test_concurrent_pool_contention_and_disjointness();
+    test_explicit_double_float_lifetime_transitions();
     if (g_failures != 0) {
         std::cerr << g_failures << " dense scratch pool invariant check(s) failed.\n";
         return 1;

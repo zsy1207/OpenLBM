@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -176,18 +177,118 @@ inline int choose_zonal_build_threads(int team, int K, int B, int T, int n_schur
     return static_cast<int>(std::min<std::size_t>(max_workers, static_cast<std::size_t>(team)));
 }
 
+// Aligned raw-storage slot for DenseScratchPool. Backed by anonymous mmap (>= 1 MiB on POSIX)
+// or aligned ::operator new (< 1 MiB / non-POSIX), both of which provide storage for implicit-
+// lifetime arrays (double[] and float[]) in C++20 ([intro.object]/10, [new.delete.single]/10)
+// without array-cookie overhead.
+struct DenseScratchSlot {
+    static_assert(alignof(double) >= alignof(float));
+    static_assert(sizeof(double) == 2 * sizeof(float));
+    static_assert(std::is_trivially_copyable_v<double> && std::is_trivially_copyable_v<float>);
+    static_assert(std::is_trivially_destructible_v<double> &&
+                  std::is_trivially_destructible_v<float>);
+
+    void* raw_ptr = nullptr;
+    std::size_t count = 0; // capacity in double elements
+
+    DenseScratchSlot() = default;
+    ~DenseScratchSlot() { reset(); }
+    DenseScratchSlot(const DenseScratchSlot&) = delete;
+    DenseScratchSlot& operator=(const DenseScratchSlot&) = delete;
+    DenseScratchSlot(DenseScratchSlot&& other) noexcept
+        : raw_ptr(other.raw_ptr), count(other.count) {
+        other.raw_ptr = nullptr;
+        other.count = 0;
+    }
+    DenseScratchSlot& operator=(DenseScratchSlot&& other) noexcept {
+        if (this != &other) {
+            reset();
+            raw_ptr = other.raw_ptr;
+            count = other.count;
+            other.raw_ptr = nullptr;
+            other.count = 0;
+        }
+        return *this;
+    }
+
+    void allocate(std::size_t n_doubles) {
+        if (n_doubles == 0) {
+            reset();
+            return;
+        }
+        if (n_doubles > std::numeric_limits<std::size_t>::max() / sizeof(double)) {
+            throw std::bad_alloc();
+        }
+        const std::size_t byte_len = n_doubles * sizeof(double);
+        void* next = nullptr;
+#if defined(__unix__) || defined(__APPLE__)
+        if (byte_len >= kMmapThresholdBytes) {
+            void* p = ::mmap(nullptr, byte_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+                             -1, 0);
+            if (p == MAP_FAILED) {
+                throw std::bad_alloc();
+            }
+            next = p;
+        } else
+#endif
+        {
+            next = ::operator new(byte_len, std::align_val_t{alignof(double)});
+        }
+        reset();
+        raw_ptr = next;
+        count = n_doubles;
+    }
+
+    void reset() noexcept {
+        if (raw_ptr != nullptr) {
+            const std::size_t byte_len = count * sizeof(double);
+#if defined(__unix__) || defined(__APPLE__)
+            if (byte_len >= kMmapThresholdBytes) {
+                ::munmap(raw_ptr, byte_len);
+            } else
+#endif
+            {
+                ::operator delete(raw_ptr, std::align_val_t{alignof(double)});
+            }
+            raw_ptr = nullptr;
+            count = 0;
+        }
+    }
+
+    void* raw() noexcept { return raw_ptr; }
+    const void* raw() const noexcept { return raw_ptr; }
+    double* data() noexcept { return std::launder(reinterpret_cast<double*>(raw_ptr)); }
+    const double* data() const noexcept {
+        return std::launder(reinterpret_cast<const double*>(raw_ptr));
+    }
+    std::size_t size() const noexcept { return count; }
+    std::size_t bytes() const noexcept { return count * sizeof(double); }
+    bool uses_mmap() const noexcept {
+#if defined(__unix__) || defined(__APPLE__)
+        return raw_ptr != nullptr && bytes() >= kMmapThresholdBytes;
+#else
+        return false;
+#endif
+    }
+};
+
 struct DenseScratchPool {
+    enum class SlotLifetime : std::uint8_t { Double = 0, Float = 1 };
+
     mutable std::mutex mutex;
     std::condition_variable cv;
-    std::vector<UninitBuffer<double>> slots;
+    std::vector<DenseScratchSlot> slots;
     std::vector<std::uint8_t> in_use;
+    std::vector<SlotLifetime> lifetime;
 
     void allocate(int n_slots, int B, int n_schur) {
         slots.clear();
         in_use.clear();
+        lifetime.clear();
         if (n_slots <= 0 || n_schur <= 0) return;
         slots.resize(static_cast<std::size_t>(n_slots));
         in_use.assign(static_cast<std::size_t>(n_slots), 0);
+        lifetime.assign(static_cast<std::size_t>(n_slots), SlotLifetime::Double);
         for (int s = 0; s < n_slots; ++s) {
             const int dim = B * (n_schur - s);
             slots[static_cast<std::size_t>(s)].allocate(split_size(dim, dim));
@@ -195,28 +296,65 @@ struct DenseScratchPool {
     }
 
     double* acquire(std::size_t min_elements) noexcept {
-        std::unique_lock<std::mutex> lock(mutex);
-        std::size_t chosen = slots.size();
-        cv.wait(lock, [&]() noexcept {
-            // Prefer the smallest fitting slot (higher index) so m >= 2 leaves slot 0 for m = 1.
-            for (std::size_t s = slots.size(); s > 0; --s) {
-                const std::size_t idx = s - 1;
-                if (!in_use[idx] && slots[idx].size() >= min_elements) {
-                    chosen = idx;
-                    return true;
+        void* raw_buf = nullptr;
+        bool needs_double_transition = false;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            std::size_t chosen = slots.size();
+            cv.wait(lock, [&]() noexcept {
+                // Prefer the smallest fitting slot (higher index) so m >= 2 leaves slot 0 for
+                // m = 1.
+                for (std::size_t s = slots.size(); s > 0; --s) {
+                    const std::size_t idx = s - 1;
+                    if (!in_use[idx] && slots[idx].size() >= min_elements) {
+                        chosen = idx;
+                        return true;
+                    }
                 }
-            }
-            return false;
-        });
-        in_use[chosen] = 1;
-        return slots[chosen].data();
+                return false;
+            });
+            in_use[chosen] = 1;
+            needs_double_transition = (lifetime[chosen] == SlotLifetime::Float);
+            lifetime[chosen] = SlotLifetime::Double;
+            raw_buf = slots[chosen].raw();
+        }
+        if (needs_double_transition && min_elements > 0) {
+            // Explicitly transition the slot's raw storage back from float[] to a live
+            // double[min_elements] array (C++20 P0593R6, [cstring.syn]/3). Initializing bytes
+            // with memset ensures memmove never reads indeterminate bytes.
+            const std::size_t byte_len = min_elements * sizeof(double);
+            std::memset(raw_buf, 0, byte_len);
+            return std::launder(
+                reinterpret_cast<double*>(std::memmove(raw_buf, raw_buf, byte_len)));
+        }
+        return std::launder(reinterpret_cast<double*>(raw_buf));
     }
 
-    void release(double* buf) noexcept {
+    // Explicitly transitions a held slot's raw storage into a live float[float_elements] array
+    // after the caller has written all float object representations into [0, float_elements *
+    // sizeof(float)). Uses C++20 P0593R6 implicit object creation via self-memmove + std::launder.
+    float* transition_to_float(void* buf, std::size_t float_elements) noexcept {
         {
             std::lock_guard<std::mutex> lock(mutex);
             for (std::size_t s = 0; s < slots.size(); ++s) {
-                if (slots[s].data() == buf) {
+                if (slots[s].raw() == buf) {
+                    lifetime[s] = SlotLifetime::Float;
+                    break;
+                }
+            }
+        }
+        if (float_elements == 0 || buf == nullptr) {
+            return nullptr;
+        }
+        const std::size_t byte_len = float_elements * sizeof(float);
+        return std::launder(reinterpret_cast<float*>(std::memmove(buf, buf, byte_len)));
+    }
+
+    void release(void* buf) noexcept {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (std::size_t s = 0; s < slots.size(); ++s) {
+                if (slots[s].raw() == buf) {
                     in_use[s] = 0;
                     break;
                 }
@@ -256,7 +394,12 @@ struct DenseScratchPool {
         return static_cast<DenseScratchPool*>(pool)->acquire(min_elements);
     }
 
-    static void release_hook(void* pool, double* buf) noexcept {
+    static float* transition_to_float_hook(void* pool, void* buf,
+                                           std::size_t float_elements) noexcept {
+        return static_cast<DenseScratchPool*>(pool)->transition_to_float(buf, float_elements);
+    }
+
+    static void release_hook(void* pool, void* buf) noexcept {
         static_cast<DenseScratchPool*>(pool)->release(buf);
     }
 };
