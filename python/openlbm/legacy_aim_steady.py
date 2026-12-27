@@ -13,12 +13,20 @@ from threading import Lock
 from typing import Any
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from .core import HdiffMomentumMode, VerticalScheme
 from .legacy_aim import LegacyAIMDry
 from .legacy_history import _copy_f64, _readonly
+from .legacy_time import _UNSET, _resolve_alias, _UnsetType
 from .legacy_tintgr import _revision
 from .model import DryLBM
+
+__all__ = [
+    "LegacyAIMSteadyDry",
+    "LegacyAIMSteadyResult",
+    "scalar_zonal_basic_state",
+]
 
 
 def _positive_integer(value, name):
@@ -324,7 +332,7 @@ class LegacyAIMSteadyDry:
         if self._metadata_bytes > self._metadata_estimate:
             raise RuntimeError("unexpected solver index storage")
         self._factors: tuple[tuple[np.ndarray, np.ndarray, int], ...] | None = None
-        self._lapack_functions: tuple | None = None
+        self._lapack_functions: tuple[Any, Any, Any, Any] | None = None
         self._factor_bytes: int = 0
         self._setup_calls: int = 0
         self._calls: int = 0
@@ -338,13 +346,14 @@ class LegacyAIMSteadyDry:
         cls,
         model: DryLBM,
         *,
-        delta: float,
+        dt: float | _UnsetType = _UNSET,
+        delta: float | _UnsetType = _UNSET,
         classic_omit_cross_ke: bool,
         subtract_arithmetic_temperature_mean: bool,
-        fast_reference_temperature=None,
-        vor_tau_days=None,
-        div_tau_days=None,
-        temperature_tau_days=None,
+        fast_reference_temperature: ArrayLike | None = None,
+        vor_tau_days: float | ArrayLike | None = None,
+        div_tau_days: float | ArrayLike | None = None,
+        temperature_tau_days: float | ArrayLike | None = None,
         max_factor_bytes: int = 64 * 1024**2,
         nstp: int = 1,
         degree_band: int = 2,
@@ -366,6 +375,7 @@ class LegacyAIMSteadyDry:
         """
         if not isinstance(model, DryLBM):
             raise TypeError("require an actual DryLBM model")
+        stage_dt = _resolve_alias(dt, delta, canonical_name="dt", alias_name="delta")
         # Metadata-first budget check before mapping full grids, allocating
         # LegacyAIMDry factors, or cloning a zonal DryLBM instance.
         _validate_block_budget(
@@ -380,8 +390,8 @@ class LegacyAIMSteadyDry:
             max_block_bytes=max_block_bytes,
             max_workspace_bytes=max_workspace_bytes,
         )
-        aim_options = dict(
-            delta=delta,
+        aim_options: dict[str, Any] = dict(
+            dt=stage_dt,
             classic_omit_cross_ke=classic_omit_cross_ke,
             subtract_arithmetic_temperature_mean=subtract_arithmetic_temperature_mean,
             vor_tau_days=vor_tau_days,
@@ -454,15 +464,21 @@ class LegacyAIMSteadyDry:
         if self._closed:
             raise RuntimeError("LegacyAIMSteadyDry solver is closed")
 
-    def project(self, value):
+    def project(self, value: ArrayLike) -> np.ndarray:
         """Explicitly project a packed state or forcing vector (removes degree-zero modes)."""
         self._require_open()
         return self._full.project(value)
 
-    def grid_response(self, state_spec):
-        """Decode a projected spectral state into grid fields (u, v, T, ps_Pa)."""
+    def grid_response(
+        self,
+        x_spec: ArrayLike | _UnsetType = _UNSET,
+        *,
+        state_spec: ArrayLike | _UnsetType = _UNSET,
+    ) -> dict[str, np.ndarray]:
+        """Decode a projected spectral state into grid fields (u, v, T, ps)."""
+        spec = _resolve_alias(x_spec, state_spec, canonical_name="x_spec", alias_name="state_spec")
         self._require_open()
-        return self._full.grid_response(state_spec)
+        return self._full.grid_response(x_spec=spec)
 
     def close(self) -> None:
         """Release cached factors and close any internally owned zonal DryLBM handle.
@@ -489,7 +505,7 @@ class LegacyAIMSteadyDry:
         self._require_open()
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
     def _dims_for_m(self, m):
@@ -757,7 +773,15 @@ class LegacyAIMSteadyDry:
                 break
         return x, nit, term
 
-    def solve(self, forcing_spec, *, tol=1e-10, restart=128, max_iter=512):
+    def solve(
+        self,
+        f_spec: ArrayLike | _UnsetType = _UNSET,
+        *,
+        tol: float = 1e-10,
+        restart: int = 128,
+        max_iter: int = 512,
+        forcing_spec: ArrayLike | _UnsetType = _UNSET,
+    ) -> LegacyAIMSteadyResult:
         """Solve the projected equation, independently checking its final residual.
 
         Forcing is already packed and must explicitly exclude n=0 and
@@ -766,12 +790,15 @@ class LegacyAIMSteadyDry:
         Concurrent solves on one instance or external mutation of either
         underlying model are unsupported.
         """
+        spec = _resolve_alias(
+            f_spec, forcing_spec, canonical_name="f_spec", alias_name="forcing_spec"
+        )
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("concurrent solves on one AIM solver are unsupported")
         try:
             self._require_open()
             with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
-                return self._solve(forcing_spec, tol, restart, max_iter)
+                return self._solve(spec, tol, restart, max_iter)
         finally:
             self._lock.release()
 
@@ -917,7 +944,7 @@ class LegacyAIMSteadyDry:
             ratios,
         )
 
-    def clear_factors(self):
+    def clear_factors(self) -> None:
         """Release the cached solver band factors; keep only index metadata."""
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("cannot clear factors during an AIM solve")

@@ -1,6 +1,7 @@
 """Synthetic tests for the explicitly experimental, NEW same-Z AIM equation."""
 
 import builtins
+import warnings
 import weakref
 from contextlib import contextmanager
 
@@ -880,3 +881,66 @@ def test_memory_cap_errors_name_parameters_values_and_recovery():
         assert "restart=16" in msg_work
         assert "1" in msg_work
         assert "reduce restart" in msg_work
+
+
+def test_from_model_and_helpers_canonical_and_legacy_aliases():
+    with _pair(T=3, K=2) as (F, _):
+        full_model = F._model
+        f_spec = _sample(F)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with LegacyAIMSteadyDry.from_model(
+                full_model,
+                dt=1800.0,
+                classic_omit_cross_ke=True,
+                subtract_arithmetic_temperature_mean=True,
+            ) as solver:
+                res_can = solver.solve(f_spec=f_spec, tol=1e-6, restart=16, max_iter=32)
+                gr_can = solver.grid_response(x_spec=res_can.state_spec)
+                assert list(gr_can) == ["u", "v", "T", "ps"]
+                assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+
+                with pytest.warns(DeprecationWarning, match="f_spec"):
+                    res_alias = solver.solve(forcing_spec=f_spec, tol=1e-6, restart=16, max_iter=32)
+                np.testing.assert_array_equal(res_alias.state_spec, res_can.state_spec)
+
+                with pytest.warns(DeprecationWarning, match="x_spec"):
+                    gr_alias = solver.grid_response(state_spec=res_can.state_spec)
+                np.testing.assert_array_equal(gr_alias["ps"], gr_can["ps"])
+                with pytest.warns(DeprecationWarning, match="ps"):
+                    np.testing.assert_array_equal(gr_can["ps_Pa"], gr_can["ps"])
+
+                with pytest.raises(TypeError):
+                    solver.grid_response(res_can.state_spec, state_spec=res_can.state_spec)
+                with pytest.raises(TypeError):
+                    solver.grid_response()
+                with pytest.raises(TypeError):
+                    solver.solve(f_spec, forcing_spec=f_spec)
+                with pytest.raises(TypeError):
+                    solver.solve()
+
+        with pytest.warns(DeprecationWarning, match="dt"):
+            with LegacyAIMSteadyDry.from_model(
+                full_model,
+                delta=1800.0,
+                classic_omit_cross_ke=True,
+                subtract_arithmetic_temperature_mean=True,
+            ) as solver_alias:
+                res_delta = solver_alias.solve(f_spec=f_spec, tol=1e-6, restart=16, max_iter=32)
+        np.testing.assert_array_equal(res_delta.state_spec, res_can.state_spec)
+
+        with pytest.raises(TypeError):
+            LegacyAIMSteadyDry.from_model(
+                full_model,
+                dt=1800.0,
+                delta=1800.0,
+                classic_omit_cross_ke=True,
+                subtract_arithmetic_temperature_mean=True,
+            )
+        with pytest.raises(TypeError):
+            LegacyAIMSteadyDry.from_model(
+                full_model,
+                classic_omit_cross_ke=True,
+                subtract_arithmetic_temperature_mean=True,
+            )
