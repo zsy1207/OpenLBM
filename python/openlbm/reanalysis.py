@@ -556,31 +556,73 @@ class _VerticalBracketPlan:
     ceil_at_lo: np.ndarray
 
 
+def _log_pressure_weight(
+    log_pt: np.ndarray,
+    log_p_lo: np.ndarray,
+    log_p_hi: np.ndarray,
+    p_t: np.ndarray,
+    p_lo: np.ndarray,
+    p_hi: np.ndarray,
+) -> np.ndarray:
+    """Compute ``(log_pt - log_p_lo) / (log_p_hi - log_p_lo)`` with safe 1-ULP linear fallback."""
+    denom = log_p_hi - log_p_lo
+    denom_pos = denom > 0.0
+    if np.all(denom_pos):
+        return (log_pt - log_p_lo) / denom
+    return np.where(
+        denom_pos,
+        (log_pt - log_p_lo) / np.where(denom_pos, denom, 1.0),
+        (p_t - p_lo) / (p_hi - p_lo),
+    )
+
+
 def _validate_hybrid_levels(
     ap_pa: np.ndarray,
     b_arr: np.ndarray,
     ps_arr: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, bool]:
-    """Validate hybrid pressure monotonicity and positivity using 1D diffs and scalar ps bounds."""
+    """Validate strict monotonicity and positivity of realized float64 hybrid pressures."""
     ps_min = float(np.min(ps_arr))
     ps_max = float(np.max(ps_arr))
-    dap = np.diff(ap_pa)
-    db = np.diff(b_arr)
-    dp_at_min = dap + db * ps_min
-    dp_at_max = dap + db * ps_max
+    p_at_min = ap_pa + b_arr * ps_min
+    p_at_max = ap_pa + b_arr * ps_max
+    if not (np.all(np.isfinite(p_at_min)) and np.all(np.isfinite(p_at_max))):
+        raise ValueError("Hybrid level pressures p = ap + b * ps must be finite and positive")
+
+    dp_at_min = np.diff(p_at_min)
+    dp_at_max = np.diff(p_at_max)
 
     flip_vertical = False
     if np.all(dp_at_min < 0.0) and np.all(dp_at_max < 0.0):
         ap_pa = ap_pa[::-1]
         b_arr = b_arr[::-1]
+        p_at_min = p_at_min[::-1]
+        p_at_max = p_at_max[::-1]
+        dp_at_min = -dp_at_min[::-1]
+        dp_at_max = -dp_at_max[::-1]
         flip_vertical = True
     elif not (np.all(dp_at_min > 0.0) and np.all(dp_at_max > 0.0)):
         raise ValueError(
             "Hybrid level pressures p = ap + b * ps must be strictly monotonic in every column"
         )
 
-    p_min = float(ap_pa[0] + b_arr[0] * ps_min)
-    p_max = float(ap_pa[-1] + b_arr[-1] * ps_max)
+    # For any adjacent level pair whose endpoint gap is close enough to float64
+    # precision that an intermediate ps value could collapse realized pressures,
+    # verify strict monotonicity directly on 2D realized pressures (O(nlat*nlon)).
+    finfo = np.finfo(np.float64)
+    p_scale = np.maximum(p_at_max[:-1], p_at_max[1:])
+    safe_margin = 64.0 * finfo.eps * p_scale + 64.0 * finfo.tiny
+    suspect_levels = np.flatnonzero(np.minimum(dp_at_min, dp_at_max) <= safe_margin)
+    for k in suspect_levels:
+        p_lo_2d = ap_pa[k] + b_arr[k] * ps_arr
+        p_hi_2d = ap_pa[k + 1] + b_arr[k + 1] * ps_arr
+        if not np.all(p_hi_2d > p_lo_2d):
+            raise ValueError(
+                "Hybrid level pressures p = ap + b * ps must be strictly monotonic in every column"
+            )
+
+    p_min = float(p_at_min[0])
+    p_max = float(p_at_max[-1])
     if not (np.isfinite(p_min) and np.isfinite(p_max)) or p_min <= 0.0:
         raise ValueError("Hybrid level pressures p = ap + b * ps must be finite and positive")
 
@@ -662,8 +704,20 @@ def _build_pressure_bracket_plan(
         )
         ceil_at_lo_all[k] = idx_hi == 0
 
-        denom = log_plev[idx_hi_safe] - log_plev[idx_lo_safe]
-        weight_all[k] = (log_pt - log_plev[idx_lo_safe]) / denom
+        p_lo_k = plev_arr[idx_lo_safe]
+        p_t_safe = np.where(valid_pt, p_t, p_lo_k)
+        weight_all[k] = np.where(
+            valid_pt,
+            _log_pressure_weight(
+                log_pt,
+                log_plev[idx_lo_safe],
+                log_plev[idx_hi_safe],
+                p_t_safe,
+                p_lo_k,
+                plev_arr[idx_hi_safe],
+            ),
+            np.nan,
+        )
         idx_lo_all[k] = idx_lo_safe
 
     return _VerticalBracketPlan(
@@ -752,7 +806,7 @@ def _build_hybrid_bracket_plan(
         p_hi = ap_pa[idx_hi_safe] + b_arr[idx_hi_safe] * ps_arr
         log_p_lo = np.log(p_lo)
         log_p_hi = np.log(p_hi)
-        weight_all[k] = (log_pt - log_p_lo) / (log_p_hi - log_p_lo)
+        weight_all[k] = _log_pressure_weight(log_pt, log_p_lo, log_p_hi, p_t, p_lo, p_hi)
         idx_lo_all[k] = idx_lo_safe
 
         at_bottom = cnt == n_hyb
@@ -854,9 +908,10 @@ def _apply_vertical_bracket_plan(
         val_hi = field_arr[idx_hi_k, jj, ii]
         both_valid = plan.in_bracket[k] & np.isfinite(val_lo) & np.isfinite(val_hi)
 
-        w_k = plan.weight[k]
-        interp_val = (1.0 - w_k) * val_lo + w_k * val_hi
-        level_out = np.where(both_valid, interp_val, np.nan)
+        level_out = np.full((plan.n_lat, plan.n_lon), np.nan, dtype=np.float64)
+        if np.any(both_valid):
+            w_v = plan.weight[k][both_valid]
+            level_out[both_valid] = (1.0 - w_v) * val_lo[both_valid] + w_v * val_hi[both_valid]
 
         floor_hit_k = plan.floor_hit[k]
         if np.any(floor_hit_k):
@@ -882,15 +937,18 @@ def _apply_vertical_bracket_plan(
                 & (p_t <= ap_anchor)
             )
             if np.any(need_anchor):
-                log_pt = np.where(need_anchor, np.log(np.where(need_anchor, p_t, 1.0)), np.nan)
-                w_anchor = np.where(
-                    need_anchor,
-                    (log_pt - log_p_deepest)
-                    / np.where(need_anchor, log_p_anchor - log_p_deepest, 1.0),
-                    0.0,
+                p_t_a = p_t[need_anchor]
+                w_anchor = _log_pressure_weight(
+                    np.log(p_t_a),
+                    log_p_deepest[need_anchor],
+                    log_p_anchor[need_anchor],
+                    p_t_a,
+                    plan.p_deepest_geom[need_anchor],
+                    ap_anchor[need_anchor],
                 )
-                anchor_interp = (1.0 - w_anchor) * val_deepest_geom + w_anchor * af
-                level_out = np.where(need_anchor, anchor_interp, level_out)
+                level_out[need_anchor] = (1.0 - w_anchor) * val_deepest_geom[
+                    need_anchor
+                ] + w_anchor * af[need_anchor]
                 anchored[k] = need_anchor
 
         out[k] = level_out
@@ -1034,6 +1092,20 @@ def interpolate_pressure_to_sigma(
             & np.isfinite(val_hi)
         )
 
+        level_out = np.full((n_lat, n_lon), np.nan, dtype=np.float64)
+        if np.any(both_valid):
+            idx_lo_v = idx_lo_safe[both_valid]
+            idx_hi_v = idx_hi_safe[both_valid]
+            w_v = _log_pressure_weight(
+                log_pt[both_valid],
+                log_plev[idx_lo_v],
+                log_plev[idx_hi_v],
+                p_t[both_valid],
+                plev_arr[idx_lo_v],
+                plev_arr[idx_hi_v],
+            )
+            level_out[both_valid] = (1.0 - w_v) * val_lo[both_valid] + w_v * val_hi[both_valid]
+
         # Exact match on any valid above-ground level (including top or deepest level).
         idx_exact = np.clip(idx_hi, 0, n_plev - 1)
         exact_hit = (
@@ -1043,11 +1115,6 @@ def interpolate_pressure_to_sigma(
             & (idx_exact <= deepest_geom_idx)
             & np.isclose(p_t, plev_arr[idx_exact], rtol=0.0, atol=1e-9)
         )
-        denom = log_plev[idx_hi_safe] - log_plev[idx_lo_safe]
-        weight = (log_pt - log_plev[idx_lo_safe]) / denom
-        interp_val = (1.0 - weight) * val_lo + weight * val_hi
-
-        level_out = np.where(both_valid, interp_val, np.nan)
         if np.any(exact_hit):
             exact_val = field_arr[idx_exact, jj, ii]
             level_out = np.where(exact_hit & np.isfinite(exact_val), exact_val, level_out)
@@ -1062,14 +1129,17 @@ def interpolate_pressure_to_sigma(
                 & (p_t <= ap)
             )
             if np.any(need_anchor):
-                w_anchor = np.where(
-                    need_anchor,
-                    (log_pt - log_p_deepest)
-                    / np.where(need_anchor, log_p_anchor - log_p_deepest, 1.0),
-                    0.0,
+                w_anchor = _log_pressure_weight(
+                    log_pt[need_anchor],
+                    log_p_deepest[need_anchor],
+                    log_p_anchor[need_anchor],
+                    p_t[need_anchor],
+                    p_deepest_geom[need_anchor],
+                    ap[need_anchor],
                 )
-                anchor_interp = (1.0 - w_anchor) * val_deepest_geom + w_anchor * af
-                level_out = np.where(need_anchor, anchor_interp, level_out)
+                level_out[need_anchor] = (1.0 - w_anchor) * val_deepest_geom[
+                    need_anchor
+                ] + w_anchor * af[need_anchor]
                 anchored[k] = need_anchor
 
         out[k] = level_out
@@ -1243,11 +1313,19 @@ def interpolate_hybrid_to_sigma(
 
         p_lo = ap_pa[idx_lo_safe] + b_arr[idx_lo_safe] * ps_arr
         p_hi = ap_pa[idx_hi_safe] + b_arr[idx_hi_safe] * ps_arr
-        log_p_lo = np.log(p_lo)
-        log_p_hi = np.log(p_hi)
-        weight = (log_pt - log_p_lo) / (log_p_hi - log_p_lo)
-        interp_val = (1.0 - weight) * val_lo + weight * val_hi
-        level_out = np.where(both_valid, interp_val, np.nan)
+        level_out = np.full((n_lat, n_lon), np.nan, dtype=np.float64)
+        if np.any(both_valid):
+            p_lo_v = p_lo[both_valid]
+            p_hi_v = p_hi[both_valid]
+            w_v = _log_pressure_weight(
+                log_pt[both_valid],
+                np.log(p_lo_v),
+                np.log(p_hi_v),
+                p_t[both_valid],
+                p_lo_v,
+                p_hi_v,
+            )
+            level_out[both_valid] = (1.0 - w_v) * val_lo[both_valid] + w_v * val_hi[both_valid]
 
         # Exact hits on either the floor (cnt - 1) or ceiling (cnt) level.
         at_bottom = cnt == n_hyb
@@ -1288,14 +1366,17 @@ def interpolate_hybrid_to_sigma(
                 & (p_t <= ap_anchor)
             )
             if np.any(need_anchor):
-                w_anchor = np.where(
-                    need_anchor,
-                    (log_pt - log_p_deepest)
-                    / np.where(need_anchor, log_p_anchor - log_p_deepest, 1.0),
-                    0.0,
+                w_anchor = _log_pressure_weight(
+                    log_pt[need_anchor],
+                    log_p_deepest[need_anchor],
+                    log_p_anchor[need_anchor],
+                    p_t[need_anchor],
+                    p_deepest_geom[need_anchor],
+                    ap_anchor[need_anchor],
                 )
-                anchor_interp = (1.0 - w_anchor) * val_deepest_geom + w_anchor * af
-                level_out = np.where(need_anchor, anchor_interp, level_out)
+                level_out[need_anchor] = (1.0 - w_anchor) * val_deepest_geom[
+                    need_anchor
+                ] + w_anchor * af[need_anchor]
                 anchored[k] = need_anchor
 
         out[k] = level_out

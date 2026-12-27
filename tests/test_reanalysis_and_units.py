@@ -1253,3 +1253,119 @@ def test_interpolate_hybrid_to_sigma_memory_budget_1deg_l137() -> None:
     assert out.shape == (20, n_lat, n_lon)
     assert not np.any(anchored)
     assert peak_bytes / (1024**2) <= 30.0
+
+
+def test_hybrid_realized_float64_monotonicity_regression() -> None:
+    """Nearly identical hybrid coefficients collapsing in float64 must be rejected."""
+    ps = np.array([[50000.0, 100000.0], [100000.0, 100000.0]], dtype=np.float64)
+    # dap = 1e-12 > 0, db = 0, so dap + db * ps > 0 in 1D, but at ps = 100000 Pa
+    # fl(10000.0 + 0.5 * 100000.0) == fl((10000.0 + 1e-12) + 0.5 * 100000.0) == 60000.0.
+    ap = np.array([10000.0, 10000.0 + 1e-12, 50000.0], dtype=np.float64)
+    b = np.array([0.5, 0.5, 0.5], dtype=np.float64)
+    field = np.ones((3, 2, 2), dtype=np.float64)
+    target_sigma = np.array([0.5, 0.8], dtype=np.float64)
+
+    with pytest.raises(ValueError, match="strictly monotonic"):
+        interpolate_hybrid_to_sigma(field, ps, target_sigma, ap=ap, b=b)
+
+    with pytest.raises(ValueError, match="strictly monotonic"):
+        interpolate_hybrid_to_sigma(field[::-1], ps, target_sigma, ap=ap[::-1], b=b[::-1])
+
+    with pytest.raises(ValueError, match="strictly monotonic"):
+        reanalysis._build_hybrid_bracket_plan(ap, b, ps, target_sigma)
+
+    # Also verify a case strictly monotonic at ps_min and ps_max (1 ULP apart in float64)
+    # where np.log(p_hi) == np.log(p_lo) does not trigger divide-by-zero / invalid warnings.
+    p_lo = 60000.0
+    p_hi = float(np.nextafter(p_lo, np.inf))
+    assert p_hi > p_lo
+    ap_1ulp = np.array([p_lo, p_hi, 90000.0], dtype=np.float64)
+    b_zero = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    ps_uni = np.full((2, 2), 100000.0, dtype=np.float64)
+    with np.errstate(invalid="raise", divide="raise"):
+        out_1ulp, anc_1ulp = interpolate_hybrid_to_sigma(
+            field, ps_uni, np.array([0.6, 0.75]), ap=ap_1ulp, b=b_zero
+        )
+        plan_1ulp = reanalysis._build_hybrid_bracket_plan(
+            ap_1ulp, b_zero, ps_uni, np.array([0.6, 0.75])
+        )
+        out_plan, anc_plan = reanalysis._apply_vertical_bracket_plan(plan_1ulp, field)
+    np.testing.assert_allclose(out_1ulp, 1.0)
+    np.testing.assert_allclose(out_plan, 1.0)
+    assert not np.any(anc_1ulp)
+    assert not np.any(anc_plan)
+
+
+def test_interpolation_nonfinite_endpoints_no_invalid_warnings() -> None:
+    """Missing/non-finite endpoints preserve NaN output without invalid arithmetic warnings."""
+    ps = np.full((2, 3), 100000.0, dtype=np.float64)
+    plev = np.array([10000.0, 50000.0, 90000.0, 105000.0], dtype=np.float64)
+    ap = plev.copy()
+    b = np.zeros_like(plev)
+    target_sigma = np.array([0.1, 0.3, 0.5, 0.7, 0.9, 0.95], dtype=np.float64)
+
+    field = np.full((4, 2, 3), 250.0, dtype=np.float64)
+    # Place inf, -inf, and NaN at endpoints, exact hits, deepest above-ground, and underground.
+    field[0, 0, 0] = np.inf  # top endpoint = +inf (triggers 0 * inf at sigma=0.5)
+    field[1, 0, 1] = -np.inf  # interior endpoint = -inf (triggers 0 * -inf at sigma=0.1)
+    field[0, 0, 2] = np.inf
+    field[1, 0, 2] = -np.inf  # opposing infinities (triggers inf + (-inf))
+    field[1, 1, 0] = np.nan  # NaN endpoint
+    field[2, 1, 1] = np.inf  # deepest above-ground = +inf
+    field[3, :, :] = np.inf  # underground level = +inf
+
+    anchor_field = np.full((2, 3), 280.0, dtype=np.float64)
+    anchor_field[0, 0] = np.inf  # non-finite anchor at column with valid deepest level
+    anchor_field[0, 1] = -np.inf
+    anchor_field[1, 0] = np.nan
+    anchor_p = np.full((2, 3), 99000.0, dtype=np.float64)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with np.errstate(invalid="raise", divide="raise"):
+            out_p, anc_p = interpolate_pressure_to_sigma(
+                field,
+                plev,
+                ps,
+                target_sigma,
+                anchor_field=anchor_field,
+                anchor_pressure_pa=anchor_p,
+            )
+            out_h, anc_h = interpolate_hybrid_to_sigma(
+                field,
+                ps,
+                target_sigma,
+                ap=ap,
+                b=b,
+                anchor_field=anchor_field,
+                anchor_pressure_pa=anchor_p,
+            )
+            plan_p = reanalysis._build_pressure_bracket_plan(plev, ps, target_sigma)
+            out_pp, anc_pp = reanalysis._apply_vertical_bracket_plan(
+                plan_p, field, anchor_field=anchor_field, anchor_pressure_pa=anchor_p
+            )
+            plan_h = reanalysis._build_hybrid_bracket_plan(ap, b, ps, target_sigma)
+            out_hp, anc_hp = reanalysis._apply_vertical_bracket_plan(
+                plan_h, field, anchor_field=anchor_field, anchor_pressure_pa=anchor_p
+            )
+
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warnings == []
+
+    # All four code paths must match identically (including NaN and anchored masks).
+    for out_cand, anc_cand in ((out_h, anc_h), (out_pp, anc_pp), (out_hp, anc_hp)):
+        np.testing.assert_array_equal(np.isnan(out_cand), np.isnan(out_p))
+        np.testing.assert_allclose(out_cand, out_p, equal_nan=True, rtol=0.0, atol=1e-12)
+        np.testing.assert_array_equal(anc_cand, anc_p)
+
+    # Non-finite endpoints yield NaN in their adjacent brackets, while finite exact hits survive.
+    assert np.isnan(out_p[0, 0, 0])  # exact hit on +inf level -> NaN
+    assert np.isnan(out_p[1, 0, 0])  # bracket (0, 1) with +inf endpoint -> NaN
+    assert out_p[2, 0, 0] == pytest.approx(250.0)  # exact hit on finite level 1 -> 250.0
+    assert np.isnan(out_p[1, 0, 2])  # opposing infinities -> NaN
+    assert np.isnan(out_p[5, 0, 0])  # +inf anchor -> NaN (not anchored)
+    assert not anc_p[5, 0, 0]
+    assert np.isnan(out_p[5, 1, 1])  # +inf deepest above-ground -> NaN (not anchored)
+    assert not anc_p[5, 1, 1]
+    assert np.isfinite(out_p[5, 1, 2])  # valid column uses anchor
+    assert anc_p[5, 1, 2]
