@@ -1220,6 +1220,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
     double pinned_abs_res = use_unscaled ? b_norm : b_sc_norm;
     double pinned_rel_res = 1.0;
     double beta = b_sc_norm;
+    bool rounding_floor_refine = false;
 
     while (total_iter < max_iter && beta > 0.0 && std::isfinite(beta)) {
         if (use_float_basis) {
@@ -1231,8 +1232,8 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
                 v0[i] = r[i] / beta;
         }
 
-        int m_cur = std::min(m_init, m_cap);
-        int m_arnoldi = std::max(1, m_cur - n_aug);
+        int m_cur = rounding_floor_refine ? 1 : std::min(m_init, m_cap);
+        int m_arnoldi = rounding_floor_refine ? 1 : std::max(1, m_cur - n_aug);
 
         H.clear();
         cs.clear();
@@ -1287,7 +1288,8 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
                 // basis would lose the superlinear phase of convergence. An estimate that is
                 // already below tol but not below inner_trigger_tol (unscaled norm) may have
                 // stagnated at rounding level; then continue from the true residual instead.
-                if (j == m_arnoldi && total_iter < max_iter && m_cur < m_cap) {
+                if (!rounding_floor_refine && j == m_arnoldi && total_iter < max_iter &&
+                    m_cur < m_cap) {
                     const double cur_res = std::abs(g[static_cast<std::size_t>(j)]);
                     if (cur_res / b_sc_norm > tol || cur_res > 0.02 * beta) {
                         const int step_grow = std::min(m_init, m_cap - m_cur);
@@ -1436,7 +1438,8 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
                         break;
                     }
 
-                    if (j == m_arnoldi && total_iter < max_iter && m_cur < m_cap) {
+                    if (!rounding_floor_refine && j == m_arnoldi && total_iter < max_iter &&
+                        m_cur < m_cap) {
                         if (cur_res / b_sc_norm > tol || cur_res > 0.02 * beta) {
                             const int step_grow = std::min(m_init, m_cap - m_cur);
                             m_cur += step_grow;
@@ -1594,7 +1597,8 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
                         break;
                     }
 
-                    if (j == m_arnoldi && total_iter < max_iter && m_cur < m_cap) {
+                    if (!rounding_floor_refine && j == m_arnoldi && total_iter < max_iter &&
+                        m_cur < m_cap) {
                         if (cur_res / b_sc_norm > tol || cur_res > 0.02 * beta) {
                             const int step_grow = std::min(m_init, m_cap - m_cur);
                             m_cur += step_grow;
@@ -1657,7 +1661,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
         if (use_unscaled) eq.scale(u_tmp.data(), w, N);
 
         // LGMRES uses the difference of the old and new scaled residuals.
-        if (k_aug > 0) {
+        if (k_aug > 0 && !rounding_floor_refine) {
             const double dx_norm = norm2(dx.data(), N);
             if (dx_norm > 1e-300) {
                 const double inv_dx = 1.0 / dx_norm;
@@ -1681,6 +1685,18 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
         }
         std::copy_n(w, N, r.data());
         beta = use_unscaled ? norm2(r.data(), N) : pinned_abs_res;
+        // Near the FP64 rounding floor of L(x) under the unscaled norm, an early-exiting
+        // multi-step Arnoldi cycle can fit the floating-point noise vector down to
+        // inner_trigger_tol while the true residual decouples well above |g[j]|, causing
+        // repeated 2-step restart oscillations. Switch to 1-step iterative refinement
+        // once decoupling is detected.
+        if (use_unscaled && !refresh_only && !rounding_floor_refine && j > 0 && j < m_arnoldi) {
+            const double pred_res = std::abs(g[static_cast<std::size_t>(j)]);
+            if (std::isfinite(pred_res) && pred_res / b_sc_norm <= inner_trigger_tol &&
+                beta > 4.0 * pred_res) {
+                rounding_floor_refine = true;
+            }
+        }
     }
 
     const int pinned_converged = (std::isfinite(pinned_rel_res) && pinned_rel_res <= tol) ? 1 : 0;
@@ -1931,6 +1947,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     double pinned_abs_res = use_unscaled ? b_norm : b_sc_norm;
     double pinned_rel_res = 1.0;
     double beta = b_sc_norm;
+    bool rounding_floor_refine = false;
 
     while (total_iter < max_iter && beta > 0.0 && std::isfinite(beta)) {
         // Project current residual onto C_k^\perp when recycling is active.
@@ -1941,7 +1958,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
                                         rec_scratch.proj_tile_sq);
         }
 
-        const int m_arn = std::max(1, m_max - k_cur);
+        const int m_arn = rounding_floor_refine ? 1 : std::max(1, m_max - k_cur);
         B_cols.clear();
         H_raw.clear();
         H_rot.clear();
@@ -2087,11 +2104,25 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
         std::copy_n(w, N, r);
         beta = use_unscaled ? norm2(r, N) : pinned_abs_res;
 
+        // Near the FP64 rounding floor of L(x) under the unscaled norm, an early-exiting
+        // multi-step Arnoldi cycle can fit the floating-point noise vector down to
+        // inner_trigger_tol while the true residual decouples well above |g[j]|, causing
+        // repeated 2-step restart oscillations. Switch to 1-step iterative refinement
+        // (and clear recycled subspace) once decoupling is detected.
+        if (use_unscaled && !rounding_floor_refine && j > 0 && j < m_arn) {
+            const double pred_res = std::abs(g[static_cast<std::size_t>(j)]);
+            if (std::isfinite(pred_res) && pred_res / b_sc_norm <= inner_trigger_tol &&
+                beta > 4.0 * pred_res) {
+                rounding_floor_refine = true;
+            }
+        }
+
         // Harmonic Ritz subspace recycling for the next cycle.
         // Fall back cleanly to k_cur = 0 if j == 0 (no new Arnoldi steps), if V[k_cur + j]
-        // was not stored, or if the projected pencil is degenerate/near-singular.
-        const bool can_recycle =
-            (flexible && k_target > 0 && j > 0 && (k_cur + j) > k_target && stored_next_v);
+        // was not stored, if rounding-floor refinement is active, or if the projected
+        // pencil is degenerate/near-singular.
+        const bool can_recycle = (!rounding_floor_refine && flexible && k_target > 0 && j > 0 &&
+                                  (k_cur + j) > k_target && stored_next_v);
         if (can_recycle) {
             const int m_cur = k_cur + j;
             DenseMatrix G_m(m_cur + 1, m_cur, 0.0);

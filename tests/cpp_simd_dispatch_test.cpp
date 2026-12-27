@@ -42,32 +42,55 @@ bool equals_ignore_case(const char* a, const char* b) noexcept {
     return *a == '\0' && *b == '\0';
 }
 
-bool env_requests_avx2_fma_analysis_panels() noexcept {
-    const char* env_val = nullptr;
-#if defined(_MSC_VER)
-    char env_buf[64] = {};
-    std::size_t env_len = 0;
-    if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OPENLBM_SIMD") == 0 && env_len > 1) {
-        env_val = env_buf;
+bool read_openlbm_simd_env(char* buf, std::size_t buf_size) noexcept {
+    if (buf_size == 0) {
+        return false;
     }
+    buf[0] = '\0';
+#if defined(_MSC_VER)
+    std::size_t env_len = 0;
+    if (getenv_s(&env_len, buf, buf_size, "OPENLBM_SIMD") == 0 && env_len > 1) {
+        return true;
+    }
+    return false;
 #else
-    env_val = std::getenv("OPENLBM_SIMD");
+    const char* env_val = std::getenv("OPENLBM_SIMD");
+    if (env_val == nullptr || env_val[0] == '\0') {
+        return false;
+    }
+    const std::size_t len = std::strlen(env_val);
+    if (len >= buf_size) {
+        return false;
+    }
+    std::memcpy(buf, env_val, len + 1);
+    return true;
 #endif
-    return env_val != nullptr && equals_ignore_case(env_val, "avx2-fma-panels");
+}
+
+bool env_requests_sse2() noexcept {
+    char env_buf[64] = {};
+    if (!read_openlbm_simd_env(env_buf, sizeof(env_buf))) {
+        return false;
+    }
+    return equals_ignore_case(env_buf, "sse2") || equals_ignore_case(env_buf, "baseline") ||
+           equals_ignore_case(env_buf, "off") || equals_ignore_case(env_buf, "0");
 }
 
 bool env_requests_avx2_fma_analysis_packed() noexcept {
-    const char* env_val = nullptr;
-#if defined(_MSC_VER)
     char env_buf[64] = {};
-    std::size_t env_len = 0;
-    if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OPENLBM_SIMD") == 0 && env_len > 1) {
-        env_val = env_buf;
-    }
-#else
-    env_val = std::getenv("OPENLBM_SIMD");
-#endif
-    return env_val != nullptr && equals_ignore_case(env_val, "avx2-fma-packed");
+    return read_openlbm_simd_env(env_buf, sizeof(env_buf)) &&
+           equals_ignore_case(env_buf, "avx2-fma-packed");
+}
+
+bool env_requests_avx2_fma_analysis_legacy() noexcept {
+    char env_buf[64] = {};
+    return read_openlbm_simd_env(env_buf, sizeof(env_buf)) &&
+           equals_ignore_case(env_buf, "avx2-fma-legacy");
+}
+
+bool env_requests_avx2_fma_analysis_panels() noexcept {
+    return !env_requests_sse2() && !env_requests_avx2_fma_analysis_packed() &&
+           !env_requests_avx2_fma_analysis_legacy();
 }
 
 double rel_l2_diff(const std::vector<double>& a, const std::vector<double>& b) {
@@ -1073,6 +1096,20 @@ void test_legendre_analysis_level_slices() {
         CHECK(rel_l2_diff(div_packed, div_def) < 1e-13);
         CHECK(rel_l2_diff(s0_packed, s0_def) < 1e-13);
         CHECK(rel_l2_diff(s1_packed, s1_def) < 1e-13);
+
+        openlbm::detail::set_avx2_fma_analysis_legacy_for_testing(true);
+        std::vector<double> curl_legacy, div_legacy, s0_legacy, s1_legacy;
+        run_slice(curl_legacy, div_legacy, s0_legacy, s1_legacy);
+        openlbm::detail::set_avx2_fma_analysis_legacy_for_testing(false);
+
+        CHECK(rel_l2_diff(curl_legacy, curl_base) < 1e-13);
+        CHECK(rel_l2_diff(div_legacy, div_base) < 1e-13);
+        CHECK(rel_l2_diff(s0_legacy, s0_base) < 1e-13);
+        CHECK(rel_l2_diff(s1_legacy, s1_base) < 1e-13);
+        CHECK(rel_l2_diff(curl_legacy, curl_def) < 1e-13);
+        CHECK(rel_l2_diff(div_legacy, div_def) < 1e-13);
+        CHECK(rel_l2_diff(s0_legacy, s0_def) < 1e-13);
+        CHECK(rel_l2_diff(s1_legacy, s1_def) < 1e-13);
 #endif
     }
 }
@@ -1324,17 +1361,22 @@ int main() {
     // parity against both the default path and forced SSE2 baseline, as well as
     // mutual exclusion with panels.
     openlbm::detail::set_avx2_fma_analysis_packed_for_testing(true);
-    const bool expected_packed_active =
-        openlbm::detail::use_avx2_fma() && !openlbm::detail::use_avx2_fma_analysis_panels();
+    const bool expected_packed_active = openlbm::detail::use_avx2_fma();
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+    CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
     CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_packed_active);
     CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_packed_active ? 1 : 0));
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(true);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == openlbm::detail::use_avx2_fma());
     CHECK(!openlbm::detail::use_avx2_fma_analysis_packed());
     CHECK(openlbm_avx2_analysis_packed_enabled() == 0);
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
     CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_packed_active);
     DispatchRunResult packed_res = run_workload();
     openlbm::detail::set_avx2_fma_analysis_packed_for_testing(false);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == expected_initial_panels);
+    CHECK(openlbm_avx2_analysis_panels_enabled() == (expected_initial_panels ? 1 : 0));
     CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_initial_packed);
     CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_initial_packed ? 1 : 0));
 
@@ -1368,6 +1410,51 @@ int main() {
     CHECK(rel_l2_diff(packed_res.gmres_x, default_res.gmres_x) < 1e-9);
     CHECK(rel_l2_diff(packed_res.gcrodr_x, default_res.gcrodr_x) < 1e-9);
     CHECK(rel_l2_diff(packed_res.bicgstab_x, default_res.bicgstab_x) < 1e-9);
+
+    // Exercise the legacy openlbm::kernels::avx2::* analysis path via testing hook
+    // and verify parity against both the default panels path and forced SSE2 baseline.
+    openlbm::detail::set_avx2_fma_analysis_legacy_for_testing(true);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+    CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_packed());
+    CHECK(openlbm_avx2_analysis_packed_enabled() == 0);
+    DispatchRunResult legacy_res = run_workload();
+    openlbm::detail::set_avx2_fma_analysis_legacy_for_testing(false);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == expected_initial_panels);
+    CHECK(openlbm_avx2_analysis_panels_enabled() == (expected_initial_panels ? 1 : 0));
+    CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_initial_packed);
+    CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_initial_packed ? 1 : 0));
+
+    CHECK(legacy_res.gmres_info.pinned_converged == 1);
+    CHECK(legacy_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(legacy_res.gcrodr_info.pinned_converged == 1);
+    CHECK(legacy_res.gcrodr_info.pinned_rel_residual <= 1e-10);
+    CHECK(legacy_res.bicgstab_info.pinned_converged == 1);
+    CHECK(legacy_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+
+    CHECK(rel_l2_diff(legacy_res.s2g_out, baseline_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.g2s_out, baseline_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.uv_u, baseline_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.uv_v, baseline_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.curl_out, baseline_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.div_out, baseline_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.op_apply, baseline_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.op_gw, baseline_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.gmres_x, baseline_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(legacy_res.gcrodr_x, baseline_res.gcrodr_x) < 1e-9);
+    CHECK(rel_l2_diff(legacy_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
+
+    CHECK(rel_l2_diff(legacy_res.s2g_out, default_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.g2s_out, default_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.uv_u, default_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.uv_v, default_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.curl_out, default_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.div_out, default_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.op_apply, default_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.op_gw, default_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.gmres_x, default_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(legacy_res.gcrodr_x, default_res.gcrodr_x) < 1e-9);
+    CHECK(rel_l2_diff(legacy_res.bicgstab_x, default_res.bicgstab_x) < 1e-9);
 
     // Direct coverage of dispatch_float_basis_combine_tile across odd vector lengths and
     // column counts not divisible by 4, verifying both default (AVX2 when available) and

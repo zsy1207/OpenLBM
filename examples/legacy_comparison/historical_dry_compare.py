@@ -217,22 +217,37 @@ def project_version(checkout):
     return version
 
 
+ALLOWED_SIMD_REQUESTS = (None, "auto", "avx2-fma-legacy")
+
+
 def default_simd_request():
-    """Require the formal comparison's default dispatch policy before OpenLBM import."""
+    """Require an explicit registered SIMD policy before OpenLBM import."""
     request = os.environ.get("OPENLBM_SIMD")
-    require(request in (None, "auto"), "formal dry comparison requires OPENLBM_SIMD unset or auto")
+    require(
+        request in ALLOWED_SIMD_REQUESTS,
+        "formal dry comparison requires OPENLBM_SIMD unset, auto, or avx2-fma-legacy",
+    )
     return request
 
 
 def default_simd_receipt(model, request):
-    """Read the loaded native policy marker, not just its cached process environment."""
+    """Read the loaded native policy markers, not just the cached process environment."""
     require(default_simd_request() == request, "OPENLBM_SIMD changed after execution preflight")
     core = model._core
     require(core.has_avx2_analysis_panels_enabled, "actual native panel status query required")
-    require(not core.avx2_analysis_panels_enabled(), "opt-in native analysis panels active")
+    panels_enabled = bool(core.avx2_analysis_panels_enabled())
+    if request == "avx2-fma-legacy":
+        require(not panels_enabled, "native analysis panels active under avx2-fma-legacy")
+    packed_enabled = False
     if getattr(core, "has_avx2_analysis_packed_enabled", False):
-        require(not core.avx2_analysis_packed_enabled(), "opt-in native packed analysis active")
-    return {"OPENLBM_SIMD": request, "avx2_analysis_panels_enabled": False}
+        packed_enabled = bool(core.avx2_analysis_packed_enabled())
+        require(not packed_enabled, "opt-in native packed analysis active")
+    return {
+        "OPENLBM_SIMD": request,
+        "policy": "historical_legacy" if request == "avx2-fma-legacy" else "default",
+        "avx2_analysis_panels_enabled": panels_enabled,
+        "avx2_analysis_packed_enabled": packed_enabled,
+    }
 
 
 def require_native_version(model, expected):
@@ -728,7 +743,10 @@ def main():
         actual_native_version = require_native_version(model, expected_version)
         runtime = verify_wsl_runtime(m["native"]) if args.execution_mode == "wsl" else {}
         new, forcing, stats = integrate_history(model, c, d)
-        default_simd_receipt(model, simd_request)
+        require(
+            default_simd_receipt(model, simd_request) == simd,
+            "loaded native SIMD dispatch status changed during calculation",
+        )
         require_native_version(model, expected_version)
         report.update(
             native_version=actual_native_version,

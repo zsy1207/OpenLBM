@@ -403,9 +403,10 @@ OPENLBM_C_API const char* openlbm_last_error(const OpenLBMHandle* handle);
 OPENLBM_C_API const char* openlbm_version(void);
 
 /**
- * Return 1 if the opted-in AVX2+FMA horizontal-reduction forward Legendre
- * analysis panel path is active in this process (e.g. OPENLBM_SIMD=avx2-fma-panels
- * on AVX2+FMA hardware), or 0 when the established default numerical path is active.
+ * Return 1 if the AVX2+FMA horizontal-reduction forward Legendre analysis panel
+ * path is active in this process (default on AVX2+FMA hardware when OPENLBM_SIMD
+ * is unset, "auto", or "avx2-fma-panels"), or 0 when overridden to baseline SSE2,
+ * legacy AVX2 ("avx2-fma-legacy"), or packed AVX2 ("avx2-fma-packed").
  */
 OPENLBM_C_API int openlbm_avx2_analysis_panels_enabled(void);
 

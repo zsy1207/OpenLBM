@@ -175,7 +175,14 @@ Exact bitwise continuation requires the same software revision and deterministic
 numerical runtime; transforms and Python floating-point reductions may round
 differently across revisions, native builds or OpenMP teams. A checkpoint identifies
 the experiment content, physical configuration,
-projection, force, time/damping options and native version label.
+projection, force, time/damping options, native version label, and the active
+native AVX2+FMA analysis-panel / packed-analysis dispatch flags. Because
+AVX2+FMA analysis panels are active by default on AVX2+FMA hardware when
+`OPENLBM_SIMD` is unset or `auto`, checkpoints created under the pre-promotion
+non-panel default carry a different `configuration_sha256` and are rejected by
+default rather than silently resumed across dispatch modes; start a fresh
+process with `OPENLBM_SIMD=avx2-fma-legacy` to resume pre-promotion non-panel
+checkpoints or reproduce earlier default trajectories.
 It is not a cryptographic proof of identical compiled executables or
 floating-point runtime. Keep exact native/source hashes separately
 for scientific or bitwise replay. Use only histories created by
