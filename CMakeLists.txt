@@ -155,7 +155,7 @@ if(_openlbm_enable_avx2_dispatch)
         )
     endif()
 endif()
-if(OPENLBM_NATIVE_ARCH)
+if(_openlbm_is_x86_64 AND OPENLBM_NATIVE_ARCH)
     set_property(SOURCE cpp/src/solver_kernels.cpp APPEND PROPERTY
         COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-fno-loop-unroll-and-jam>"
     )

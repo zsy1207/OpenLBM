@@ -957,3 +957,74 @@ def test_cmake_ninja_multi_config_release_linker_validation(tmp_path: Path):
     if readelf is not None:
         reconfigured_sections, _ = _read_exec_sections(readelf, release_lib)
         assert _AVX2_SECTION_NAME in reconfigured_sections
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="Linux x86-64 GNU CMake compile_commands scoping check",
+)
+def test_cmake_native_arch_unroll_jam_scoped_to_gnu_x86_64(tmp_path: Path):
+    """OPENLBM_NATIVE_ARCH -fno-loop-unroll-and-jam must apply only to GNU x86-64, not ARM64."""
+    cmake = shutil.which("cmake")
+    gxx = shutil.which("g++")
+    if cmake is None or gxx is None:
+        pytest.skip("cmake or g++ not available")
+
+    def _configure_and_read(build_name: str, extra_args: list[str]) -> list[dict]:
+        build_dir = tmp_path / build_name
+        subprocess.run(
+            [
+                cmake,
+                "-S",
+                str(_REPO_ROOT),
+                "-B",
+                str(build_dir),
+                "-DSKBUILD=OFF",
+                "-DBUILD_TESTING=OFF",
+                "-DOPENLBM_BUILD_STATIC=OFF",
+                "-DOPENLBM_NATIVE_ARCH=ON",
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+                f"-DCMAKE_CXX_COMPILER={gxx}",
+                *extra_args,
+            ],
+            check=True,
+        )
+        compile_commands_path = build_dir / "compile_commands.json"
+        assert compile_commands_path.is_file(), f"Missing {compile_commands_path}"
+        entries = json.loads(compile_commands_path.read_text(encoding="utf-8"))
+        assert entries, "compile_commands.json is empty"
+        return entries
+
+    # Native GNU x86-64: flag applies exclusively to solver_kernels.cpp.
+    x86_entries = _configure_and_read("native-gnu-x86_64", [])
+    x86_flagged = [
+        Path(e["file"]).name
+        for e in x86_entries
+        if "-fno-loop-unroll-and-jam" in shlex.split(e["command"])
+    ]
+    assert x86_flagged == ["solver_kernels.cpp"], (
+        f"Expected -fno-loop-unroll-and-jam only on solver_kernels.cpp for native GNU x86-64, "
+        f"got {x86_flagged}"
+    )
+
+    # Simulated ARM64 native GNU: flag must not be added to solver_kernels.cpp or any other TU.
+    arm64_entries = _configure_and_read(
+        "native-gnu-arm64",
+        ["-D_openlbm_target_is_x86_64=0", "-D_openlbm_target_is_arm64=1"],
+    )
+    arm64_flagged = [
+        Path(e["file"]).name
+        for e in arm64_entries
+        if "-fno-loop-unroll-and-jam" in shlex.split(e["command"])
+    ]
+    assert arm64_flagged == [], (
+        f"Unexpected -fno-loop-unroll-and-jam on ARM64 native build: {arm64_flagged}"
+    )
+    arm64_solver = [
+        shlex.split(e["command"])
+        for e in arm64_entries
+        if Path(e["file"]).name == "solver_kernels.cpp"
+    ]
+    assert len(arm64_solver) == 1
+    assert "-mcpu=native" in arm64_solver[0]
