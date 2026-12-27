@@ -1,6 +1,7 @@
 """Tests for the proposed resolved config readback and fixed basic-state lifetime."""
 
 import ctypes
+import datetime
 import warnings
 
 import numpy as np
@@ -288,8 +289,11 @@ def test_grib_constant_warning_even_for_legacy_compatible_grid(tmp_path):
             model.to_grib(tmp_path / "custom.grib2")
         msg = str(rec[0].message)
         assert "NetCDF4/xarray also do not persist custom physical_constants" not in msg
+        assert "lossless model configuration" not in msg
         assert "to_netcdf()/to_xarray()" in msg
-        assert "lossless model configuration" in msg
+        assert (
+            "supported vertical-grid, damping/hyper-diffusion, and custom physical_constants" in msg
+        )
 
 
 def test_custom_constants_warning_as_error_prevents_export_mutation(tmp_path):
@@ -445,6 +449,16 @@ def test_persisted_physical_constants_bool_attr_rejected_in_xarray(bad_bool):
         np.array(6300000.0 + 1j),
         np.array([6300000.0]),
         np.ma.array(6300000.0, mask=True),
+        np.timedelta64(6300000, "s"),
+        np.timedelta64(6300000, "ns"),
+        np.timedelta64("NaT", "s"),
+        np.array(np.timedelta64(6300000, "s")),
+        np.array(np.timedelta64(6300000, "ns")),
+        np.array(np.timedelta64(6300000, "s"), dtype=object),
+        np.ma.array(np.timedelta64(6300000, "ns"), mask=False),
+        np.datetime64("2020-01-01"),
+        np.array(np.datetime64("2020-01-01T00:00:00", "ns")),
+        datetime.timedelta(seconds=6300000),
         None,
     ],
 )
@@ -458,6 +472,20 @@ def test_persisted_physical_constants_non_real_attr_rejected_in_xarray(bad_value
             DryLBM.from_xarray(ds, num_threads=1)
     with DryLBM.from_xarray(ds, num_threads=1, physical_constants=_EXPLICIT) as overridden:
         assert {k: overridden.get_physical_config()[k] for k in _FIELDS} == _EXPLICIT
+
+
+@pytest.mark.parametrize(
+    "bad_temporal",
+    [
+        np.timedelta64(6300000, "s"),
+        np.timedelta64(6300000, "ns"),
+        np.datetime64("2020-01-01"),
+    ],
+)
+def test_direct_physical_constants_rejects_temporal_scalars(bad_temporal):
+    bad_constants = {**_EXPLICIT, "radius": bad_temporal}
+    with pytest.raises(TypeError, match="real scalar"):
+        DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=bad_constants)
 
 
 def test_persisted_physical_constants_zero_dim_real_scalar_accepted_in_xarray():

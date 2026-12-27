@@ -141,11 +141,16 @@ def _parse_damping_preset(value: Any) -> str:
 def _parse_persisted_float(value: Any, name: str, *, allow_negative: bool) -> float:
     if isinstance(value, np.ma.MaskedArray) and np.ma.is_masked(value):
         raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
-    if isinstance(value, np.ndarray) and value.ndim == 0:
-        value = value.item()
+    if isinstance(value, (np.timedelta64, np.datetime64)):
+        raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind in ("m", "M"):
+            raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
+        if value.ndim == 0:
+            value = value.item()
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be a finite number, not bool")
-    if not isinstance(value, Real):
+    if isinstance(value, (np.timedelta64, np.datetime64)) or not isinstance(value, Real):
         raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
     try:
         val = float(value)
@@ -1060,7 +1065,9 @@ def _normalize_physical_constants(
     result = {}
     for key in _PHYSICAL_CONSTANT_FIELDS:
         raw = value[key]
-        if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, Real):
+        if isinstance(raw, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(
+            raw, Real
+        ):
             raise TypeError(f"physical_constants[{key!r}] must be a real scalar")
         try:
             val = float(raw)
@@ -3841,8 +3848,15 @@ class DryLBM:
     ) -> Path:
         """Write model output (or current basic state) to a NetCDF4 file.
 
-        Persists custom ``physical_constants`` as ``physical_constants_*``
-        global attributes so :meth:`from_netcdf` restores them automatically.
+        Persists vertical-grid metadata (``sigma_half``, ``vertical_scheme``),
+        damping/hyper-diffusion settings (``hdiff_momentum_mode``,
+        ``damping_preset``, ``hdiff_order``, ``hdiff_efold_sec``,
+        ``pi_damping``, and 1D damping profiles), and custom
+        ``physical_constants`` (as ``physical_constants_*`` global attributes
+        for ``radius``, ``omega``, ``gravity``, ``r_gas``, ``cp``, and
+        ``p_ref``) so :meth:`from_netcdf` restores them automatically. Runtime
+        options such as ``transient_only`` and ``num_threads`` are not
+        persisted.
         """
         fields = self._extract_array_fields(result)
         time = self._extract_time_coord(result)
@@ -3912,10 +3926,11 @@ class DryLBM:
             warnings.warn(
                 f"GRIB2 output does not store {', '.join(lost)}; reloading via "
                 f"DryLBM.from_grib() defaults to VerticalScheme.LEGACY_MIDPOINT with "
-                f"arithmetic-midpoint interfaces, HdiffMomentumMode.LEGACY, and default "
-                f"damping/hyper-diffusion settings. Pass "
+                f"arithmetic-midpoint interfaces, HdiffMomentumMode.LEGACY, default "
+                f"damping/hyper-diffusion settings, and default Earth physical_constants. Pass "
                 f"{', '.join(reimport_args)} explicitly on import, or use "
-                f"to_netcdf()/to_xarray() for lossless model configuration round-trips.",
+                f"to_netcdf()/to_xarray() to retain supported vertical-grid, "
+                f"damping/hyper-diffusion, and custom physical_constants metadata.",
                 UserWarning,
                 stacklevel=3,
             )
@@ -3983,8 +3998,15 @@ class DryLBM:
     ):
         """Convert model output (or current basic state) to an ``xarray.Dataset``.
 
-        Persists custom ``physical_constants`` as ``physical_constants_*``
-        dataset attributes so :meth:`from_xarray` restores them automatically.
+        Persists vertical-grid metadata (``sigma_half``, ``vertical_scheme``),
+        damping/hyper-diffusion settings (``hdiff_momentum_mode``,
+        ``damping_preset``, ``hdiff_order``, ``hdiff_efold_sec``,
+        ``pi_damping``, and 1D damping profiles), and custom
+        ``physical_constants`` (as ``physical_constants_*`` dataset attributes
+        for ``radius``, ``omega``, ``gravity``, ``r_gas``, ``cp``, and
+        ``p_ref``) so :meth:`from_xarray` restores them automatically. Runtime
+        options such as ``transient_only`` and ``num_threads`` are not
+        persisted.
         """
         fields = self._extract_array_fields(result)
         time = self._extract_time_coord(result)
