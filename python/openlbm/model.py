@@ -2841,6 +2841,7 @@ class DryLBM:
         scheme: TimeScheme | str = TimeScheme.SEMI_IMPLICIT,
         output_interval: int | None = None,
         include_initial: bool = True,
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
     ) -> dict[str, Any]:
         """Integrate ``dx/dt = L(x) + f`` in time on the model grid.
 
@@ -2851,11 +2852,16 @@ class DryLBM:
         ``initial_convert_units=True`` to convert recognized CF units on an
         ``xarray.Dataset`` ``initial_state`` to SI in memory.
 
+        When ``output_interval`` is set, ``max_bytes`` bounds the total
+        allocated trajectory array footprint (default: 512 MiB); pass a larger
+        positive integer or ``None`` to disable the cap.
+
         The global means of ``forcing_vor`` and ``forcing_div`` (and any
         ``initial_state`` ``vor``/``div``) are removed as in :meth:`solve_steady`.
         """
         h = self._require_handle()
         scheme_enum, dt_val, nsteps = self._parse_integrate_args(scheme, dt, nsteps)
+        limit_bytes = _validate_max_bytes(max_bytes)
 
         if initial_time_index is not None:
             initial_time_index = _require_int(initial_time_index, "initial_time_index")
@@ -2863,6 +2869,8 @@ class DryLBM:
             raise TypeError("initial_convert_units must be a boolean")
         initial_convert_units = bool(initial_convert_units)
 
+        nchunks = 0
+        ntime = 0
         if output_interval is not None:
             output_interval = _validate_c_int(
                 output_interval, "output_interval", min_value=1, max_value=_INT32_MAX
@@ -2870,6 +2878,16 @@ class DryLBM:
             if nsteps == 0 and not include_initial:
                 raise ValueError(
                     "nsteps must be >= 1 when output_interval is set and include_initial=False"
+                )
+            nchunks = (nsteps + output_interval - 1) // output_interval
+            ntime = (1 if include_initial else 0) + nchunks
+            traj_bytes = ntime * (((5 * self.nlev + 1) * self.nlat * self.nlon) + 1) * 8
+            if limit_bytes is not None and traj_bytes > limit_bytes:
+                raise ValueError(
+                    f"Trajectory output size ({traj_bytes:,} bytes for {ntime} snapshots of "
+                    f"T{self.truncation}L{self.nlev}) exceeds max_bytes ({limit_bytes:,} bytes); "
+                    "increase output_interval, reduce nsteps, or pass a larger max_bytes "
+                    "(or max_bytes=None to disable the cap)."
                 )
 
         # Preserve the direct C fast path for single-snapshot zero-initial runs.
@@ -2932,14 +2950,6 @@ class DryLBM:
             return {**outputs, "info": info}
 
         # Multi-step trajectory mode
-        chunks: list[int] = []
-        remaining = nsteps
-        while remaining > 0:
-            chunk = min(output_interval, remaining)
-            chunks.append(chunk)
-            remaining -= chunk
-
-        ntime = (1 if include_initial else 0) + len(chunks)
         shape4 = (ntime, self.nlev, self.nlat, self.nlon)
         shape3_ps = (ntime, self.nlat, self.nlon)
         out_u = np.empty(shape4, dtype=np.float64)
@@ -3001,7 +3011,7 @@ class DryLBM:
 
         total_matvecs = 0
         steps_done = 0
-        if not chunks:
+        if nchunks == 0:
             last_info = self._dispatch_integrate(
                 ex_symbol="openlbm_integrate_spec_ex",
                 has_ex=self._core.has_integrate_spec_ex,
@@ -3020,8 +3030,9 @@ class DryLBM:
                 else self._lib.openlbm_integrate_spec
             )
             matvecs_per_step = 4 if scheme_enum == TimeScheme.RK4 else 2
-            last_chunk_idx = len(chunks) - 1
-            for idx, chunk in enumerate(chunks):
+            last_chunk_idx = nchunks - 1
+            for idx in range(nchunks):
+                chunk = min(output_interval, nsteps - idx * output_interval)
                 if skip_intermediate_info and idx < last_chunk_idx:
                     self._check(
                         integrate_spec_fn(

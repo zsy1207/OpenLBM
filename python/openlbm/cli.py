@@ -14,6 +14,7 @@ import numpy as np
 
 from . import __version__
 from .io import (
+    DEFAULT_MAX_IO_BYTES,
     FIELD_META,
     _contradicts_field,
     _decode_str_attr,
@@ -627,6 +628,7 @@ def _run_command(args: argparse.Namespace) -> int:
                         scheme=args.scheme,
                         output_interval=args.output_interval,
                         include_initial=args.include_initial,
+                        max_bytes=args.max_bytes,
                     )
                 except RuntimeError as exc:
                     if "non-finite" in str(exc).lower():
@@ -746,6 +748,15 @@ def main(argv: list[str] | None = None) -> int:
         type=_c_int_range(1),
         default=None,
         help="Save trajectory every N steps (default: final snapshot only)",
+    )
+    p_int.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_MAX_IO_BYTES,
+        help=(
+            "Maximum byte budget for multi-step trajectory arrays "
+            f"(default: {DEFAULT_MAX_IO_BYTES} bytes / 512 MiB)"
+        ),
     )
     p_int.add_argument(
         "--include-initial",
