@@ -376,24 +376,50 @@ def _validate_numeric_dtype(obj: Any, *, name: str) -> int:
     return element_bytes
 
 
+def _validate_time_coord_backend_dtype(obj: Any, *, name: str) -> int:
+    """Validate backend storage of a non-numeric time coordinate without materializing data.
+
+    For file-backed lazy time coordinates (``datetime64``, ``timedelta64``, or
+    ``object``/``cftime``), ensures the underlying backend variable uses fixed-width
+    numeric storage (such as ``float64`` or ``int64``) and fails closed with
+    ``ValueError`` on ``S1``, ``str``, ``VLType``, ``CompoundType``, or uninspectable
+    backends. Returns ``max(8, backend_dtype.itemsize)`` for valid file-backed
+    coordinates, or ``8`` for in-memory arrays where no backend datatype is present.
+    """
+    datatype = _extract_backend_datatype(obj, name=name)
+    if datatype is None:
+        return 8
+    resolved_backend = _resolve_numeric_np_dtype(datatype, name=name)
+    return max(8, int(resolved_backend.itemsize))
+
+
 def _checked_var_bytes(
     obj: Any,
     shape: tuple[int, ...],
     *,
     name: str,
     max_bytes: int | None,
+    element_bytes: int | None = None,
 ) -> int:
     """Validate numeric dtype and compute budgeted byte size of ``shape``."""
-    element_bytes = _validate_numeric_dtype(obj, name=name) if obj is not None else 8
+    resolved_element_bytes = (
+        element_bytes
+        if element_bytes is not None
+        else (_validate_numeric_dtype(obj, name=name) if obj is not None else 8)
+    )
     nelem = 1
     for dim in shape:
         d = int(dim)
         if d < 0:
             raise ValueError(f"Variable '{name}' has negative dimension {d} in shape {shape}")
         nelem *= d
-    nbytes = nelem * element_bytes
+    nbytes = nelem * resolved_element_bytes
     if max_bytes is not None and nbytes > max_bytes:
-        unit_desc = "as float64" if element_bytes == 8 else f"at {element_bytes} bytes/element"
+        unit_desc = (
+            "as float64"
+            if resolved_element_bytes == 8
+            else f"at {resolved_element_bytes} bytes/element"
+        )
         raise ValueError(
             f"Variable '{name}' with shape {shape} requires {nbytes} bytes "
             f"({nbytes / (1024**2):.2f} MiB) {unit_desc}, exceeding max_bytes={max_bytes} "
@@ -3258,11 +3284,18 @@ class _DatasetByteBudget:
         var: Any = None,
         *,
         shape: tuple[int, ...] | None = None,
+        element_bytes: int | None = None,
     ) -> None:
         resolved_shape = (
             tuple(int(d) for d in getattr(var, "shape", ())) if shape is None else shape
         )
-        nbytes = _checked_var_bytes(var, resolved_shape, name=name, max_bytes=self._max_bytes)
+        nbytes = _checked_var_bytes(
+            var,
+            resolved_shape,
+            name=name,
+            max_bytes=self._max_bytes,
+            element_bytes=element_bytes,
+        )
         if self._max_bytes is not None and self.total_bytes + nbytes > self._max_bytes:
             raise ValueError(
                 f"Cumulative {self._backend} dataset size ({self.total_bytes + nbytes} bytes, "
@@ -3495,7 +3528,12 @@ def _budget_dataset_variables(
         if time_var_is_numeric:
             budget.charge("time", time_var)
         else:
-            budget.charge("time", shape=tuple(int(d) for d in getattr(time_var, "shape", ())))
+            time_element_bytes = _validate_time_coord_backend_dtype(time_var, name="time")
+            budget.charge(
+                "time",
+                shape=tuple(int(d) for d in getattr(time_var, "shape", ())),
+                element_bytes=time_element_bytes,
+            )
         charged.add("time")
     for pname, pvar in damping_profile_vars.items():
         budget.charge(pname, pvar)
@@ -4460,6 +4498,7 @@ def from_xarray(
                 or np.issubdtype(raw_time_dtype, np.timedelta64)
                 or np.dtype(raw_time_dtype).kind == "O"
             ):
+                _validate_time_coord_backend_dtype(cand_time, name="time")
                 time_da = cand_time
 
     damping_profile_das = {
@@ -4592,9 +4631,10 @@ def from_xarray(
                 or np.issubdtype(raw_dtype, np.timedelta64)
                 or np.dtype(raw_dtype).kind == "O"
             ):
+                t_element_bytes = _validate_time_coord_backend_dtype(tvar, name=tkey)
                 if tkey not in already_budgeted:
                     tshape = tuple(int(d) for d in getattr(tvar, "shape", ()))
-                    budget.charge(tkey, shape=tshape)
+                    budget.charge(tkey, shape=tshape, element_bytes=t_element_bytes)
                     already_budgeted.add(tkey)
                 time_coord_das[tkey] = tvar
             elif _has_numeric_dtype(tvar):

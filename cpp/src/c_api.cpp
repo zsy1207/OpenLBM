@@ -928,11 +928,12 @@ static_assert(sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
               "OpenLBMConfig v0.1 ABI size must remain 128 bytes on LP64");
 
 static_assert(sizeof(void*) != 8 || sizeof(int) != 4 || sizeof(double) != 8 ||
-                  (sizeof(OpenLBMConfigV2) == 168 && offsetof(OpenLBMConfigV2, sigma_half) == 144 &&
+                  (sizeof(OpenLBMConfigV2) == 176 && offsetof(OpenLBMConfigV2, sigma_half) == 144 &&
                    offsetof(OpenLBMConfigV2, vertical_scheme) == 152 &&
                    offsetof(OpenLBMConfigV2, allow_aliased_grid) == 156 &&
-                   offsetof(OpenLBMConfigV2, hdiff_momentum_mode) == 160),
-              "OpenLBMConfigV2 unified layout must remain 168 bytes with coordinated extension "
+                   offsetof(OpenLBMConfigV2, hdiff_momentum_mode) == 160 &&
+                   offsetof(OpenLBMConfigV2, grid_sizing_mode) == 168),
+              "OpenLBMConfigV2 unified layout must remain 176 bytes with coordinated extension "
               "offsets on 64-bit platforms");
 
 void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev) {
@@ -966,6 +967,9 @@ int openlbm_default_config_v2(OpenLBMConfigV2* cfg, size_t struct_size, int trun
     }
     if (has_v2_field<int>(struct_size, offsetof(OpenLBMConfigV2, hdiff_momentum_mode))) {
         cfg->hdiff_momentum_mode = OPENLBM_HDIFF_MOMENTUM_SHIFTED;
+    }
+    if (has_v2_field<int>(struct_size, offsetof(OpenLBMConfigV2, grid_sizing_mode))) {
+        cfg->grid_sizing_mode = OPENLBM_GRID_SIZING_SMOOTH;
     }
     return 0;
 }
@@ -1013,6 +1017,10 @@ static OpenLBMHandle* create_v2_impl(const OpenLBMConfigV2* cfg_in, bool transie
         has_v2_field<int>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, hdiff_momentum_mode))
             ? cfg_in->hdiff_momentum_mode
             : OPENLBM_HDIFF_MOMENTUM_LEGACY;
+    const int grid_sizing_mode_val =
+        has_v2_field<int>(cfg_in->struct_size, offsetof(OpenLBMConfigV2, grid_sizing_mode))
+            ? cfg_in->grid_sizing_mode
+            : OPENLBM_GRID_SIZING_LEGACY_POW2;
     try {
         if (allow_aliased_grid_val != 0 && allow_aliased_grid_val != 1) {
             throw std::invalid_argument("allow_aliased_grid must be 0 or 1");
@@ -1025,14 +1033,22 @@ static OpenLBMHandle* create_v2_impl(const OpenLBMConfigV2* cfg_in, bool transie
                 "OPENLBM_HDIFF_MOMENTUM_LEGACY (1), or "
                 "OPENLBM_HDIFF_MOMENTUM_HISTORICAL_SHIFTED (2)");
         }
+        if (grid_sizing_mode_val != OPENLBM_GRID_SIZING_SMOOTH &&
+            grid_sizing_mode_val != OPENLBM_GRID_SIZING_LEGACY_POW2) {
+            throw std::invalid_argument(
+                "grid_sizing_mode must be OPENLBM_GRID_SIZING_SMOOTH (0) or "
+                "OPENLBM_GRID_SIZING_LEGACY_POW2 (1)");
+        }
+        const auto grid_sizing_mode = static_cast<openlbm::GridSizingMode>(grid_sizing_mode_val);
         (void)openlbm::validate_grid_dimensions(cfg_in->truncation, cfg_in->nlat, cfg_in->nlon,
-                                                cfg_in->nlev);
+                                                cfg_in->nlev, grid_sizing_mode);
         auto h = std::make_unique<OpenLBMHandle>();
         h->transient_only = transient_only;
         h->error_table.reset(new openlbm::detail::ErrorTable());
         h->cfg = openlbm::Config::make_default(cfg_in->truncation, cfg_in->nlev);
         h->cfg.nlat = cfg_in->nlat;
         h->cfg.nlon = cfg_in->nlon;
+        h->cfg.grid_sizing_mode = grid_sizing_mode;
         if (cfg_in->sigma) {
             h->cfg.sigma.assign(cfg_in->sigma, cfg_in->sigma + cfg_in->nlev);
         }
@@ -1062,11 +1078,12 @@ static OpenLBMHandle* create_v2_impl(const OpenLBMConfigV2* cfg_in, bool transie
             h->cfg.num_threads = std::clamp(h->cfg.num_threads, 1, thread_cap);
         }
 
-        h->grid = openlbm::Grid::create(
-            h->cfg.truncation, h->cfg.nlat, h->cfg.nlon, h->cfg.nlev,
-            cfg_in->sigma ? h->cfg.sigma.data() : nullptr, h->cfg.radius, h->cfg.omega,
-            h->cfg.gravity, h->cfg.r_gas, h->cfg.cp, h->cfg.p_ref,
-            sigma_half_ptr ? h->cfg.sigma_half.data() : nullptr, h->cfg.vertical_scheme);
+        h->grid =
+            openlbm::Grid::create(h->cfg.truncation, h->cfg.nlat, h->cfg.nlon, h->cfg.nlev,
+                                  cfg_in->sigma ? h->cfg.sigma.data() : nullptr, h->cfg.radius,
+                                  h->cfg.omega, h->cfg.gravity, h->cfg.r_gas, h->cfg.cp,
+                                  h->cfg.p_ref, sigma_half_ptr ? h->cfg.sigma_half.data() : nullptr,
+                                  h->cfg.vertical_scheme, h->cfg.grid_sizing_mode);
         if (cfg_in->sigma) {
             h->cfg.sigma = h->grid.sigma;
             h->cfg.populate_default_damping();
@@ -1135,6 +1152,8 @@ OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg_in) {
     v2.vertical_scheme = OPENLBM_VERTICAL_LEGACY_MIDPOINT;
     v2.allow_aliased_grid = 0; // Reserved deprecated ABI slot (no runtime effect)
     v2.hdiff_momentum_mode = OPENLBM_HDIFF_MOMENTUM_LEGACY;
+    v2._reserved_grid_sizing_pad = 0;
+    v2.grid_sizing_mode = OPENLBM_GRID_SIZING_LEGACY_POW2;
     return openlbm_create_v2(&v2);
 }
 
@@ -1325,6 +1344,11 @@ int openlbm_get_hdiff_momentum_mode(const OpenLBMHandle* h) {
     return h->cfg.hdiff_momentum_mode;
 }
 
+int openlbm_get_grid_sizing_mode(const OpenLBMHandle* h) {
+    if (!h) return set_err(h, "null handle");
+    return static_cast<int>(h->cfg.grid_sizing_mode);
+}
+
 int openlbm_get_damping_profiles(const OpenLBMHandle* h, double* rayleigh_vor, double* rayleigh_div,
                                  double* newtonian_T) {
     if (!h) return set_err(h, "null handle");
@@ -1372,6 +1396,8 @@ int openlbm_get_config_v2(const OpenLBMHandle* h, OpenLBMConfigV2* out_cfg) {
     tmp.vertical_scheme = static_cast<int>(h->cfg.vertical_scheme);
     tmp.allow_aliased_grid = 0;
     tmp.hdiff_momentum_mode = h->cfg.hdiff_momentum_mode;
+    tmp._reserved_grid_sizing_pad = 0;
+    tmp.grid_sizing_mode = static_cast<int>(h->cfg.grid_sizing_mode);
     std::memset(out_cfg, 0, caller_size);
     std::memcpy(out_cfg, &tmp, copy_size);
     return 0;

@@ -30,6 +30,9 @@ struct SpectralKernelContext {
     int nh;
     int nlon;
     int nmodes;
+    bool is_pow2_nlon;
+    const SpectralTransform::FftStage* fft_stages;
+    int num_fft_stages;
 
     const double* stage_tw_re;
     const double* stage_tw_im;

@@ -7813,3 +7813,291 @@ def test_cli_convert_grib2_pushes_down_variables_and_time_slices(
     loaded = read_grib(out_grib)
     np.testing.assert_allclose(loaded["fields"]["T"], t_vals[-1], rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(loaded["fields"]["ps"], ps_vals[-1], rtol=1e-4, atol=1e-5)
+
+
+def test_from_xarray_rejects_compressed_s1_time_and_valid_time_without_materializing(
+    tmp_io_dir: Path,
+) -> None:
+    """File-backed non-numeric time coords with S1/VLType/CompoundType/uninspectable backends fail closed."""
+    import tracemalloc
+
+    import netCDF4
+
+    xr = pytest.importorskip("xarray")
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    payload_bytes = 8 * 2 * 1024 * 1024  # 16 MiB uncompressed
+
+    # 1. Compressed NetCDF4 S1 UTF-8 character array on lazy primary 'time'
+    primary_s1_path = tmp_io_dir / "compressed_s1_primary_time.nc"
+    with netCDF4.Dataset(str(primary_s1_path), "w", format="NETCDF4") as nc:
+        nc.createDimension("step", 8)
+        nc.createDimension("strlen", 2 * 1024 * 1024)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+        v_t = nc.createVariable("time", "S1", ("step", "strlen"), zlib=True, complevel=9)
+        v_t._Encoding = "utf-8"
+        v_t[:, :] = b"A"
+        v_ps = nc.createVariable("ps", "f8", ("step", "lat", "lon"))
+        v_ps.coordinates = "time"
+        v_ps[:] = 1.0
+
+    with xr.open_dataset(primary_s1_path) as ds:
+        assert not ds.coords["time"].variable._in_memory
+        assert ds.coords["time"].dtype == np.dtype("O")
+        tracemalloc.start()
+        try:
+            with pytest.raises(ValueError, match="time"):
+                from_xarray(ds, max_bytes=65536)
+            _, peak_primary = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak_primary < payload_bytes // 16, (
+            f"from_xarray materialized primary S1 time: peak={peak_primary} bytes"
+        )
+
+    # 2. Compressed NetCDF4 S1 UTF-8 character array on lazy auxiliary 'valid_time'
+    aux_s1_path = tmp_io_dir / "compressed_s1_aux_valid_time.nc"
+    with netCDF4.Dataset(str(aux_s1_path), "w", format="NETCDF4") as nc:
+        nc.createDimension("time", 8)
+        nc.createDimension("strlen", 2 * 1024 * 1024)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+        v_t = nc.createVariable("valid_time", "S1", ("time", "strlen"), zlib=True, complevel=9)
+        v_t._Encoding = "utf-8"
+        v_t.standard_name = "time"
+        v_t.setncattr("datatype", "float64")  # spoofed user attr must not bypass backend check
+        v_t[:, :] = b"A"
+        v_ps = nc.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = 1.0
+
+    with xr.open_dataset(aux_s1_path) as ds:
+        assert not ds["valid_time"].variable._in_memory
+        assert ds["valid_time"].dtype == np.dtype("O")
+        tracemalloc.start()
+        try:
+            with pytest.raises(ValueError, match="valid_time"):
+                from_xarray(ds, max_bytes=65536)
+            _, peak_aux = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak_aux < payload_bytes // 16, (
+            f"from_xarray materialized auxiliary S1 valid_time: peak={peak_aux} bytes"
+        )
+
+    # 3. NetCDF4 vlen string, VLType, and CompoundType on lazy auxiliary valid_time
+    from openlbm.io import _validate_time_coord_backend_dtype
+
+    vlen_str_path = tmp_io_dir / "vlen_str_valid_time.nc"
+    with netCDF4.Dataset(str(vlen_str_path), "w", format="NETCDF4") as nc:
+        nc.createDimension("time", 2)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+        v_t = nc.createVariable("valid_time", str, ("time",))
+        v_t.standard_name = "time"
+        v_t[0] = "2000-01-01"
+        v_t[1] = "2000-01-02"
+        v_ps = nc.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = 1.0
+    with netCDF4.Dataset(str(vlen_str_path), "r") as nc:
+        with pytest.raises(ValueError, match="valid_time"):
+            _validate_time_coord_backend_dtype(nc.variables["valid_time"], name="valid_time")
+
+    cmp_path = tmp_io_dir / "compound_valid_time.nc"
+    with netCDF4.Dataset(str(cmp_path), "w", format="NETCDF4") as nc:
+        nc.createDimension("time", 2)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+        cmp_t = nc.createCompoundType(np.dtype([("a", "f8"), ("buf", "S1024")]), "wide_cmp")
+        v_t = nc.createVariable("valid_time", cmp_t, ("time",))
+        v_t.standard_name = "time"
+        v_ps = nc.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = 1.0
+    with xr.open_dataset(cmp_path) as ds:
+        with pytest.raises(ValueError, match="valid_time"):
+            _validate_time_coord_backend_dtype(ds["valid_time"], name="valid_time")
+
+    vl_path = tmp_io_dir / "vltype_valid_time.nc"
+    with netCDF4.Dataset(str(vl_path), "w", format="NETCDF4") as nc:
+        nc.createDimension("time", 2)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+        vl_t = nc.createVLType(np.int32, "vl_i4")
+        v_t = nc.createVariable("valid_time", vl_t, ("time",), zlib=True)
+        v_t.standard_name = "time"
+        v_t[0] = np.zeros(500_000, dtype=np.int32)
+        v_t[1] = np.zeros(500_000, dtype=np.int32)
+        v_ps = nc.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = 1.0
+    with xr.open_dataset(vl_path) as ds:
+        with pytest.raises(ValueError, match="valid_time"):
+            _validate_time_coord_backend_dtype(ds["valid_time"], name="valid_time")
+        tracemalloc.start()
+        try:
+            out_vl = from_xarray(ds, max_bytes=65536)
+            _, peak_vl = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert out_vl["time_coords"]["valid_time"]["kind"] == "non_numeric"
+        assert out_vl["time_coords"]["valid_time"]["values"] is None
+        assert peak_vl < 1_000_000, f"from_xarray materialized VLType valid_time: peak={peak_vl}"
+
+    # 4. Scipy NetCDF3 S1 ('c') UTF-8 character array on lazy auxiliary valid_time
+    scipy_io = pytest.importorskip("scipy.io")
+    nc3_s1_path = tmp_io_dir / "scipy_s1_valid_time.nc"
+    with scipy_io.netcdf_file(str(nc3_s1_path), "w") as nc:
+        nc.createDimension("step", 3)
+        nc.createDimension("strlen", 16)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+        v_t = nc.createVariable("valid_time", "c", ("step", "strlen"))
+        v_t[:] = np.full((3, 16), b"A", dtype="S1")
+        v_t._Encoding = "utf-8"
+        v_t.standard_name = "time"
+        v_ps = nc.createVariable("ps", "d", ("step", "lat", "lon"))
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = 1.0
+    with xr.open_dataset(nc3_s1_path, engine="scipy") as ds:
+        assert not ds["valid_time"].variable._in_memory
+        with pytest.raises(ValueError, match="valid_time"):
+            from_xarray(ds, max_bytes=65536)
+
+    # 5. Uninspectable file-backed BackendArray on lazy time / valid_time fails closed without indexing
+    reads: list[str] = []
+
+    class _UninspectableTimeBackend(BackendArray):
+        def __init__(self, name: str, dtype: np.dtype) -> None:
+            self._name = name
+            self.datastore = object()
+            self.shape = (3,)
+            self.dtype = np.dtype(dtype)
+
+        def get_array(self):
+            raise RuntimeError("backend datastore unavailable")
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            reads.append(self._name)
+            raise AssertionError(f"Uninspectable lazy time coord {self._name!r} was materialized")
+
+    for dt in (np.dtype("O"), np.dtype("datetime64[ns]"), np.dtype("timedelta64[ns]")):
+        ds_primary = xr.Dataset(
+            data_vars={"ps": (("step", "lat", "lon"), np.ones((3, 2, 2)))},
+            coords={
+                "time": xr.Variable(
+                    ("step",),
+                    indexing.LazilyIndexedArray(_UninspectableTimeBackend("time", dt)),
+                )
+            },
+        )
+        with pytest.raises(ValueError, match="time"):
+            from_xarray(ds_primary, max_bytes=65536)
+        assert reads == []
+
+        ds_aux = xr.Dataset(
+            data_vars={
+                "ps": (
+                    ("step", "lat", "lon"),
+                    np.ones((3, 2, 2)),
+                    {"coordinates": "valid_time"},
+                )
+            },
+            coords={
+                "valid_time": xr.Variable(
+                    ("step",),
+                    indexing.LazilyIndexedArray(_UninspectableTimeBackend("valid_time", dt)),
+                    {"standard_name": "time"},
+                )
+            },
+        )
+        with pytest.raises(ValueError, match="valid_time"):
+            from_xarray(ds_aux, max_bytes=65536)
+        assert reads == []
+
+
+def test_from_xarray_preserves_legitimate_file_backed_and_in_memory_time_coords(
+    tmp_io_dir: Path,
+) -> None:
+    """Legitimate file-backed datetime64/timedelta64/cftime and in-memory object time coords still load."""
+    import netCDF4
+
+    xr = pytest.importorskip("xarray")
+    cftime = pytest.importorskip("cftime")
+
+    # 1. File-backed NetCDF4 numeric datetime64 (non-dimension time) and cftime (360_day valid_time)
+    nc_path = tmp_io_dir / "legit_file_backed_times.nc"
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as nc:
+        nc.createDimension("step", 3)
+        nc.createDimension("lat", 2)
+        nc.createDimension("lon", 2)
+
+        v_time = nc.createVariable("time", "f8", ("step",))
+        v_time.units = "hours since 2000-01-01 00:00:00"
+        v_time[:] = [0.0, 6.0, 12.0]
+
+        v_vt = nc.createVariable("valid_time", "i8", ("step",))
+        v_vt.units = "hours since 2000-01-01 00:00:00"
+        v_vt.calendar = "360_day"
+        v_vt.standard_name = "time"
+        v_vt[:] = [0, 6, 12]
+
+        v_ps = nc.createVariable("ps", "f8", ("step", "lat", "lon"))
+        v_ps.coordinates = "valid_time"
+        v_ps[:] = 1.0
+
+    with xr.open_dataset(nc_path) as raw_ds:
+        ds = raw_ds.set_coords("time")
+        assert not ds.coords["time"].variable._in_memory
+        assert not ds.coords["valid_time"].variable._in_memory
+        out = from_xarray(ds, max_bytes=65536)
+
+    assert out["time"] is not None
+    assert np.issubdtype(out["time"].dtype, np.datetime64)
+    assert len(out["time"]) == 3
+    assert out["time_coords"]["valid_time"]["kind"] == "cftime"
+    assert len(out["time_coords"]["valid_time"]["values"]) == 3
+
+    # 2. In-memory cftime primary time + auxiliary valid_time
+    cf_vals = np.array(
+        [
+            cftime.DatetimeNoLeap(2000, 1, 1, 0),
+            cftime.DatetimeNoLeap(2000, 1, 2, 0),
+        ],
+        dtype=object,
+    )
+    ds_cf = xr.Dataset(
+        data_vars={
+            "ps": (("time", "lat", "lon"), np.ones((2, 2, 2)), {"coordinates": "valid_time"})
+        },
+        coords={
+            "time": ("time", cf_vals),
+            "valid_time": ("time", cf_vals, {"standard_name": "time"}),
+        },
+    )
+    out_cf = from_xarray(ds_cf, max_bytes=65536)
+    assert out_cf["time"] is not None
+    assert len(out_cf["time"]) == 2
+    assert out_cf["time_coords"]["valid_time"]["kind"] == "cftime"
+
+    # 3. In-memory non-cftime object array is still safely filtered by hasattr(v, "calendar")
+    ds_obj = xr.Dataset(
+        data_vars={
+            "ps": (("step", "lat", "lon"), np.ones((2, 2, 2)), {"coordinates": "valid_time"})
+        },
+        coords={
+            "time": ("step", np.array(["label0", "label1"], dtype=object)),
+            "valid_time": (
+                "step",
+                np.array(["label0", "label1"], dtype=object),
+                {"standard_name": "time"},
+            ),
+        },
+    )
+    out_obj = from_xarray(ds_obj, max_bytes=65536)
+    assert out_obj["time"] is None
+    assert out_obj["time_coords"]["valid_time"]["kind"] == "non_numeric"
+    assert out_obj["time_coords"]["valid_time"]["values"] is None

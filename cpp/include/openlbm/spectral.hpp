@@ -14,7 +14,8 @@ namespace openlbm {
 
 /**
  * High-performance spherical harmonic transform engine:
- *  - Batched Stockham auto-sort mixed radix-4 / radix-2 FFT (power-of-2 nlon)
+ *  - Batched Stockham auto-sort mixed radix-2/3/4/5 FFT (any 5-smooth nlon >= 4;
+ *    dedicated power-of-2 radix-4/radix-2 fast path)
  *  - Hemisphere-folded Gauss-Legendre transforms (2x FLOP reduction)
  *  - Contiguous [mode][nh] table layout for NEON / AVX SIMD vectorization
  *  - Level-batched Legendre transforms for LinearOperator Phases 1 & 3
@@ -122,6 +123,13 @@ public:
 
     struct ThreadScratch;
 
+    struct FftStage {
+        int radix = 0;
+        int s = 0;
+        int q = 0;
+        std::size_t tw_offset = 0;
+    };
+
     // RAII checkout of disjoint per-worker scratch buffers reserved on the calling thread
     // before entering an OpenMP parallel region. Prevents heap allocations/exceptions inside
     // OpenMP workers and eliminates cross-team scratch aliasing when concurrent callers
@@ -181,10 +189,14 @@ private:
 
     static constexpr int kFftBatch = 4;
 
-    // Precomputed stage-packed unit-stride twiddle tables for Stockham radix-4 / radix-2 FFT.
-    // Stage s=1 (radix-4) is twiddle-free. For each radix-4 stage s >= 4 (4*s <= nlon),
-    // packs (W_{4s}^k, W_{4s}^{2k}, W_{4s}^{3k}) contiguously for k = 0..s-1.
-    // For odd log2(nlon), appends the final radix-2 stage (s = nlon/2) with W_N^k for k = 0..s-1.
+    // Precomputed stage-packed unit-stride twiddle tables for Stockham FFT.
+    // For power-of-2 nlon (is_pow2_nlon_ == true), stage s=1 (radix-4) is twiddle-free,
+    // each subsequent radix-4 stage s >= 4 (4*s <= nlon) packs (W_{4s}^k, W_{4s}^{2k}, W_{4s}^{3k})
+    // contiguously for k = 0..s-1, and odd log2(nlon) appends the final radix-2 stage (s = nlon/2).
+    // For general 5-smooth nlon (is_pow2_nlon_ == false), fft_stages_ describes each radix-2/3/4/5
+    // Stockham stage and its contiguous (r - 1) * s twiddle slice in stage_tw_{re,im}_.
+    bool is_pow2_nlon_ = false;
+    std::vector<FftStage> fft_stages_;
     std::vector<double> stage_tw_re_;
     std::vector<double> stage_tw_im_;
 

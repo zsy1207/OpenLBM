@@ -22,7 +22,9 @@ import numpy as np
 
 from .core import (
     _SIZE_T_MAX,
+    OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE,
     OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE,
+    GridSizingMode,
     HdiffMomentumMode,
     OpenLBMConfig,
     OpenLBMConfigV2,
@@ -426,8 +428,33 @@ def _validate_positive_float(value: Any, name: str) -> float:
     return val
 
 
+def _is_five_smooth(n: int) -> bool:
+    """Return True when ``n >= 1`` factors exclusively into primes 2, 3, and 5."""
+    if n < 1:
+        return False
+    for p in (2, 3, 5):
+        while n % p == 0:
+            n //= p
+    return n == 1
+
+
+def _next_even_five_smooth(n: int) -> int:
+    """Return the smallest even 5-smooth integer ``>= max(2, n)``."""
+    target = max(2, n)
+    if target % 2 != 0:
+        target += 1
+    while not _is_five_smooth(target):
+        target += 2
+    return target
+
+
 def _validate_dimensions(
-    truncation: Any, nlev: Any, nlat: Any, nlon: Any
+    truncation: Any,
+    nlev: Any,
+    nlat: Any,
+    nlon: Any,
+    *,
+    grid_sizing: GridSizingMode = GridSizingMode.SMOOTH,
 ) -> tuple[int, int, int, int]:
     t_val = _validate_c_int(
         truncation, "truncation", min_value=1, max_value=min(MAX_TRUNCATION, _INT32_MAX)
@@ -438,20 +465,32 @@ def _validate_dimensions(
 
     if lon_val == 0:
         min_nlon = 3 * t_val + 1
-        eff_nlon = max(8, 1 << (min_nlon - 1).bit_length())
+        if grid_sizing == GridSizingMode.LEGACY_POW2:
+            eff_nlon = max(8, 1 << (min_nlon - 1).bit_length())
+        else:
+            eff_nlon = max(8, _next_even_five_smooth(min_nlon))
         if eff_nlon > MAX_NLON:
             raise ValueError(f"computed nlon={eff_nlon} exceeds maximum allowed nlon ({MAX_NLON})")
     else:
-        if (lon_val & (lon_val - 1)) != 0 or lon_val < 2 * t_val + 2:
+        if not _is_five_smooth(lon_val) or lon_val < 4 or lon_val < 2 * t_val + 2:
             raise ValueError(
-                f"nlon={lon_val} must be a power of 2 and >= 2*T + 2 ({2 * t_val + 2})"
+                f"nlon={lon_val} must be 5-smooth (2^a * 3^b * 5^c), >= 4, "
+                f"and >= 2*T + 2 ({2 * t_val + 2})"
             )
         eff_nlon = lon_val
 
     if lat_val == 0:
-        eff_nlat = eff_nlon // 2
-        if eff_nlat < t_val + 2:
-            eff_nlat = ((t_val + 3) // 2) * 2
+        if grid_sizing == GridSizingMode.LEGACY_POW2:
+            eff_nlat = eff_nlon // 2
+            if eff_nlat < t_val + 2:
+                eff_nlat = ((t_val + 3) // 2) * 2
+            if (eff_nlat % 2) != 0:
+                eff_nlat += 1
+        else:
+            min_nlat = (3 * t_val + 2) // 2
+            eff_nlat = min_nlat + (min_nlat & 1)
+            if eff_nlat < t_val + 1:
+                eff_nlat = t_val + 1 + ((t_val + 1) & 1)
         if eff_nlat > MAX_NLAT:
             raise ValueError(f"computed nlat={eff_nlat} exceeds maximum allowed nlat ({MAX_NLAT})")
     else:
@@ -486,7 +525,7 @@ def _min_quadratic_grid(truncation: int) -> tuple[int, int]:
     min_nlat = (min_quad + 1) // 2
     if min_nlat % 2 != 0:
         min_nlat += 1
-    min_nlon = 1 << (min_quad - 1).bit_length()
+    min_nlon = max(8, _next_even_five_smooth(min_quad))
     return min_nlat, min_nlon
 
 
@@ -1298,6 +1337,36 @@ def _parse_hdiff_momentum_mode(
     )
 
 
+def _parse_grid_sizing_mode(
+    value: GridSizingMode | int | str | bytes,
+) -> GridSizingMode:
+    """Parse a GridSizingMode enum, integer code, or case-insensitive name."""
+    if isinstance(value, GridSizingMode):
+        return value
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        mode_key = value.strip().upper()
+        if mode_key not in GridSizingMode.__members__:
+            valid = ", ".join(m.name.lower() for m in GridSizingMode)
+            raise ValueError(f"Unknown grid_sizing={value!r}; expected one of: {valid}")
+        return GridSizingMode[mode_key]
+    if isinstance(value, bool):
+        raise ValueError("grid_sizing must be a GridSizingMode or str, not bool")
+    if isinstance(value, (int, np.integer)):
+        try:
+            return GridSizingMode(int(value))
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid grid_sizing={value!r}; "
+                "expected GridSizingMode.SMOOTH (0) or GridSizingMode.LEGACY_POW2 (1)"
+            ) from exc
+    raise ValueError(
+        f"Invalid grid_sizing={value!r}; "
+        "expected GridSizingMode.SMOOTH (0) or GridSizingMode.LEGACY_POW2 (1)"
+    )
+
+
 _PHYSICAL_CONSTANT_FIELDS = ("radius", "omega", "gravity", "r_gas", "cp", "p_ref")
 _PHYSICAL_CONSTANT_ATTR_PREFIX = "physical_constants_"
 _PHYSICAL_CONSTANT_ATTR_KEYS = {
@@ -1344,9 +1413,33 @@ class DryLBM:
     nlev : int, default 20
         Number of vertical sigma levels.
     nlat : int, default 0
-        Number of Gaussian latitudes (0 = automatic).
+        Number of Gaussian latitudes, even and ``>= truncation + 1``
+        (0 = automatic, chosen according to ``grid_sizing``).
     nlon : int, default 0
-        Number of longitudes, power of 2 (0 = automatic).
+        Number of longitudes, 5-smooth (``2^a * 3^b * 5^c``), ``>= 4``, and
+        ``>= 2 * truncation + 2`` (0 = automatic, chosen according to
+        ``grid_sizing``). Older native libraries without mixed-radix FFT
+        support require a power-of-two ``nlon``.
+    grid_sizing : GridSizingMode or str, optional
+        Automatic default Gaussian grid sizing policy used when ``nlat=0`` or
+        ``nlon=0``:
+
+        - ``GridSizingMode.SMOOTH`` (``"smooth"``, default on current native
+          libraries): picks the smallest even 5-smooth ``nlon >= 3*T + 1``
+          (minimum 8) and smallest even ``nlat >= ceil((3*T + 1) / 2)``
+          (e.g. T31 ``48x96``, T63 ``96x192``, T106 ``160x320``,
+          T127 ``192x384``; T21 ``32x64``, T42 ``64x128``, and T85
+          ``128x256`` are unchanged).
+        - ``GridSizingMode.LEGACY_POW2`` (``"legacy_pow2"``): preserves the
+          v0.1/v0.2.0 power-of-two ``nlon`` and ``nlat = nlon // 2`` defaults
+          (e.g. T31 ``64x128``, T63 ``128x256``) for reproducing earlier
+          experiments or matching legacy checkpoints and forcing grids.
+
+        When omitted (``None``), older native libraries lacking
+        ``openlbm_get_grid_sizing_mode`` fall back to ``LEGACY_POW2``; an
+        explicit ``grid_sizing="smooth"`` / ``GridSizingMode.SMOOTH`` raises
+        ``RuntimeError`` on older native libraries rather than silently
+        falling back.
     sigma : np.ndarray, optional
         Custom 1D sigma levels in ``(0, 1)`` of length ``nlev``.
     sigma_half : np.ndarray, optional
@@ -1462,6 +1555,7 @@ class DryLBM:
         *,
         nlat: int = 0,
         nlon: int = 0,
+        grid_sizing: GridSizingMode | str | None = None,
         sigma: np.ndarray | None = None,
         sigma_half: np.ndarray | None = None,
         vertical_scheme: VerticalScheme | int | str = VerticalScheme.SIMMONS_BURRIDGE,
@@ -1479,7 +1573,15 @@ class DryLBM:
         physical_constants: Mapping[str, Real] | None = None,
         lib_path: str | Path | None = None,
     ) -> None:
-        truncation, nlev, nlat, nlon = _validate_dimensions(truncation, nlev, nlat, nlon)
+        grid_sizing_explicit = grid_sizing is not None
+        grid_sizing_enum = (
+            _parse_grid_sizing_mode(grid_sizing)
+            if grid_sizing is not None
+            else GridSizingMode.SMOOTH
+        )
+        truncation, nlev, nlat, nlon = _validate_dimensions(
+            truncation, nlev, nlat, nlon, grid_sizing=grid_sizing_enum
+        )
         num_threads = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
         physical = _normalize_physical_constants(physical_constants)
         if hdiff_order is not None:
@@ -1519,6 +1621,20 @@ class DryLBM:
         if self._transient_only:
             _require_transient_only_native(self._core)
         has_hdiff_mode = self._core.has_hdiff_momentum_mode
+        has_grid_sizing_mode = self._core.has_grid_sizing_mode
+        if not has_grid_sizing_mode:
+            if grid_sizing_explicit and grid_sizing_enum == GridSizingMode.SMOOTH:
+                raise RuntimeError(
+                    "The loaded native OpenLBM library does not export "
+                    "'openlbm_get_grid_sizing_mode' (required for "
+                    "grid_sizing='smooth'); rebuild or upgrade libopenlbm, "
+                    "or pass grid_sizing=GridSizingMode.LEGACY_POW2."
+                )
+            grid_sizing_enum = GridSizingMode.LEGACY_POW2
+            if not grid_sizing_explicit and (nlat == 0 or nlon == 0):
+                truncation, nlev, nlat, nlon = _validate_dimensions(
+                    truncation, nlev, nlat, nlon, grid_sizing=grid_sizing_enum
+                )
         cfg: OpenLBMConfig | OpenLBMConfigV2
         if not use_v2:
             if sigma_half is not None:
@@ -1552,9 +1668,12 @@ class DryLBM:
                     "or pass hdiff_momentum_mode=HdiffMomentumMode.LEGACY."
                 )
             cfg = OpenLBMConfigV2()
-            v2_struct_size = (
-                ctypes.sizeof(cfg) if has_hdiff_mode else OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
-            )
+            if not has_hdiff_mode:
+                v2_struct_size = OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
+            elif not has_grid_sizing_mode:
+                v2_struct_size = OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE
+            else:
+                v2_struct_size = ctypes.sizeof(cfg)
             rc = self._lib.openlbm_default_config_v2(
                 ctypes.byref(cfg), v2_struct_size, int(truncation), int(nlev)
             )
@@ -1678,6 +1797,8 @@ class DryLBM:
             assert isinstance(cfg, OpenLBMConfigV2)  # noqa: S101
             if has_hdiff_mode:
                 cfg.hdiff_momentum_mode = int(hdiff_mom_enum)
+            if has_hdiff_mode and has_grid_sizing_mode:
+                cfg.grid_sizing_mode = int(grid_sizing_enum)
             create_v2 = (
                 self._lib.openlbm_create_v2_transient
                 if self._transient_only
@@ -1734,6 +1855,12 @@ class DryLBM:
             self.hdiff_momentum_mode = HdiffMomentumMode(native_mode)
         else:
             self.hdiff_momentum_mode = hdiff_mom_enum
+        if self._core.has_grid_sizing_mode:
+            self.grid_sizing_mode = GridSizingMode(
+                int(self._lib.openlbm_get_grid_sizing_mode(self._handle))
+            )
+        else:
+            self.grid_sizing_mode = GridSizingMode.LEGACY_POW2
         self.vertical_scheme = vscheme_enum
         self.damping_preset = preset
         self.hdiff_order = int(cfg.hdiff_order)
@@ -3211,6 +3338,7 @@ class DryLBM:
         output_interval: int | None = None,
         include_initial: bool = True,
         progress: bool | Callable[[dict[str, Any]], None] = False,
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
     ) -> dict[str, Any]:
         """Integrate ``dx/dt = L(x) + f`` in time on the model grid.
 
@@ -3222,6 +3350,12 @@ class DryLBM:
         multi-step ``xarray.Dataset`` or in-memory trajectory dict, and pass
         ``initial_convert_units=True`` to convert recognized CF units on an
         ``xarray.Dataset`` ``initial_state`` to SI in memory.
+
+        When ``output_interval`` is set, the total byte size of the allocated
+        ``float64`` trajectory arrays is checked upfront against ``max_bytes``
+        (default :data:`~openlbm.io.DEFAULT_MAX_IO_BYTES`, 512 MiB; pass
+        ``None`` to disable the limit). Over-budget requests raise
+        :class:`ValueError` before any spectral conversion or array allocation.
 
         The global means of ``forcing_vor`` and ``forcing_div`` (and any
         ``initial_state`` ``vor``/``div``) are removed as in :meth:`solve_steady`.
@@ -3247,7 +3381,10 @@ class DryLBM:
         if not isinstance(initial_convert_units, (bool, np.bool_)):
             raise TypeError("initial_convert_units must be a boolean")
         initial_convert_units = bool(initial_convert_units)
+        limit_bytes = _validate_max_bytes(max_bytes)
 
+        nchunks = 0
+        ntime = 0
         if output_interval is not None:
             output_interval = _validate_c_int(
                 output_interval, "output_interval", min_value=1, max_value=_INT32_MAX
@@ -3255,6 +3392,16 @@ class DryLBM:
             if nsteps == 0 and not include_initial:
                 raise ValueError(
                     "nsteps must be >= 1 when output_interval is set and include_initial=False"
+                )
+            nchunks = (nsteps + output_interval - 1) // output_interval
+            ntime = (1 if include_initial else 0) + nchunks
+            traj_bytes = ntime * (((5 * self.nlev + 1) * self.nlat * self.nlon) + 1) * 8
+            if limit_bytes is not None and traj_bytes > limit_bytes:
+                raise ValueError(
+                    f"Requested trajectory with {ntime} snapshots requires {traj_bytes} bytes "
+                    f"({traj_bytes / (1024**2):.2f} MiB), exceeding max_bytes={limit_bytes} "
+                    f"({limit_bytes / (1024**2):.2f} MiB); increase output_interval or pass a "
+                    f"larger max_bytes (or max_bytes=None to disable the limit)"
                 )
 
         total_time_sec = float(nsteps * dt_val)
@@ -3387,14 +3534,6 @@ class DryLBM:
             return {**outputs, "info": info}
 
         # Multi-step trajectory mode
-        chunks: list[int] = []
-        remaining = nsteps
-        while remaining > 0:
-            chunk = min(output_interval, remaining)
-            chunks.append(chunk)
-            remaining -= chunk
-
-        ntime = (1 if include_initial else 0) + len(chunks)
         shape4 = (ntime, self.nlev, self.nlat, self.nlon)
         shape3_ps = (ntime, self.nlat, self.nlon)
         out_u = np.empty(shape4, dtype=np.float64)
@@ -3474,7 +3613,7 @@ class DryLBM:
 
         total_matvecs = 0
         steps_done = 0
-        if not chunks:
+        if nchunks == 0:
             last_info = self._dispatch_integrate(
                 ex_symbol="openlbm_integrate_spec_ex",
                 has_ex=self._core.has_integrate_spec_ex,
@@ -3493,8 +3632,9 @@ class DryLBM:
                 else self._lib.openlbm_integrate_spec
             )
             matvecs_per_step = 4 if scheme_enum == TimeScheme.RK4 else 2
-            last_chunk_idx = len(chunks) - 1
-            for idx, chunk in enumerate(chunks):
+            last_chunk_idx = nchunks - 1
+            for idx in range(nchunks):
+                chunk = min(output_interval, nsteps - idx * output_interval)
                 if progress_cb is not None:
                     h = self._ensure_progress_contract(h, initial_revision, operation="integrate")
                 if skip_intermediate_info and idx < last_chunk_idx:

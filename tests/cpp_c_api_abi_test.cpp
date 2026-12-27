@@ -116,6 +116,41 @@ static_assert(sizeof(V2Coord160Config) >= OPENLBM_CONFIG_V2_MIN_SIZE &&
                   sizeof(V2Coord160Config) < sizeof(OpenLBMConfigV2),
               "V2Coord160Config must be a valid smaller prefix of OpenLBMConfigV2");
 
+// 3b. Pre-grid_sizing_mode V2 prefix header (ends at hdiff_momentum_mode, 168 bytes on LP64)
+struct V2Hdiff168Config {
+    size_t struct_size;
+    uint32_t abi_version;
+    int truncation;
+    int nlat;
+    int nlon;
+    int nlev;
+    const double* sigma;
+
+    double radius;
+    double omega;
+    double gravity;
+    double r_gas;
+    double cp;
+    double p_ref;
+
+    int hdiff_order;
+    double hdiff_efold_sec;
+    const double* rayleigh_vor;
+    const double* rayleigh_div;
+    const double* newtonian_T;
+    double pi_damping;
+
+    int num_threads;
+    const double* sigma_half;
+    int vertical_scheme;
+    int allow_aliased_grid;
+    int hdiff_momentum_mode;
+};
+
+static_assert(sizeof(V2Hdiff168Config) >= OPENLBM_CONFIG_V2_MIN_SIZE &&
+                  sizeof(V2Hdiff168Config) < sizeof(OpenLBMConfigV2),
+              "V2Hdiff168Config must be a valid smaller prefix of OpenLBMConfigV2");
+
 // 4. Future extended V2 header (appends new fields after hdiff_momentum_mode)
 struct V2FutureExtendedConfig {
     OpenLBMConfigV2 base;
@@ -713,6 +748,112 @@ void test_integrate_spec_null_info_and_aliasing() {
     openlbm_destroy(h);
 }
 
+void test_v2_grid_sizing_abi() {
+    REQUIRE(openlbm_get_grid_sizing_mode(nullptr) == -1);
+
+    // 1. Frozen v0.1 openlbm_create() at T63 preserves legacy power-of-two 128x256
+    {
+        LegacyV1Config cfg{};
+        openlbm_default_config(reinterpret_cast<OpenLBMConfig*>(&cfg), 63, 2);
+        OpenLBMHandle* h = openlbm_create(reinterpret_cast<const OpenLBMConfig*>(&cfg));
+        REQUIRE(h != nullptr);
+        REQUIRE(openlbm_get_nlat(h) == 128);
+        REQUIRE(openlbm_get_nlon(h) == 256);
+        REQUIRE(openlbm_get_grid_sizing_mode(h) == OPENLBM_GRID_SIZING_LEGACY_POW2);
+        openlbm_destroy(h);
+    }
+
+    if constexpr (sizeof(void*) == 8 && sizeof(int) == 4) {
+        static_assert(sizeof(V2Coord160Config) == 160,
+                      "V2Coord160Config must be 160 bytes on LP64");
+        static_assert(sizeof(V2Hdiff168Config) == 168,
+                      "V2Hdiff168Config must be 168 bytes on LP64");
+        static_assert(sizeof(OpenLBMConfigV2) == 176, "OpenLBMConfigV2 must be 176 bytes on LP64");
+    }
+
+    // 2. Truncated V2 prefixes (144B base, 160B coord, 168B pre-grid_sizing) at T63 all default
+    //    to LEGACY_POW2 (128x256) and must not read past struct_size, while 144B/160B default
+    //    hdiff_momentum_mode to LEGACY and 168B defaults hdiff_momentum_mode to SHIFTED.
+    auto check_prefix_legacy_t63 = [](auto& guarded_cfg, int expected_hdiff_mode) {
+        std::memset(&guarded_cfg, 0xCC, sizeof(guarded_cfg));
+        REQUIRE(openlbm_default_config_v2(reinterpret_cast<OpenLBMConfigV2*>(&guarded_cfg.cfg),
+                                          sizeof(guarded_cfg.cfg), 63, 2) == 0);
+        for (unsigned char b : guarded_cfg.canary) {
+            REQUIRE(b == 0xCC);
+        }
+        OpenLBMHandle* h =
+            openlbm_create_v2(reinterpret_cast<const OpenLBMConfigV2*>(&guarded_cfg.cfg));
+        REQUIRE(h != nullptr);
+        REQUIRE(openlbm_get_nlat(h) == 128);
+        REQUIRE(openlbm_get_nlon(h) == 256);
+        REQUIRE(openlbm_get_hdiff_momentum_mode(h) == expected_hdiff_mode);
+        REQUIRE(openlbm_get_grid_sizing_mode(h) == OPENLBM_GRID_SIZING_LEGACY_POW2);
+        for (unsigned char b : guarded_cfg.canary) {
+            REQUIRE(b == 0xCC);
+        }
+        openlbm_destroy(h);
+    };
+
+    {
+        struct {
+            V2BasePrefixConfig cfg;
+            unsigned char canary[32];
+        } g144;
+        check_prefix_legacy_t63(g144, OPENLBM_HDIFF_MOMENTUM_LEGACY);
+    }
+    {
+        struct {
+            V2Coord160Config cfg;
+            unsigned char canary[32];
+        } g160;
+        check_prefix_legacy_t63(g160, OPENLBM_HDIFF_MOMENTUM_LEGACY);
+    }
+    {
+        struct {
+            V2Hdiff168Config cfg;
+            unsigned char canary[32];
+        } g168;
+        check_prefix_legacy_t63(g168, OPENLBM_HDIFF_MOMENTUM_SHIFTED);
+    }
+
+    // 3. Full OpenLBMConfigV2 defaults to OPENLBM_GRID_SIZING_SMOOTH (T63 -> 96x192)
+    {
+        OpenLBMConfigV2 cfg{};
+        REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 63, 2) == 0);
+        REQUIRE(cfg.grid_sizing_mode == OPENLBM_GRID_SIZING_SMOOTH);
+        OpenLBMHandle* h = openlbm_create_v2(&cfg);
+        REQUIRE(h != nullptr);
+        REQUIRE(openlbm_get_nlat(h) == 96);
+        REQUIRE(openlbm_get_nlon(h) == 192);
+        REQUIRE(openlbm_get_grid_sizing_mode(h) == OPENLBM_GRID_SIZING_SMOOTH);
+        openlbm_destroy(h);
+    }
+
+    // 4. Explicit OPENLBM_GRID_SIZING_LEGACY_POW2 in OpenLBMConfigV2 gives 128x256 at T63
+    {
+        OpenLBMConfigV2 cfg{};
+        REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 63, 2) == 0);
+        cfg.grid_sizing_mode = OPENLBM_GRID_SIZING_LEGACY_POW2;
+        OpenLBMHandle* h = openlbm_create_v2(&cfg);
+        REQUIRE(h != nullptr);
+        REQUIRE(openlbm_get_nlat(h) == 128);
+        REQUIRE(openlbm_get_nlon(h) == 256);
+        REQUIRE(openlbm_get_grid_sizing_mode(h) == OPENLBM_GRID_SIZING_LEGACY_POW2);
+        openlbm_destroy(h);
+    }
+
+    // 5. Invalid grid_sizing_mode values are rejected cleanly
+    for (int bad_mode : {-1, 2, 99}) {
+        OpenLBMConfigV2 cfg{};
+        REQUIRE(openlbm_default_config_v2(&cfg, sizeof(cfg), 21, 2) == 0);
+        cfg.grid_sizing_mode = bad_mode;
+        OpenLBMHandle* h = openlbm_create_v2(&cfg);
+        REQUIRE(h == nullptr);
+        const std::string err = openlbm_last_error(nullptr);
+        REQUIRE(err.find("grid_sizing_mode") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -724,5 +865,6 @@ int main() {
     test_v2_invalid_size_and_abi_version();
     test_invalid_solver_type_and_scheme_enums();
     test_integrate_spec_null_info_and_aliasing();
+    test_v2_grid_sizing_abi();
     return 0;
 }

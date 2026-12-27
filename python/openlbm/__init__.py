@@ -7,6 +7,7 @@ import warnings
 from typing import TYPE_CHECKING, Any
 
 from .core import (
+    GridSizingMode,
     HdiffMomentumMode,
     ResidualNorm,
     SolverType,
@@ -71,6 +72,7 @@ __all__ = [
     "TimeScheme",
     "HdiffMomentumMode",
     "VerticalScheme",
+    "GridSizingMode",
     "OPENLBM_CONFIG_V2_ABI_VERSION",
     "OpenLBMConfig",
     "OpenLBMConfigV2",
