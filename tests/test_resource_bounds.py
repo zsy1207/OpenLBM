@@ -75,6 +75,94 @@ def _create_highres_basic_state_nc(
     return path
 
 
+def _make_lazy_xarray_var_factory(
+    reads: list[str],
+    *,
+    dtype: object = np.float64,
+):
+    """Build a factory for lazy xarray.Variable instances backed by a tracking BackendArray."""
+    import xarray as xr
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    class _TrackingLazyArray(BackendArray):
+        def __init__(self, name: str, data: np.ndarray) -> None:
+            self._name = name
+            self._data = np.asarray(data) if dtype is None else np.asarray(data, dtype=dtype)
+            self.shape = self._data.shape
+            self.dtype = self._data.dtype
+
+        def _raw_indexing_method(self, key):
+            reads.append(self._name)
+            return self._data[key]
+
+        def __getitem__(self, key: indexing.ExplicitIndexer):
+            return indexing.explicit_indexing_adapter(
+                key,
+                self.shape,
+                indexing.IndexingSupport.BASIC,
+                self._raw_indexing_method,
+            )
+
+    def _lazy_var(
+        name: str,
+        dims: tuple[str, ...],
+        arr: np.ndarray,
+        attrs: dict[str, str] | None = None,
+    ):
+        return xr.Variable(
+            dims,
+            indexing.LazilyIndexedArray(_TrackingLazyArray(name, arr)),
+            attrs=attrs or {},
+        )
+
+    return _lazy_var
+
+
+class _NetCDFDatasetSpy:
+    """Spy wrapper around netCDF4.Dataset that records variable reads and dataset opens."""
+
+    def __init__(self, real_dataset_cls: type[netCDF4.Dataset] | None = None) -> None:
+        self._real_dataset_cls = netCDF4.Dataset if real_dataset_cls is None else real_dataset_cls
+        self.reads: list[str] = []
+        self.open_count: int = 0
+        spy = self
+
+        class _SpyVar:
+            def __init__(self, name: str, inner: object) -> None:
+                self._name = name
+                self._inner = inner
+
+            def __getattr__(self, item: str):
+                return getattr(self._inner, item)
+
+            def __getitem__(self, item):
+                spy.reads.append(self._name)
+                return self._inner[item]
+
+        class _SpyDataset:
+            def __init__(self, *args, **kwargs) -> None:
+                spy.open_count += 1
+                self._inner = spy._real_dataset_cls(*args, **kwargs)
+                self.variables = {k: _SpyVar(k, v) for k, v in self._inner.variables.items()}
+
+            def __getattr__(self, item: str):
+                return getattr(self._inner, item)
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+        self.dataset_cls = _SpyDataset
+
+    def reset(self) -> None:
+        self.reads.clear()
+        self.open_count = 0
+
+
 def test_read_netcdf_rejects_oversized_variable_before_allocation(tmp_path: Path) -> None:
     bomb = _create_compressed_bomb_nc(tmp_path / "bomb.nc", shape=(64, 1024, 2048))
     assert bomb.stat().st_size < 5 * 1024 * 1024  # tiny compressed file
@@ -884,29 +972,9 @@ def test_real_xarray_lazy_backend_rejects_without_materializing() -> None:
     """Verify real xarray.Dataset with lazy BackendArray data never materializes on rejection."""
     xr = pytest.importorskip("xarray")
     from openlbm.io import from_xarray
-    from xarray.backends import BackendArray
-    from xarray.core import indexing
 
     reads: list[str] = []
-
-    class _TrackingLazyArray(BackendArray):
-        def __init__(self, name: str, data: np.ndarray) -> None:
-            self._name = name
-            self._data = np.asarray(data, dtype=np.float64)
-            self.shape = self._data.shape
-            self.dtype = self._data.dtype
-
-        def _raw_indexing_method(self, key):
-            reads.append(self._name)
-            return self._data[key]
-
-        def __getitem__(self, key: indexing.ExplicitIndexer):
-            return indexing.explicit_indexing_adapter(
-                key,
-                self.shape,
-                indexing.IndexingSupport.BASIC,
-                self._raw_indexing_method,
-            )
+    _lazy = _make_lazy_xarray_var_factory(reads)
 
     sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
     lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
@@ -916,10 +984,7 @@ def test_real_xarray_lazy_backend_rejects_without_materializing() -> None:
 
     ds = xr.Dataset(
         data_vars={
-            "T": xr.Variable(
-                ("sigma", "lat", "lon"),
-                indexing.LazilyIndexedArray(_TrackingLazyArray("T", T)),
-            ),
+            "T": _lazy("T", ("sigma", "lat", "lon"), T),
         },
         coords={
             "sigma": ("sigma", sigma),
@@ -952,41 +1017,9 @@ def test_xarray_aux_first_no_coords_lazy_preflight_and_bounds() -> None:
     while preserving lazy max_nlev/max_truncation/max_bytes bounds and allow_empty fallback.
     """
     xr = pytest.importorskip("xarray")
-    from xarray.backends import BackendArray
-    from xarray.core import indexing
 
     reads: list[str] = []
-
-    class _TrackingLazyArray(BackendArray):
-        def __init__(self, name: str, data: np.ndarray) -> None:
-            self._name = name
-            self._data = np.asarray(data, dtype=np.float64)
-            self.shape = self._data.shape
-            self.dtype = self._data.dtype
-
-        def _raw_indexing_method(self, key):
-            reads.append(self._name)
-            return self._data[key]
-
-        def __getitem__(self, key: indexing.ExplicitIndexer):
-            return indexing.explicit_indexing_adapter(
-                key,
-                self.shape,
-                indexing.IndexingSupport.BASIC,
-                self._raw_indexing_method,
-            )
-
-    def _lazy_var(
-        name: str,
-        dims: tuple[str, ...],
-        arr: np.ndarray,
-        attrs: dict[str, str] | None = None,
-    ):
-        return xr.Variable(
-            dims,
-            indexing.LazilyIndexedArray(_TrackingLazyArray(name, arr)),
-            attrs=attrs or {},
-        )
+    _lazy_var = _make_lazy_xarray_var_factory(reads)
 
     # 1. No-coordinate dataset with unrelated_bnds (1, 2) first and valid T (3, 32, 64) second
     bnds = np.zeros((1, 2), dtype=np.float64)
@@ -2042,8 +2075,6 @@ def test_io_loaders_variable_allowlist_selective_materialization(
     xr = pytest.importorskip("xarray")
     import openlbm.io as io_mod
     from openlbm.io import from_xarray, read_netcdf
-    from xarray.backends import BackendArray
-    from xarray.core import indexing
 
     sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
     lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
@@ -2053,28 +2084,7 @@ def test_io_loaders_variable_allowlist_selective_materialization(
     unused_big = np.zeros((3, 4, 8), dtype=np.float64)
 
     xr_reads: list[str] = []
-
-    class _TrackingLazyArray(BackendArray):
-        def __init__(self, name: str, data: np.ndarray) -> None:
-            self._name = name
-            self._data = np.asarray(data)
-            self.shape = self._data.shape
-            self.dtype = self._data.dtype
-
-        def _raw_indexing_method(self, key):
-            xr_reads.append(self._name)
-            return self._data[key]
-
-        def __getitem__(self, key: indexing.ExplicitIndexer):
-            return indexing.explicit_indexing_adapter(
-                key,
-                self.shape,
-                indexing.IndexingSupport.BASIC,
-                self._raw_indexing_method,
-            )
-
-    def _lazy(name: str, dims: tuple[str, ...], arr: np.ndarray):
-        return xr.Variable(dims, indexing.LazilyIndexedArray(_TrackingLazyArray(name, arr)))
+    _lazy = _make_lazy_xarray_var_factory(xr_reads, dtype=None)
 
     ds = xr.Dataset(
         coords={
@@ -2236,8 +2246,6 @@ def test_io_loaders_alt_vertical_coord_budgeted_before_any_reads(
     netCDF4 = pytest.importorskip("netCDF4")
     import openlbm.io as io_mod
     from openlbm.io import from_xarray, read_netcdf
-    from xarray.backends import BackendArray
-    from xarray.core import indexing
 
     sigma = np.array([0.85, 0.5, 0.15], dtype=np.float64)
     alt_same = sigma.copy()
@@ -2276,37 +2284,9 @@ def test_io_loaders_alt_vertical_coord_budgeted_before_any_reads(
         ds.createVariable("lon", "f8", ("lon",))[:] = lon
         ds.createVariable("T", "f8", ("lev", "lat", "lon"))[:] = T
 
-    nc_reads: list[str] = []
-    real_dataset_cls = netCDF4.Dataset
-
-    class _SpyVar:
-        def __init__(self, name: str, inner: object) -> None:
-            self._name = name
-            self._inner = inner
-
-        def __getattr__(self, item: str):
-            return getattr(self._inner, item)
-
-        def __getitem__(self, item):
-            nc_reads.append(self._name)
-            return self._inner[item]
-
-    class _SpyDataset:
-        def __init__(self, *args, **kwargs) -> None:
-            self._inner = real_dataset_cls(*args, **kwargs)
-            self.variables = {k: _SpyVar(k, v) for k, v in self._inner.variables.items()}
-
-        def __getattr__(self, item: str):
-            return getattr(self._inner, item)
-
-        def __enter__(self):
-            self._inner.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self._inner.__exit__(*args)
-
-    monkeypatch.setattr(io_mod.netCDF4, "Dataset", _SpyDataset)
+    nc_spy = _NetCDFDatasetSpy(netCDF4.Dataset)
+    nc_reads = nc_spy.reads
+    monkeypatch.setattr(io_mod.netCDF4, "Dataset", nc_spy.dataset_cls)
 
     # max_bytes=911 must reject BEFORE reading sigma, lat, lon, T, or alt_lev
     with pytest.raises(ValueError, match="exceeds max_bytes=911"):
@@ -2333,28 +2313,7 @@ def test_io_loaders_alt_vertical_coord_budgeted_before_any_reads(
 
     # 3. xarray: lazy DataArrays with alternate vertical coord outside variables
     xr_reads: list[str] = []
-
-    class _TrackingLazyArray(BackendArray):
-        def __init__(self, name: str, data: np.ndarray) -> None:
-            self._name = name
-            self._data = np.asarray(data, dtype=np.float64)
-            self.shape = self._data.shape
-            self.dtype = self._data.dtype
-
-        def _raw_indexing_method(self, key):
-            xr_reads.append(self._name)
-            return self._data[key]
-
-        def __getitem__(self, key: indexing.ExplicitIndexer):
-            return indexing.explicit_indexing_adapter(
-                key,
-                self.shape,
-                indexing.IndexingSupport.BASIC,
-                self._raw_indexing_method,
-            )
-
-    def _lazy(name: str, dims: tuple[str, ...], arr: np.ndarray):
-        return xr.Variable(dims, indexing.LazilyIndexedArray(_TrackingLazyArray(name, arr)))
+    _lazy = _make_lazy_xarray_var_factory(xr_reads)
 
     ds_xr = xr.Dataset(
         coords={
@@ -2431,8 +2390,6 @@ def test_drylbm_20_var_metadata_first_selective_loading(
     xr = pytest.importorskip("xarray")
     netCDF4 = pytest.importorskip("netCDF4")
     import openlbm.io as io_mod
-    from xarray.backends import BackendArray
-    from xarray.core import indexing
 
     with DryLBM(truncation=5, nlev=3, num_threads=1) as ref:
         sigma = ref.sigma.copy()
@@ -2448,32 +2405,7 @@ def test_drylbm_20_var_metadata_first_selective_loading(
     forcing_T = rng.standard_normal((nlev, nlat, nlon)) * 1e-5
 
     xr_reads: list[str] = []
-
-    class _TrackingLazyArray(BackendArray):
-        def __init__(self, name: str, data: np.ndarray) -> None:
-            self._name = name
-            self._data = np.asarray(data, dtype=np.float64)
-            self.shape = self._data.shape
-            self.dtype = self._data.dtype
-
-        def _raw_indexing_method(self, key):
-            xr_reads.append(self._name)
-            return self._data[key]
-
-        def __getitem__(self, key: indexing.ExplicitIndexer):
-            return indexing.explicit_indexing_adapter(
-                key,
-                self.shape,
-                indexing.IndexingSupport.BASIC,
-                self._raw_indexing_method,
-            )
-
-    def _lazy(
-        name: str, dims: tuple[str, ...], arr: np.ndarray, attrs: dict[str, str] | None = None
-    ):
-        return xr.Variable(
-            dims, indexing.LazilyIndexedArray(_TrackingLazyArray(name, arr)), attrs=attrs or {}
-        )
+    _lazy = _make_lazy_xarray_var_factory(xr_reads)
 
     data_vars: dict[str, object] = {
         "u": _lazy(
@@ -2533,56 +2465,23 @@ def test_drylbm_20_var_metadata_first_selective_loading(
     nc_path = tmp_path / "twenty_vars.nc"
     ds.to_netcdf(nc_path)
 
-    open_count = 0
-    nc_reads: list[str] = []
-    real_dataset_cls = netCDF4.Dataset
-
-    class _SpyVar:
-        def __init__(self, name: str, inner: object) -> None:
-            self._name = name
-            self._inner = inner
-
-        def __getattr__(self, item: str):
-            return getattr(self._inner, item)
-
-        def __getitem__(self, item):
-            nc_reads.append(self._name)
-            return self._inner[item]
-
-    class _SpyDataset:
-        def __init__(self, *args, **kwargs) -> None:
-            nonlocal open_count
-            open_count += 1
-            self._inner = real_dataset_cls(*args, **kwargs)
-            self.variables = {k: _SpyVar(k, v) for k, v in self._inner.variables.items()}
-
-        def __getattr__(self, item: str):
-            return getattr(self._inner, item)
-
-        def __enter__(self):
-            self._inner.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self._inner.__exit__(*args)
-
-    monkeypatch.setattr(io_mod.netCDF4, "Dataset", _SpyDataset)
+    nc_spy = _NetCDFDatasetSpy(netCDF4.Dataset)
+    monkeypatch.setattr(io_mod.netCDF4, "Dataset", nc_spy.dataset_cls)
 
     with pytest.warns(UserWarning, match="Ignoring unrecognized basic-state") as rec_nc_bs:
         with DryLBM.from_netcdf(nc_path, truncation=5, num_threads=1) as model_nc:
-            assert open_count == 1
-            assert set(nc_reads) == {"sigma", "lat", "lon", "u", "v", "T", "ps"}
+            assert nc_spy.open_count == 1
+            assert set(nc_spy.reads) == {"sigma", "lat", "lon", "u", "v", "T", "ps"}
             assert (
                 sum("Ignoring unrecognized basic-state" in str(w.message) for w in rec_nc_bs) == 1
             )
 
-            open_count = 0
-            nc_reads.clear()
+            nc_spy.reset()
             with pytest.warns(UserWarning, match="Ignoring unrecognized forcing") as rec_nc_f:
                 forcing_nc = model_nc.read_forcing(nc_path)
-            assert open_count == 1
+            assert nc_spy.open_count == 1
             assert forcing_nc["forcing_T"] is not None
-            assert set(nc_reads) == {"sigma", "lat", "lon", "forcing_T"}
+            assert set(nc_spy.reads) == {"sigma", "lat", "lon", "forcing_T"}
             assert sum("Ignoring unrecognized forcing" in str(w.message) for w in rec_nc_f) == 1
             assert rec_nc_f[0].filename == __file__
 
@@ -2744,40 +2643,9 @@ def test_selective_allowlist_preserves_mandatory_damping_and_preflights_all_deps
         v_str = ds.createVariable("unused_str", str, ("lbl",))
         v_str[:] = np.array(["a", "b"], dtype=object)
 
-    nc_reads: list[str] = []
-    open_count = 0
-    real_dataset_cls = netCDF4.Dataset
-
-    class _SpyVar:
-        def __init__(self, name: str, inner: object) -> None:
-            self._name = name
-            self._inner = inner
-
-        def __getattr__(self, item: str):
-            return getattr(self._inner, item)
-
-        def __getitem__(self, item):
-            nc_reads.append(self._name)
-            return self._inner[item]
-
-    class _SpyDataset:
-        def __init__(self, *args, **kwargs) -> None:
-            nonlocal open_count
-            open_count += 1
-            self._inner = real_dataset_cls(*args, **kwargs)
-            self.variables = {k: _SpyVar(k, v) for k, v in self._inner.variables.items()}
-
-        def __getattr__(self, item: str):
-            return getattr(self._inner, item)
-
-        def __enter__(self):
-            self._inner.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self._inner.__exit__(*args)
-
-    monkeypatch.setattr(io_mod.netCDF4, "Dataset", _SpyDataset)
+    nc_spy = _NetCDFDatasetSpy(netCDF4.Dataset)
+    nc_reads = nc_spy.reads
+    monkeypatch.setattr(io_mod.netCDF4, "Dataset", nc_spy.dataset_cls)
 
     # max_bytes = exact_budget - 1 must reject with ZERO NetCDF reads
     with pytest.raises(ValueError, match=f"exceeds max_bytes={exact_budget - 1}"):
@@ -2904,14 +2772,13 @@ def test_selective_allowlist_preserves_mandatory_damping_and_preflights_all_deps
 
     # Budget enough for coords + sigma_half + damping profiles + 4 basic state fields, far below 50 MiB
     tight_model_budget = 64 * 1024
-    monkeypatch.setattr(io_mod.netCDF4, "Dataset", _SpyDataset)
-    open_count = 0
-    nc_reads.clear()
+    monkeypatch.setattr(io_mod.netCDF4, "Dataset", nc_spy.dataset_cls)
+    nc_spy.reset()
     with pytest.warns(UserWarning, match="Ignoring unrecognized basic-state"):
         with DryLBM.from_netcdf(
             nc_model_path, max_bytes=tight_model_budget, num_threads=1
         ) as loaded_nc:
-            assert open_count == 1
+            assert nc_spy.open_count == 1
             assert "unused_50mib" not in nc_reads and "unused_labels" not in nc_reads
             assert loaded_nc.hdiff_order == 6
             assert loaded_nc.hdiff_efold_sec == pytest.approx(12.0 * 3600.0)
