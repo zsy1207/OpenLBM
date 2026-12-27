@@ -60,16 +60,20 @@ ordinary physical midpoint coupling only when the relevant matrices
 commute (e.g. uniform thermal damping). Do not take this historical
 choice as a universally preferable discretization.
 
-The Python implementation inverts each degree block via partial-pivoting LU
-during setup, rejecting singular or nonfinite blocks. It stores one `(T + 1, K, K)`
-float64 inverse array for each stage; a retained-factor memory gate covers the
-three plans. The midpoint solve and fast split evaluate contiguous bounded groups
-of packed modes with a single batched contraction per chunk (or direct scalar
-multiplication when `K = 1`), without persisting a dense per-mode factor array.
-Floating-point contraction order can differ from earlier per-degree Python
-implementations at roundoff; exact bitwise replay requires the same software
-revision and runtime. This remains an experimental Python primitive, not a
-native integrator.
+The Python implementation factorizes each degree block via partial-pivoting LU
+during setup, rejecting singular or nonfinite blocks. For stages whose degree
+blocks are all well-conditioned and accurately inverted, it retains one
+`(T + 1, K, K)` float64 inverse array and evaluates packed-mode chunks with a
+single batched contraction (or direct scalar multiplication when `K = 1`),
+bounding the chunk width by the `width * K^2` inverse-gather scratch allocation.
+If any degree block in a stage is ill-conditioned or fails the setup inverse
+residual check, that stage falls back to retaining the partial-pivoting LU
+factors and permutations and executes the stable triangular row solve. The
+retained-factor memory gate and `factor_bytes` account for the exact bytes of
+all retained stage plans. Floating-point contraction order can differ from
+earlier per-degree Python implementations at roundoff; exact bitwise replay
+requires the same software revision and runtime. This remains an experimental
+Python primitive, not a native integrator.
 
 ## Bootstrap, physical pressure history and sample clock
 
