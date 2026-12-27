@@ -19,23 +19,38 @@ import numpy as np
 
 from . import __version__
 from .io import (
+    _COORD_ALIASES,
+    DEFAULT_MAX_IO_BYTES,
     FIELD_META,
+    _apply_derived_vertical_coord_type,
+    _classify_3d_field,
     _contradicts_field,
+    _DatasetByteBudget,
     _decode_str_attr,
+    _detect_cf_vertical_coord_type,
+    _discover_alt_vertical_coords,
+    _has_numeric_dtype,
+    _inspect_field_vertical_coords,
     _inspect_grib_metadata,
+    _inspect_netcdf_data_vars,
     _inspect_netcdf_metadata,
+    _io_coordinate_info,
     _is_si_unit,
     _is_time_dim,
     _known_role,
+    _nc_attrs,
     _normalize_cf_time_for_write,
+    _open_netcdf_dataset,
     _parse_unit,
+    _read_netcdf_dataset,
     _resolve_selected_time_coord,
+    _unmask_float64,
+    _validate_1d_coord,
     _validate_damping_profile_metadata,
     _validate_io_field_axes,
     convert_fields_to_si,
     is_grib_path,
     read_grib,
-    read_netcdf,
     write_grib,
     write_netcdf,
 )
@@ -47,6 +62,7 @@ from .model import (
     _resolve_io_truncation,
     _resolve_selected_sigma,
     _supports_transient_only_native,
+    _validate_1d_coord_shapes_from_mapping,
     _validate_vertical_coord_types,
 )
 
@@ -171,8 +187,225 @@ def _c_int_range(min_value: int, max_value: int = _INT32_MAX) -> Callable[[str],
     return _parse
 
 
-def _read_any(path: Path):
-    return read_grib(path) if is_grib_path(path) else read_netcdf(path)
+def _read_netcdf_for_convert(
+    path: Path,
+    *,
+    to_grib: bool = False,
+    time_index: int | None = None,
+) -> dict[str, Any]:
+    """Inspect NetCDF4 metadata first, filter non-sigma fields, and push down time slicing."""
+    with _open_netcdf_dataset(path) as ds:
+        _validate_1d_coord_shapes_from_mapping(ds.variables)
+        meta_shapes, meta_dims, meta_attrs, time_dims = _inspect_netcdf_data_vars(ds)
+        attrs: dict[str, Any] = _nc_attrs(ds)
+        coord_info = _io_coordinate_info(ds.variables, ds.variables, _nc_attrs)
+        sigma_name = coord_info["chosen_coords"].get("sigma")
+        sigma_dim = coord_info["coord_dims"].get("sigma")
+
+        coord_specs = {
+            k: m
+            for k, aliases in _COORD_ALIASES.items()
+            if (m := next(((c, ds.variables[c]) for c in aliases if c in ds.variables), None))
+        }
+        budget = _DatasetByteBudget("NetCDF", DEFAULT_MAX_IO_BYTES)
+        charged: set[str] = set()
+        sigma: np.ndarray | None = None
+        sigma_coord_vtype: str | None = None
+        cached_coords: dict[str, np.ndarray] = {}
+        if "sigma" in coord_specs:
+            sig_var_name, sig_var = coord_specs["sigma"]
+            budget.charge(sig_var_name, sig_var)
+            charged.add(sig_var_name)
+            sigma = _validate_1d_coord(_unmask_float64(sig_var[:]), sig_var_name)
+            sigma_coord_vtype = _detect_cf_vertical_coord_type(_nc_attrs(sig_var))
+            cached_coords[sig_var_name] = sigma
+
+        alt_coords = _discover_alt_vertical_coords(
+            coord_specs,
+            [ds.variables[name] for name in meta_shapes],
+            time_dims=time_dims,
+            already_budgeted=charged,
+            budget=budget,
+            lookup=ds.variables.get,
+            get_dims=lambda v: getattr(v, "dimensions", ()),
+            get_attrs=_nc_attrs,
+            include_4d_time=True,
+        )
+        for cname, cvar in alt_coords.items():
+            cached_coords[cname] = _unmask_float64(cvar[:])
+
+        var_vertical_coord_types: dict[str, str] = {}
+        three_d_var_names: list[str] = []
+        time_3d_var_names: list[str] = []
+        for name, shape in meta_shapes.items():
+            _classify_3d_field(
+                name,
+                len(shape),
+                meta_dims[name],
+                time_dims,
+                sigma_name,
+                var_vertical_coord_types,
+                three_d_var_names,
+                time_3d_var_names,
+            )
+
+        equivalent_sigma_fields: set[str] = set()
+        _inspect_field_vertical_coords(
+            three_d_var_names,
+            time_3d_var_names=time_3d_var_names,
+            var_dims=meta_dims,
+            fields={},
+            variables=ds.variables,
+            coords=ds.variables,
+            get_attrs=_nc_attrs,
+            get_dims=lambda c: c.dimensions,
+            cached=cached_coords,
+            sigma=sigma,
+            sigma_dim=sigma_dim,
+            var_vertical_coord_types=var_vertical_coord_types,
+            equivalent_sigma_fields=equivalent_sigma_fields,
+        )
+        meta_vtype_derived = _apply_derived_vertical_coord_type(
+            attrs,
+            var_vertical_coord_types=var_vertical_coord_types,
+            n_three_d_vars=len(three_d_var_names),
+            sigma_coord_vtype=sigma_coord_vtype,
+        )
+
+        def validate_level_types(names: list[str]) -> None:
+            _validate_vertical_coord_types(
+                attrs,
+                var_vertical_coord_types=var_vertical_coord_types,
+                selected_keys=names,
+                attrs_vertical_coord_type_derived=meta_vtype_derived,
+            )
+
+        has_time = {
+            name: (
+                len(shape) in (3, 4)
+                and bool(meta_dims[name])
+                and _is_time_dim(meta_dims[name][0], time_dims)
+            )
+            for name, shape in meta_shapes.items()
+        }
+        spatial_ndim = {
+            name: len(shape) - (1 if has_time[name] else 0) for name, shape in meta_shapes.items()
+        }
+        names_3d = [name for name in meta_shapes if spatial_ndim[name] == 3]
+        model_3d = [name for name in names_3d if _known_role(name, meta_attrs.get(name, {}))]
+        effective_sigma = sigma
+        if effective_sigma is not None and not np.all(
+            (effective_sigma >= 0.0) & (effective_sigma <= 1.0)
+        ):
+            effective_sigma = None
+
+        def fits(name: str) -> bool:
+            if spatial_ndim[name] != 3 or name in model_3d:
+                return spatial_ndim[name] >= 2
+            vshape = meta_shapes[name][1:2] if has_time[name] else meta_shapes[name][:1]
+            return (
+                effective_sigma is not None
+                and str(var_vertical_coord_types.get(name) or "sigma").strip().lower() == "sigma"
+                and effective_sigma.shape == vshape
+            )
+
+        kept_vars = [name for name in meta_shapes if fits(name)]
+        left_out = [name for name in meta_shapes if name not in kept_vars]
+        if meta_shapes and not kept_vars:
+            validate_level_types(names_3d)
+            raise ValueError(f"No 2D variable or 3D variable on sigma levels found in {left_out}")
+
+        time_bearing = {name for name in kept_vars if has_time[name]}
+        if time_index is not None and not time_bearing:
+            raise ValueError(
+                f"--time-index={time_index} cannot be applied to non-trajectory input "
+                "without a time dimension"
+            )
+
+        ntime: int | None = None
+        if time_bearing:
+            ntimes = {int(meta_shapes[name][0]) for name in time_bearing}
+            if len(ntimes) > 1:
+                raise ValueError(
+                    f"Time-varying fields have inconsistent time lengths: {sorted(ntimes)}"
+                )
+            ntime = next(iter(ntimes))
+            if time_index is not None and (time_index < -ntime or time_index >= ntime):
+                raise ValueError(
+                    f"--time-index={time_index} is out of bounds for trajectory with "
+                    f"{ntime} time step(s) (valid range: {-ntime} to {ntime - 1})"
+                )
+
+        time_slices: dict[str, int] | None = None
+        presliced_time: dict[str, Any] | None = None
+        if time_bearing and ntime is not None and (time_index is not None or to_grib):
+            idx = -1 if time_index is None else time_index
+            resolved_idx = idx + ntime if idx < 0 else idx
+            time_slices = {name: resolved_idx for name in time_bearing}
+            presliced_time = {
+                "time_bearing": frozenset(time_bearing),
+                "ntime": ntime,
+                "resolved_idx": resolved_idx,
+            }
+
+        data = _read_netcdf_dataset(ds, variables=kept_vars, time_slices=time_slices)
+        if to_grib and presliced_time is not None and not data.get("time_coords"):
+            var_time_coord_keys = data.get("var_time_coord_keys") or {}
+            tkeys = {
+                key
+                for name in presliced_time["time_bearing"]
+                for key in (var_time_coord_keys.get(name) or ())
+            }
+            if tkeys:
+                time_coords: dict[str, dict[str, Any]] = {}
+                for tkey in sorted(tkeys):
+                    tvar = ds.variables.get(tkey)
+                    if tvar is None:
+                        time_coords[tkey] = {"values": None, "attrs": {}, "kind": "missing"}
+                        continue
+                    tattrs = _nc_attrs(tvar)
+                    tdims = tuple(getattr(tvar, "dimensions", ()))
+                    if len(getattr(tvar, "shape", ())) == 1 and _has_numeric_dtype(tvar):
+                        budget.charge(tkey, tvar)
+                        time_coords[tkey] = {
+                            "values": _unmask_float64(tvar[:]),
+                            "attrs": tattrs,
+                            "kind": "numeric",
+                            "dims": tdims,
+                        }
+                    else:
+                        time_coords[tkey] = {
+                            "values": None,
+                            "attrs": tattrs,
+                            "kind": "non_numeric",
+                            "dims": tdims,
+                        }
+                data["time_coords"] = time_coords
+
+    if left_out:
+        data["_pre_left_out"] = left_out
+    if meta_vtype_derived:
+        has_3d_kept = any(spatial_ndim[name] == 3 for name in kept_vars)
+        if not has_3d_kept and attrs.get("vertical_coord_type", "sigma") != "sigma":
+            data["sigma"] = None
+            data["sigma_half"] = None
+            data["damping_profiles"] = None
+            if data.get("vertical_coord_type_derived"):
+                data["attrs"].pop("vertical_coord_type", None)
+    if presliced_time is not None:
+        data["_presliced_time"] = presliced_time
+    return data
+
+
+def _read_any(
+    path: Path,
+    *,
+    to_grib: bool = False,
+    time_index: int | None = None,
+):
+    if is_grib_path(path):
+        return read_grib(path)
+    return _read_netcdf_for_convert(path, to_grib=to_grib, time_index=time_index)
 
 
 def _has_leading_time_axis(name: str, arr: np.ndarray, data: Mapping[str, Any]) -> bool:
@@ -254,7 +487,8 @@ def _select_sigma_fields(
         )
 
     kept = {name: arr for name, arr in fields.items() if fits(name)}
-    left_out = [name for name in fields if name not in kept]
+    pre_left_out = list(data.get("_pre_left_out") or ())
+    left_out = [*pre_left_out, *(name for name in fields if name not in kept)]
     if fields and not kept:
         validate_level_types(names_3d)
         raise ValueError(f"No 2D variable or 3D variable on sigma levels found in {left_out}")
@@ -290,9 +524,10 @@ def _select_sigma_fields(
 
 def _prepare_conversion(data: Mapping[str, Any], to_grib: bool) -> dict[str, Any]:
     """Convert known fields to SI units and reject data that does not fit the output."""
-    fields, var_attrs = convert_fields_to_si(data["fields"], data.get("var_attrs"))
-    output = _select_sigma_fields(data, fields, var_attrs)
-    fields = output["fields"]
+    raw_var_attrs = data.get("var_attrs") or {}
+    output = _select_sigma_fields(data, data["fields"], raw_var_attrs)
+    fields, var_attrs = convert_fields_to_si(output["fields"], raw_var_attrs)
+    output = {**output, "fields": fields}
     if to_grib:
         # A GRIB2 parameter implies its quantity and units.
         for name in fields:
@@ -331,8 +566,9 @@ def _write_any(
         tuple(pname for pname, val in damping_profiles.items() if val is not None),
     )
     fields: Mapping[str, np.ndarray] = data["fields"]
+    presliced_time: Mapping[str, Any] | None = data.get("_presliced_time")
     time_bearing = {name for name, arr in fields.items() if _has_leading_time_axis(name, arr, data)}
-    if time_index is not None and not time_bearing:
+    if presliced_time is None and time_index is not None and not time_bearing:
         raise ValueError(
             f"--time-index={time_index} cannot be applied to non-trajectory input "
             "without a time dimension"
@@ -384,36 +620,44 @@ def _write_any(
             warnings.warn(msg, UserWarning, stacklevel=2)
             warned = True
         out_fields: Mapping[str, np.ndarray] = fields
-        if time_bearing and ntime is not None:
-            idx = -1 if time_index is None else time_index
-            resolved_idx = idx + ntime if idx < 0 else idx
+        warn_time_bearing = (
+            presliced_time["time_bearing"] if presliced_time is not None else time_bearing
+        )
+        warn_ntime = presliced_time["ntime"] if presliced_time is not None else ntime
+        if warn_time_bearing and warn_ntime is not None:
+            if presliced_time is not None:
+                resolved_idx = int(presliced_time["resolved_idx"])
+            else:
+                idx = -1 if time_index is None else time_index
+                resolved_idx = idx + warn_ntime if idx < 0 else idx
             raw_time, raw_time_attrs = _resolve_selected_time_coord(
-                data, time_bearing, allow_missing=True
+                data, warn_time_bearing, allow_missing=True
             )
             time_arr, _, _ = _normalize_cf_time_for_write(raw_time, raw_time_attrs)
             if time_index is None:
                 snap_desc = (
                     f"final snapshot (t={float(time_arr[resolved_idx]):g}s)"
-                    if time_arr is not None and len(time_arr) == ntime
+                    if time_arr is not None and len(time_arr) == warn_ntime
                     else f"final snapshot (index {resolved_idx})"
                 )
             else:
                 snap_desc = (
                     f"snapshot {time_index} (t={float(time_arr[resolved_idx]):g}s)"
-                    if time_arr is not None and len(time_arr) == ntime
+                    if time_arr is not None and len(time_arr) == warn_ntime
                     else f"snapshot {time_index}"
                 )
             warnings.warn(
-                f"GRIB2 output does not support multi-step trajectories ({ntime} time steps); "
+                f"GRIB2 output does not support multi-step trajectories ({warn_ntime} time steps); "
                 f"writing only the {snap_desc}. "
                 "Use NetCDF4 output to preserve the full trajectory and time coordinate.",
                 UserWarning,
                 stacklevel=2,
             )
-            out_fields = {
-                name: np.ascontiguousarray(arr[resolved_idx]) if name in time_bearing else arr
-                for name, arr in fields.items()
-            }
+            if presliced_time is None:
+                out_fields = {
+                    name: np.ascontiguousarray(arr[resolved_idx]) if name in time_bearing else arr
+                    for name, arr in fields.items()
+                }
         write_grib(path, out_fields, sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
         return warned
     nc_time_origin: str | None = None
@@ -1206,7 +1450,10 @@ def _run_command(args: argparse.Namespace) -> int:
 
     if args.cmd == "convert":
         to_grib = is_grib_path(args.output)
-        data = _prepare_conversion(_read_any(args.input), to_grib)
+        data = _prepare_conversion(
+            _read_any(args.input, to_grib=to_grib, time_index=args.time_index),
+            to_grib,
+        )
         dropped_attrs = (
             sorted(k for k in (data.get("attrs") or {}) if k not in {"Conventions", "source"})
             if not is_grib_path(args.input) and to_grib

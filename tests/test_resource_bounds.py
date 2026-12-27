@@ -2860,3 +2860,122 @@ with DryLBM(truncation=42, nlev=20, num_threads=4) as model:
     assert proc.returncode == 0, (
         f"Warm-budget alternation VmHWM test failed:\nstderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
     )
+
+
+def test_cli_convert_t63l20_multistep_under_default_512mib_cap(tmp_path: Path) -> None:
+    """openlbm convert --time-index and GRIB2 succeed on a 50-step T63L20 file (>512 MiB) at default cap."""
+    import warnings
+
+    nc4 = pytest.importorskip("netCDF4")
+    from openlbm.cli import main as cli_main
+
+    ntime = 50
+    with DryLBM(truncation=63, nlev=20, num_threads=1) as model:
+        nlev, nlat, nlon = model.nlev, model.nlat, model.nlon
+        sigma = model.sigma.copy()
+        lat = model.lat.copy()
+        lon = model.lon.copy()
+
+    # 50 steps * 5 3D fields * (20 * 96 * 192) * 8 bytes ≈ 737 MiB > 512 MiB default cap
+    traj_nc = tmp_path / "t63l20_50step.nc"
+    expected_vals = {"u": 1.5, "v": -2.5, "vor": 1.0e-5, "div": -2.0e-5, "T": 255.0}
+    expected_ps = 101325.0
+    plev = np.array([850.0, 500.0], dtype=np.float64)
+
+    with nc4.Dataset(str(traj_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", ntime)
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("plev", len(plev))
+        ds.createDimension("lat", nlat)
+        ds.createDimension("lon", nlon)
+        vt = ds.createVariable("time", "f8", ("time",))
+        vt.units = "seconds"
+        vt[:] = np.arange(ntime, dtype=np.float64) * 1800.0
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        vp = ds.createVariable("plev", "f8", ("plev",))
+        vp.units = "hPa"
+        vp.standard_name = "air_pressure"
+        vp[:] = plev
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        for name, val in expected_vals.items():
+            v = ds.createVariable(
+                name,
+                "f8",
+                ("time", "sigma", "lat", "lon"),
+                chunksizes=(1, nlev, nlat, nlon),
+                fill_value=False,
+            )
+            v[0] = np.full((nlev, nlat, nlon), val, dtype=np.float64)
+            v[-1] = np.full((nlev, nlat, nlon), val + 1.0, dtype=np.float64)
+        vps = ds.createVariable(
+            "ps",
+            "f8",
+            ("time", "lat", "lon"),
+            chunksizes=(1, nlat, nlon),
+            fill_value=False,
+        )
+        vps[0] = np.full((nlat, nlon), expected_ps, dtype=np.float64)
+        vps[-1] = np.full((nlat, nlon), expected_ps + 100.0, dtype=np.float64)
+        vdiag = ds.createVariable(
+            "diag_plev",
+            "f8",
+            ("time", "plev", "lat", "lon"),
+            chunksizes=(1, len(plev), nlat, nlon),
+            fill_value=False,
+        )
+        vdiag[0] = np.full((len(plev), nlat, nlon), 260.0, dtype=np.float64)
+
+    # Confirm the full dataset genuinely exceeds the default 512 MiB read cap
+    with pytest.raises(ValueError, match="max_bytes"):
+        read_netcdf(traj_nc)
+
+    # Single-snapshot NetCDF conversion succeeds under the default 512 MiB cap
+    snap_nc = tmp_path / "t63l20_snap0.nc"
+    with warnings.catch_warnings(record=True) as caught_nc:
+        warnings.simplefilter("always")
+        assert cli_main(["convert", str(traj_nc), str(snap_nc), "--time-index", "0"]) == 0
+    assert any(
+        "not on the sigma levels of the output: ['plev', 'diag_plev']" in str(w.message)
+        for w in caught_nc
+    )
+    snap = read_netcdf(snap_nc)
+    assert snap["time"] is None
+    assert set(snap["fields"]) == {*expected_vals, "ps"}
+    for name, val in expected_vals.items():
+        assert snap["fields"][name].shape == (nlev, nlat, nlon)
+        np.testing.assert_array_equal(
+            snap["fields"][name], np.full((nlev, nlat, nlon), val, dtype=np.float64)
+        )
+    np.testing.assert_array_equal(
+        snap["fields"]["ps"], np.full((nlat, nlon), expected_ps, dtype=np.float64)
+    )
+
+    # GRIB2 conversion also succeeds under the default 512 MiB cap
+    try:
+        import eccodes  # noqa: F401
+    except (ImportError, OSError):
+        return
+    snap_grib = tmp_path / "t63l20_final.grib2"
+    with warnings.catch_warnings(record=True) as caught_grib:
+        warnings.simplefilter("always")
+        assert cli_main(["convert", str(traj_nc), str(snap_grib)]) == 0
+    grib_msgs = [str(w.message) for w in caught_grib]
+    assert any(
+        "GRIB2 output does not support multi-step trajectories (50 time steps)" in m
+        for m in grib_msgs
+    )
+    loaded_grib = read_grib(snap_grib)
+    assert set(loaded_grib["fields"]) == {*expected_vals, "ps"}
+    np.testing.assert_allclose(
+        loaded_grib["fields"]["T"],
+        np.full((nlev, nlat, nlon), expected_vals["T"] + 1.0, dtype=np.float64),
+        rtol=1e-4,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        loaded_grib["fields"]["ps"],
+        np.full((nlat, nlon), expected_ps + 100.0, dtype=np.float64),
+        rtol=1e-4,
+        atol=1e-5,
+    )

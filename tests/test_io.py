@@ -7525,3 +7525,291 @@ def test_cli_convert_time_coord_consistency_and_ambiguity_rejection(tmp_io_dir: 
         v_ps[:] = ps_data
 
     assert cli_main(["convert", str(in_ambig), str(tmp_io_dir / "ambig_out.nc")]) != 0
+
+
+def test_read_netcdf_time_slices_validation_budgeting_and_contiguity(tmp_io_dir: Path) -> None:
+    """read_netcdf supports time_slices with validation, post-slice budgeting, and contiguous arrays."""
+    from openlbm.io import read_netcdf, write_netcdf
+
+    ntime, nlev, nlat, nlon = 6, 3, 8, 16
+    sigma = np.linspace(0.9, 0.1, nlev, dtype=np.float64)
+    lat = np.linspace(-70.0, 70.0, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon, dtype=np.float64)
+    times = np.arange(ntime, dtype=np.float64) * 3600.0
+    t_hist = np.arange(ntime * nlev * nlat * nlon, dtype=np.float64).reshape(
+        ntime, nlev, nlat, nlon
+    )
+    ps_hist = 100000.0 + np.arange(ntime * nlat * nlon, dtype=np.float64).reshape(ntime, nlat, nlon)
+    u_static = np.ones((nlev, nlat, nlon), dtype=np.float64)
+
+    nc_path = tmp_io_dir / "traj_time_slices.nc"
+    write_netcdf(
+        nc_path,
+        {"T": t_hist, "ps": ps_hist, "u": u_static},
+        sigma=sigma,
+        lat=lat,
+        lon=lon,
+        time=times,
+        var_dims={
+            "T": ("time", "sigma", "lat", "lon"),
+            "ps": ("time", "lat", "lon"),
+            "u": ("sigma", "lat", "lon"),
+        },
+    )
+
+    # Full read still works identically when time_slices is omitted
+    full = read_netcdf(nc_path)
+    assert full["fields"]["T"].shape == (ntime, nlev, nlat, nlon)
+    assert full["fields"]["ps"].shape == (ntime, nlat, nlon)
+
+    # Positive and negative time_slices return contiguous post-slice arrays budgeted at sliced size
+    exact_sliced_bytes = (nlev + nlat + nlon + ntime + t_hist[0].size + ps_hist[0].size) * 8
+    full_bytes = (nlev + nlat + nlon + ntime + t_hist.size + ps_hist.size + u_static.size) * 8
+    assert exact_sliced_bytes < full_bytes
+
+    sliced_pos = read_netcdf(
+        nc_path,
+        variables=("T", "ps"),
+        time_slices={"T": 2, "ps": 2},
+        max_bytes=exact_sliced_bytes,
+    )
+    assert sliced_pos["fields"]["T"].shape == (nlev, nlat, nlon)
+    assert sliced_pos["fields"]["ps"].shape == (nlat, nlon)
+    assert sliced_pos["fields"]["T"].flags["C_CONTIGUOUS"]
+    assert sliced_pos["fields"]["ps"].flags["C_CONTIGUOUS"]
+    np.testing.assert_array_equal(sliced_pos["fields"]["T"], t_hist[2])
+    np.testing.assert_array_equal(sliced_pos["fields"]["ps"], ps_hist[2])
+
+    sliced_neg = read_netcdf(
+        nc_path,
+        variables=("T", "ps"),
+        time_slices={"T": -1, "ps": -2},
+        max_bytes=exact_sliced_bytes,
+    )
+    np.testing.assert_array_equal(sliced_neg["fields"]["T"], t_hist[-1])
+    np.testing.assert_array_equal(sliced_neg["fields"]["ps"], ps_hist[-2])
+
+    with pytest.raises(ValueError, match="exceeds max_bytes"):
+        read_netcdf(
+            nc_path,
+            variables=("T", "ps"),
+            time_slices={"T": 0, "ps": 0},
+            max_bytes=exact_sliced_bytes - 1,
+        )
+
+    # Validation errors on malformed time_slices
+    with pytest.raises(TypeError, match="time_slices must be a mapping"):
+        read_netcdf(nc_path, time_slices=[("T", 0)])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="must be an integer"):
+        read_netcdf(nc_path, time_slices={"T": True})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="not selected"):
+        read_netcdf(nc_path, variables=("T",), time_slices={"ps": 0})
+    with pytest.raises(ValueError, match="missing leading time dimension"):
+        read_netcdf(nc_path, variables=("u",), time_slices={"u": 0})
+    with pytest.raises(ValueError, match="out of bounds"):
+        read_netcdf(nc_path, variables=("T",), time_slices={"T": ntime})
+
+
+def test_cli_convert_pushes_down_variables_and_time_slices(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """openlbm convert filters non-sigma vars and pushes down time_slices before reading/converting."""
+    import warnings
+
+    import netCDF4
+    from openlbm import cli as cli_mod
+    from openlbm.io import read_netcdf
+
+    ntime, nlev, nlat, nlon = 4, 2, 4, 8
+    sigma = np.array([0.8, 0.2], dtype=np.float64)
+    plev = np.array([850.0, 500.0, 200.0], dtype=np.float64)
+    lat = np.linspace(-60.0, 60.0, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon, dtype=np.float64)
+    times = np.array([0.0, 1800.0, 3600.0, 5400.0], dtype=np.float64)
+    t_degc = np.stack(
+        [
+            np.full((nlev, nlat, nlon), -10.0 + 2.0 * step, dtype=np.float64)
+            for step in range(ntime)
+        ],
+        axis=0,
+    )
+    ps_hpa = np.stack(
+        [np.full((nlat, nlon), 1000.0 + 1.5 * step, dtype=np.float64) for step in range(ntime)],
+        axis=0,
+    )
+    u_static = np.full((nlev, nlat, nlon), 5.0, dtype=np.float64)
+    diag_plev = np.full((ntime, len(plev), nlat, nlon), 15.0, dtype=np.float64)
+
+    in_nc = tmp_io_dir / "traj_with_non_sigma.nc"
+    with netCDF4.Dataset(str(in_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", ntime)
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("plev", len(plev))
+        ds.createDimension("lat", nlat)
+        ds.createDimension("lon", nlon)
+        vt = ds.createVariable("time", "f8", ("time",))
+        vt.units = "seconds"
+        vt[:] = times
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        vp = ds.createVariable("plev", "f8", ("plev",))
+        vp.units = "hPa"
+        vp.standard_name = "air_pressure"
+        vp[:] = plev
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+
+        v_t = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+        v_t.units = "degC"
+        v_t[:] = t_degc
+        v_ps = ds.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.units = "hPa"
+        v_ps[:] = ps_hpa
+        v_u = ds.createVariable("u", "f8", ("sigma", "lat", "lon"))
+        v_u.units = "m s-1"
+        v_u[:] = u_static
+        v_diag = ds.createVariable("diag_plev", "f8", ("time", "plev", "lat", "lon"))
+        v_diag.units = "degC"
+        v_diag[:] = diag_plev
+
+    read_calls: list[dict[str, object]] = []
+    conv_field_keys: list[set[str]] = []
+    orig_read_ds = cli_mod._read_netcdf_dataset
+    orig_conv = cli_mod.convert_fields_to_si
+
+    def _spy_read(ds, *, max_bytes=cli_mod.DEFAULT_MAX_IO_BYTES, variables=None, time_slices=None):
+        read_calls.append(
+            {
+                "variables": list(variables) if variables is not None else None,
+                "time_slices": dict(time_slices) if time_slices is not None else None,
+            }
+        )
+        return orig_read_ds(ds, max_bytes=max_bytes, variables=variables, time_slices=time_slices)
+
+    def _spy_conv(fields, var_attrs):
+        conv_field_keys.append(set(fields))
+        return orig_conv(fields, var_attrs)
+
+    monkeypatch.setattr(cli_mod, "_read_netcdf_dataset", _spy_read)
+    monkeypatch.setattr(cli_mod, "convert_fields_to_si", _spy_conv)
+
+    # 1. --time-index pushes variables (excluding non-sigma) and time_slices into _read_netcdf_dataset
+    out_nc = tmp_io_dir / "snap1.nc"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert cli_mod.main(["convert", str(in_nc), str(out_nc), "--time-index", "1"]) == 0
+    assert len(read_calls) == 1
+    assert read_calls[0]["variables"] == ["T", "ps", "u"]
+    assert read_calls[0]["time_slices"] == {"T": 1, "ps": 1}
+    assert conv_field_keys == [{"T", "ps", "u"}]
+    assert any(
+        "not on the sigma levels of the output: ['plev', 'diag_plev']" in str(w.message)
+        for w in caught
+    )
+    snap = read_netcdf(out_nc)
+    assert snap["time"] is None
+    assert set(snap["fields"]) == {"T", "ps", "u"}
+    np.testing.assert_array_equal(snap["fields"]["T"], t_degc[1] + 273.15)
+    np.testing.assert_array_equal(snap["fields"]["ps"], ps_hpa[1] * 100.0)
+    np.testing.assert_array_equal(snap["fields"]["u"], u_static)
+
+    # 2. Out-of-bounds --time-index fails from metadata before _read_netcdf_dataset is called
+    read_calls.clear()
+    with pytest.raises(ValueError, match="out of bounds"):
+        cli_mod.main(
+            ["--debug", "convert", str(in_nc), str(tmp_io_dir / "oob.nc"), "--time-index", "9"]
+        )
+    assert read_calls == []
+
+
+@pytest.mark.grib
+def test_cli_convert_grib2_pushes_down_variables_and_time_slices(
+    tmp_io_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """openlbm convert to GRIB2 pushes variables and final time_slices and preserves trajectory warning."""
+    import warnings
+
+    import netCDF4
+    from openlbm import cli as cli_mod
+    from openlbm.io import read_grib
+
+    pytest.importorskip("eccodes")
+
+    ntime, nlev, nlat, nlon = 3, 2, 4, 8
+    sigma = np.array([0.8, 0.2], dtype=np.float64)
+    plev = np.array([850.0, 500.0], dtype=np.float64)
+    lat = np.linspace(-60.0, 60.0, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon, dtype=np.float64)
+    times = np.array([0.0, 1800.0, 3600.0], dtype=np.float64)
+    t_vals = np.stack(
+        [
+            np.full((nlev, nlat, nlon), 250.0 + 3.0 * step, dtype=np.float64)
+            for step in range(ntime)
+        ],
+        axis=0,
+    )
+    ps_vals = np.stack(
+        [np.full((nlat, nlon), 101000.0 + 50.0 * step, dtype=np.float64) for step in range(ntime)],
+        axis=0,
+    )
+
+    in_nc = tmp_io_dir / "traj_grib_pushdown.nc"
+    with netCDF4.Dataset(str(in_nc), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", ntime)
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("plev", len(plev))
+        ds.createDimension("lat", nlat)
+        ds.createDimension("lon", nlon)
+        vt = ds.createVariable("time", "f8", ("time",))
+        vt.units = "seconds"
+        vt[:] = times
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        vp = ds.createVariable("plev", "f8", ("plev",))
+        vp.units = "hPa"
+        vp.standard_name = "air_pressure"
+        vp[:] = plev
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        v_t = ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))
+        v_t.units = "K"
+        v_t[:] = t_vals
+        v_ps = ds.createVariable("ps", "f8", ("time", "lat", "lon"))
+        v_ps.units = "Pa"
+        v_ps[:] = ps_vals
+        v_diag = ds.createVariable("diag_plev", "f8", ("time", "plev", "lat", "lon"))
+        v_diag.units = "K"
+        v_diag[:] = 260.0
+
+    read_calls: list[dict[str, object]] = []
+    orig_read_ds = cli_mod._read_netcdf_dataset
+
+    def _spy_read(ds, *, max_bytes=cli_mod.DEFAULT_MAX_IO_BYTES, variables=None, time_slices=None):
+        read_calls.append(
+            {
+                "variables": list(variables) if variables is not None else None,
+                "time_slices": dict(time_slices) if time_slices is not None else None,
+            }
+        )
+        return orig_read_ds(ds, max_bytes=max_bytes, variables=variables, time_slices=time_slices)
+
+    monkeypatch.setattr(cli_mod, "_read_netcdf_dataset", _spy_read)
+
+    out_grib = tmp_io_dir / "traj_grib_pushdown.grib2"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert cli_mod.main(["convert", str(in_nc), str(out_grib)]) == 0
+
+    assert len(read_calls) == 1
+    assert read_calls[0]["variables"] == ["T", "ps"]
+    assert read_calls[0]["time_slices"] == {"T": ntime - 1, "ps": ntime - 1}
+    messages = [str(w.message) for w in caught]
+    assert any(
+        "not on the sigma levels of the output: ['plev', 'diag_plev']" in m for m in messages
+    )
+    assert any(
+        "GRIB2 output does not support multi-step trajectories (3 time steps)" in m
+        and "final snapshot (t=3600s)" in m
+        for m in messages
+    )
+    loaded = read_grib(out_grib)
+    np.testing.assert_allclose(loaded["fields"]["T"], t_vals[-1], rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(loaded["fields"]["ps"], ps_vals[-1], rtol=1e-4, atol=1e-5)
