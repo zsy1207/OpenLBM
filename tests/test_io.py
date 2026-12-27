@@ -7525,3 +7525,127 @@ def test_cli_convert_time_coord_consistency_and_ambiguity_rejection(tmp_io_dir: 
         v_ps[:] = ps_data
 
     assert cli_main(["convert", str(in_ambig), str(tmp_io_dir / "ambig_out.nc")]) != 0
+
+
+def test_read_netcdf_time_slices_validation_budgeting_and_contiguity(tmp_io_dir: Path) -> None:
+    """read_netcdf supports time_slices with validation, post-slice budgeting, and contiguous arrays."""
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    ntime, nlev, nlat, nlon = 5, 3, 4, 8
+    sigma = np.linspace(0.9, 0.2, nlev, dtype=np.float64)
+    lat = np.linspace(-60.0, 60.0, nlat, dtype=np.float64)
+    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon, dtype=np.float64)
+    times = np.arange(ntime, dtype=np.float64) * 3600.0
+    t_4d = np.arange(ntime * nlev * nlat * nlon, dtype=np.float64).reshape(ntime, nlev, nlat, nlon)
+    ps_3d = 101000.0 + np.arange(ntime * nlat * nlon, dtype=np.float64).reshape(ntime, nlat, nlon)
+    u_static = np.full((nlev, nlat, nlon), 12.0, dtype=np.float64)
+
+    nc_path = tmp_io_dir / "traj_time_slices.nc"
+    with netCDF4.Dataset(str(nc_path), "w", format="NETCDF4") as ds:
+        ds.createDimension("time", ntime)
+        ds.createDimension("sigma", nlev)
+        ds.createDimension("lat", nlat)
+        ds.createDimension("lon", nlon)
+        vt = ds.createVariable("time", "f8", ("time",))
+        vt.units = "seconds since 2000-01-01 00:00:00"
+        vt[:] = times
+        ds.createVariable("sigma", "f8", ("sigma",))[:] = sigma
+        ds.createVariable("lat", "f8", ("lat",))[:] = lat
+        ds.createVariable("lon", "f8", ("lon",))[:] = lon
+        ds.createVariable("T", "f8", ("time", "sigma", "lat", "lon"))[:] = t_4d
+        ds.createVariable("ps", "f8", ("time", "lat", "lon"))[:] = ps_3d
+        ds.createVariable("u", "f8", ("sigma", "lat", "lon"))[:] = u_static
+
+    # Backward compatibility when time_slices is omitted
+    full = read_netcdf(nc_path)
+    assert full["fields"]["T"].shape == (ntime, nlev, nlat, nlon)
+    assert full["fields"]["ps"].shape == (ntime, nlat, nlon)
+    assert full["fields"]["u"].shape == (nlev, nlat, nlon)
+
+    # Positive and negative indices with variables allow-list
+    sliced = read_netcdf(
+        nc_path,
+        variables=("T", "ps", "u"),
+        time_slices={"T": 2, "ps": -1},
+    )
+    assert set(sliced["fields"]) == {"T", "ps", "u"}
+    assert sliced["fields"]["T"].flags["C_CONTIGUOUS"]
+    assert sliced["fields"]["ps"].flags["C_CONTIGUOUS"]
+    assert sliced["var_dims"]["T"] == ("sigma", "lat", "lon")
+    assert sliced["var_dims"]["ps"] == ("lat", "lon")
+    np.testing.assert_array_equal(sliced["fields"]["T"], t_4d[2])
+    np.testing.assert_array_equal(sliced["fields"]["ps"], ps_3d[-1])
+    np.testing.assert_array_equal(sliced["fields"]["u"], u_static)
+
+    # Post-slice byte budgeting: budget fits a single slice of T+ps but not the full 5-step file
+    slice_bytes = (nlev + nlat + nlon + ntime + t_4d[0].size + ps_3d[0].size) * 8
+    full_bytes = (nlev + nlat + nlon + ntime + t_4d.size + ps_3d.size) * 8
+    assert slice_bytes < full_bytes
+    budgeted = read_netcdf(
+        nc_path,
+        variables=("T", "ps"),
+        time_slices={"T": 0, "ps": 0},
+        max_bytes=slice_bytes,
+    )
+    np.testing.assert_array_equal(budgeted["fields"]["T"], t_4d[0])
+    np.testing.assert_array_equal(budgeted["fields"]["ps"], ps_3d[0])
+    with pytest.raises(ValueError, match="max_bytes"):
+        read_netcdf(nc_path, variables=("T", "ps"), max_bytes=slice_bytes)
+
+    # Validation errors on malformed time_slices
+    with pytest.raises(TypeError, match="time_slices must be a mapping"):
+        read_netcdf(nc_path, time_slices=[("T", 0)])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="must be an integer"):
+        read_netcdf(nc_path, variables=("T",), time_slices={"T": True})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="not selected"):
+        read_netcdf(nc_path, variables=("T",), time_slices={"ps": 0})
+    with pytest.raises(ValueError, match="missing leading time dimension"):
+        read_netcdf(nc_path, variables=("u",), time_slices={"u": 0})
+    with pytest.raises(ValueError, match="out of bounds"):
+        read_netcdf(nc_path, variables=("T",), time_slices={"T": ntime})
+    with pytest.raises(ValueError, match="out of bounds"):
+        read_netcdf(nc_path, variables=("T",), time_slices={"T": -ntime - 1})
+
+
+def test_cli_prepare_conversion_filters_non_sigma_before_unit_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_prepare_conversion drops non-sigma fields before convert_fields_to_si runs."""
+    import openlbm.cli as cli_mod
+
+    sigma = np.array([0.8, 0.2], dtype=np.float64)
+    seen_in_si: list[list[str]] = []
+    orig_convert = cli_mod.convert_fields_to_si
+
+    def _spy_convert(fields, var_attrs):
+        seen_in_si.append(sorted(fields))
+        return orig_convert(fields, var_attrs)
+
+    monkeypatch.setattr(cli_mod, "convert_fields_to_si", _spy_convert)
+
+    data = {
+        "fields": {
+            "T": np.full((2, 2, 4), 20.0, dtype=np.float64),
+            "t_plev": np.full((3, 2, 4), 10.0, dtype=np.float64),
+        },
+        "var_attrs": {
+            "T": {"units": "degC", "standard_name": "air_temperature"},
+            "t_plev": {"units": "degC", "standard_name": "soil_temperature"},
+        },
+        "var_dims": {
+            "T": ("sigma", "lat", "lon"),
+            "t_plev": ("plev", "lat", "lon"),
+        },
+        "var_vertical_coord_types": {"t_plev": "isobaric"},
+        "sigma": sigma,
+        "lat": np.array([-30.0, 30.0], dtype=np.float64),
+        "lon": np.array([0.0, 90.0, 180.0, 270.0], dtype=np.float64),
+        "attrs": {},
+    }
+
+    with pytest.warns(UserWarning, match=r"\['t_plev'\]"):
+        out = cli_mod._prepare_conversion(data, to_grib=False)
+
+    assert seen_in_si == [["T"]]
+    assert list(out["fields"]) == ["T"]
+    np.testing.assert_allclose(out["fields"]["T"], 293.15)

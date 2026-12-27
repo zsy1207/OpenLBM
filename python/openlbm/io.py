@@ -4278,6 +4278,7 @@ def read_netcdf(
     *,
     max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
     variables: Collection[str] | None = None,
+    time_slices: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Read dry-LBM fields and coordinates from a NetCDF4 file.
 
@@ -4299,11 +4300,22 @@ def read_netcdf(
         (``sigma_half`` and persisted damping profiles), and the requested data
         variables (plus any alternate 1D vertical coordinate referenced by a
         selected 3D variable) are validated, budgeted, and materialized.
+    time_slices : Mapping[str, int] or None, default None
+        Optional mapping from selected data-variable name to an integer index
+        along its leading time dimension. When provided, each mapped variable
+        is validated, budgeted at its post-slice shape, and read as a single
+        contiguous time slice.
     """
     limit_bytes = _validate_max_bytes(max_bytes)
     selected_vars = _normalize_variable_allowlist(variables)
+    raw_time_slices = _normalize_time_slices(time_slices)
     with _open_netcdf_dataset(path) as ds:
-        return _read_netcdf_dataset(ds, max_bytes=limit_bytes, variables=selected_vars)
+        return _read_netcdf_dataset(
+            ds,
+            max_bytes=limit_bytes,
+            variables=selected_vars,
+            time_slices=raw_time_slices,
+        )
 
 
 def to_xarray(
