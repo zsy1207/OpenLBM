@@ -437,11 +437,15 @@ int main() {
                                  static_cast<std::size_t>(lgmres_aug_depth(
                                      std::min(100, b_r100.m_mem_cap + 1)))) > kMaxKrylovBytes);
 
-        // Small restart (< 10) has k_aug == 0 and incurs zero augmentation reservation overhead
+        // Small restart (< 10) has k_aug == 0 and incurs zero augmentation reservation overhead.
+        // Flexible FP64 at N >= kArnoldiBlockMinN also budgets 7 aligned FP64 block scratch
+        // vectors and expanded 4-vector partial_ workspace, capping m_mem_cap at 50 (<= 640 MiB).
         const GmresBudget b_r5 = compute_gmres_budget(kT127L20N, /*restart=*/5, true);
         CHECK(b_r5.k_aug == 0);
-        CHECK(b_r5.m_mem_cap == 55);
+        CHECK(b_r5.m_mem_cap == 50);
         CHECK(gmres_krylov_bytes(kT127L20N, static_cast<std::size_t>(b_r5.m_mem_cap), true, 0) <=
+              kMaxKrylovBytes);
+        CHECK(gmres_krylov_bytes(kT127L20N, static_cast<std::size_t>(b_r5.m_mem_cap) + 1, true, 0) >
               kMaxKrylovBytes);
 
         // Boundary transition at m_init = 10 where k_aug jumps from 0 to 2:
@@ -1328,6 +1332,124 @@ int main() {
         const GmresBudget lm_overflow =
             compute_gmres_lowmem_budget(std::numeric_limits<std::size_t>::max(), 30, true);
         CHECK(lm_overflow.m_mem_cap == 1 && lm_overflow.k_aug == 0);
+    }
+
+    // 10. Blocked s-step FP64 (s=4) memory budget enforcement for flexible N >= kArnoldiBlockMinN.
+    {
+        using openlbm::detail::alloc_aligned_doubles;
+        using openlbm::detail::compute_gmres_budget;
+        using openlbm::detail::FloatSlabBasis;
+        using openlbm::detail::gmres_krylov_bytes;
+        using openlbm::detail::GmresBudget;
+        using openlbm::detail::kArnoldiBlockMinN;
+        using openlbm::detail::kArnoldiBlockSize;
+        using openlbm::detail::kBasisTileSize;
+        using openlbm::detail::kMaxKrylovBytes;
+        using openlbm::detail::lgmres_aug_depth;
+
+        // Representative large grids (T42L20, T63L20, T85L20) stay strictly within kMaxKrylovBytes.
+        const std::size_t large_grids[] = {110948, 249856, 451156};
+        for (const std::size_t n : large_grids) {
+            const GmresBudget b = compute_gmres_budget(n, /*restart=*/60, true);
+            CHECK(b.m_mem_cap >= 1);
+            CHECK(gmres_krylov_bytes(n, static_cast<std::size_t>(b.m_mem_cap), true,
+                                     static_cast<std::size_t>(b.k_aug)) <= kMaxKrylovBytes);
+            CHECK(gmres_krylov_bytes(n, static_cast<std::size_t>(b.m_mem_cap) + 1, true,
+                                     static_cast<std::size_t>(lgmres_aug_depth(
+                                         std::min(60, b.m_mem_cap + 1)))) > kMaxKrylovBytes);
+        }
+
+        // Below kArnoldiBlockMinN, blocked FP64 scratch is not allocated, so bytes jump at
+        // threshold.
+        const std::size_t b_below = gmres_krylov_bytes(kArnoldiBlockMinN - 1, 20, true, 0);
+        const std::size_t b_at = gmres_krylov_bytes(kArnoldiBlockMinN, 20, true, 0);
+        CHECK(b_at > b_below + (2 * kArnoldiBlockSize - 1) * kArnoldiBlockMinN * sizeof(double));
+
+        // Multi-cycle allocation accounting at N = kArnoldiBlockMinN (exact blocked FP64
+        // threshold).
+        constexpr std::size_t kBlkN = kArnoldiBlockMinN;
+        constexpr std::size_t kBlkBudgetBytes = 8ULL << 20; // 8 MiB
+        constexpr int kBlkRestart = 15;
+        const GmresBudget b_blk = compute_gmres_budget(kBlkN, kBlkRestart, true, kBlkBudgetBytes);
+        CHECK(b_blk.m_mem_cap >= kBlkRestart);
+        CHECK(b_blk.k_aug == 3);
+        const std::size_t predicted =
+            gmres_krylov_bytes(kBlkN, static_cast<std::size_t>(b_blk.m_mem_cap), true,
+                               static_cast<std::size_t>(b_blk.k_aug));
+        CHECK(predicted <= kBlkBudgetBytes);
+
+        {
+            ScopedTracker scope;
+            const int m_cap = b_blk.m_mem_cap;
+            const int m_init = std::min(kBlkRestart, m_cap);
+            SlabBasis V(kBlkN, m_init, m_cap);
+            FloatSlabBasis Z(kBlkN, m_init, m_cap);
+            std::vector<decltype(alloc_aligned_doubles(0))> blk_vecs;
+            for (int p = 0; p < 2 * kArnoldiBlockSize - 1; ++p) {
+                blk_vecs.push_back(alloc_aligned_doubles(kBlkN));
+            }
+            std::vector<std::vector<double>> Z_aug, W_aug, H, gram;
+            std::vector<double> partial, corr, block_C;
+            const std::size_t nblk = (kBlkN + kBasisTileSize - 1) / kBasisTileSize;
+            std::vector<double> tile_sq0(static_cast<std::size_t>(kArnoldiBlockSize) * nblk, 0.0);
+            std::vector<double> tile_sq(static_cast<std::size_t>(kArnoldiBlockSize) * nblk, 0.0);
+            std::vector<double> tile_dot(nblk, 0.0);
+            int n_aug = 0;
+
+            for (int cycle = 0; cycle < b_blk.k_aug + 2; ++cycle) {
+                H.clear();
+                const int m_arnoldi = std::max(1, m_cap - n_aug);
+                for (int j = 0; j < m_cap; ++j) {
+                    (void)V.ensure_col(j);
+                    if (j < m_arnoldi) {
+                        (void)Z.ensure_col(j);
+                    }
+                    H.emplace_back(static_cast<std::size_t>(j) + 2, 0.0);
+                    const std::size_t ncols = static_cast<std::size_t>(j) + 1;
+                    if (gram.size() < ncols) gram.resize(ncols);
+                    gram[static_cast<std::size_t>(j)].resize(static_cast<std::size_t>(j));
+                    const std::size_t entries = static_cast<std::size_t>(kArnoldiBlockSize) * ncols;
+                    if (partial.size() < entries * nblk) {
+                        partial.resize(std::max<std::size_t>(256, 2 * entries) * nblk);
+                    }
+                    corr.assign(entries, 0.0);
+                    block_C.assign(entries, 0.0);
+                }
+                if (b_blk.k_aug > 0) {
+                    if (n_aug == b_blk.k_aug) {
+                        std::rotate(Z_aug.begin(), Z_aug.begin() + 1, Z_aug.end());
+                        std::rotate(W_aug.begin(), W_aug.begin() + 1, W_aug.end());
+                        --n_aug;
+                    }
+                    if (static_cast<int>(Z_aug.size()) <= n_aug) {
+                        Z_aug.emplace_back(kBlkN, 0.0);
+                        W_aug.emplace_back(kBlkN, 0.0);
+                    }
+                    ++n_aug;
+                }
+
+                std::size_t h_elems = 0;
+                for (const auto& col : H)
+                    h_elems += col.size();
+                std::size_t gram_elems = 0;
+                for (const auto& row : gram)
+                    gram_elems += row.size();
+                std::size_t aug_elems = 0;
+                for (const auto& v : Z_aug)
+                    aug_elems += v.size();
+                for (const auto& v : W_aug)
+                    aug_elems += v.size();
+
+                const std::size_t retained_bytes =
+                    g_tracker.live_aligned_bytes +
+                    (h_elems + gram_elems + partial.size() + corr.size() + block_C.size() +
+                     tile_sq0.size() + tile_sq.size() + tile_dot.size() + aug_elems) *
+                        sizeof(double);
+                CHECK(retained_bytes <= predicted);
+                CHECK(retained_bytes <= kBlkBudgetBytes);
+            }
+        }
+        CHECK(g_tracker.live_aligned_bytes == 0);
     }
 
     if (g_failures > 0) {
