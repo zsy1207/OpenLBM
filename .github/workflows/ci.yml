@@ -424,6 +424,8 @@ jobs:
           name: wheels-${{ matrix.os }}
           path: wheelhouse/*.whl
           if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
       - name: Report and stop sccache server (Windows)
         if: runner.os == 'Windows' && always()
