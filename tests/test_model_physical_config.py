@@ -228,7 +228,8 @@ def test_custom_constants_export_warning_and_explicit_reimport(fmt, tmp_path):
         probe = np.zeros(m.state_size)
         probe[1] = 1e-5
         expected = m.apply_operator(probe)
-        with pytest.warns(UserWarning, match="does not persist custom physical_constants"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
             if fmt == "netcdf":
                 source = m.to_netcdf(tmp_path / "model.nc")
                 load = DryLBM.from_netcdf
@@ -240,32 +241,35 @@ def test_custom_constants_export_warning_and_explicit_reimport(fmt, tmp_path):
 
             with Dataset(source) as f:
                 assert not _FIELDS.intersection(f.ncattrs())
+                for key, expected_val in _EXPLICIT.items():
+                    assert float(f.getncattr(f"physical_constants_{key}")) == expected_val
         else:
             assert not _FIELDS.intersection(source.attrs)
-        with (
-            load(source, num_threads=1, warn_subtruncation=False) as defaults,
-            load(
-                source, num_threads=1, warn_subtruncation=False, physical_constants=_EXPLICIT
-            ) as same,
-        ):
-            assert any(defaults.get_physical_config()[k] != _EXPLICIT[k] for k in _FIELDS)
-            assert not np.array_equal(defaults.apply_operator(probe), expected)
-            assert same.get_physical_config() == m.get_physical_config()
+            for key, expected_val in _EXPLICIT.items():
+                assert float(source.attrs[f"physical_constants_{key}"]) == expected_val
+        with load(source, num_threads=1, warn_subtruncation=False) as restored:
+            assert restored.get_physical_config() == m.get_physical_config()
             for key, value in m.get_basic_state().items():
-                np.testing.assert_array_equal(same.get_basic_state()[key], value)
-            np.testing.assert_array_equal(same.apply_operator(probe), expected)
+                np.testing.assert_array_equal(restored.get_basic_state()[key], value)
+            np.testing.assert_array_equal(restored.apply_operator(probe), expected)
 
 
 def test_default_and_explicit_native_defaults_export_without_constant_warning(tmp_path):
+    from netCDF4 import Dataset
+
+    prefixed_fields = {f"physical_constants_{k}" for k in _FIELDS}
     with DryLBM(truncation=3, nlev=2, num_threads=1) as default:
         constants = {k: default.get_physical_config()[k] for k in _FIELDS}
     for explicit in (None, constants):
         with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=explicit) as model:
             with warnings.catch_warnings(record=True) as records:
                 warnings.simplefilter("always", UserWarning)
-                model.to_xarray()
-                model.to_netcdf(tmp_path / "default.nc")
+                ds = model.to_xarray()
+                nc_path = model.to_netcdf(tmp_path / "default.nc")
             assert not any("physical_constants" in str(w.message) for w in records)
+            assert not prefixed_fields.intersection(ds.attrs)
+            with Dataset(nc_path) as f:
+                assert not prefixed_fields.intersection(f.ncattrs())
 
 
 def test_grib_constant_warning_even_for_legacy_compatible_grid(tmp_path):
@@ -282,26 +286,160 @@ def test_grib_constant_warning_even_for_legacy_compatible_grid(tmp_path):
             UserWarning, match="GRIB2 output does not store custom physical_constants"
         ) as rec:
             model.to_grib(tmp_path / "custom.grib2")
-        assert "NetCDF4/xarray also do not persist custom physical_constants" in str(rec[0].message)
-        assert "lossless model configuration" not in str(rec[0].message)
+        msg = str(rec[0].message)
+        assert "NetCDF4/xarray also do not persist custom physical_constants" not in msg
+        assert "to_netcdf()/to_xarray()" in msg
+        assert "lossless model configuration" in msg
 
 
 def test_custom_constants_warning_as_error_prevents_export_mutation(tmp_path):
-    path = tmp_path / "existing.nc"
-    sentinel = b"protected previous output"
-    path.write_bytes(sentinel)
+    path = tmp_path / "custom.nc"
     with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=_EXPLICIT) as model:
         before = model.get_basic_state()
         rev = model.basic_state_revision
         cfg = model.get_physical_config()
         with warnings.catch_warnings():
             warnings.simplefilter("error", UserWarning)
-            with pytest.raises(UserWarning, match="does not persist custom physical_constants"):
-                model.to_netcdf(path)
-            with pytest.raises(UserWarning, match="does not persist custom physical_constants"):
-                model.to_xarray()
-        assert path.read_bytes() == sentinel
+            written = model.to_netcdf(path)
+            ds = model.to_xarray()
+        assert written == path and path.exists()
         assert model.basic_state_revision == rev
         assert model.get_physical_config() == cfg
         for key, value in before.items():
             np.testing.assert_array_equal(model.get_basic_state()[key], value)
+        with (
+            DryLBM.from_netcdf(path, num_threads=1) as from_nc,
+            DryLBM.from_xarray(ds, num_threads=1) as from_xr,
+        ):
+            assert from_nc.get_physical_config() == cfg
+            assert from_xr.get_physical_config() == cfg
+
+
+@pytest.mark.parametrize("fmt", ["netcdf", "xarray"])
+def test_persisted_physical_constants_caller_override_precedence(fmt, tmp_path):
+    override = {
+        "radius": 3389500.0,
+        "omega": 7.0882e-5,
+        "gravity": 3.72076,
+        "r_gas": 191.0,
+        "cp": 735.0,
+        "p_ref": 610.0,
+    }
+    with DryLBM(truncation=3, nlev=2, num_threads=1) as earth_default:
+        earth_constants = {k: earth_default.get_physical_config()[k] for k in _FIELDS}
+
+    with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=_EXPLICIT) as m:
+        if fmt == "netcdf":
+            source = m.to_netcdf(tmp_path / "override.nc")
+            load = DryLBM.from_netcdf
+        else:
+            source = m.to_xarray()
+            load = DryLBM.from_xarray
+
+    with (
+        load(source, num_threads=1, physical_constants=override) as overridden,
+        load(source, num_threads=1, physical_constants=None) as explicit_none,
+    ):
+        assert {k: overridden.get_physical_config()[k] for k in _FIELDS} == override
+        assert {k: explicit_none.get_physical_config()[k] for k in _FIELDS} == earth_constants
+
+
+@pytest.mark.parametrize("fmt", ["netcdf", "xarray"])
+@pytest.mark.parametrize("omega", [0.0, -7.3e-5])
+def test_persisted_physical_constants_non_rotating_and_retrograde_omega(fmt, omega, tmp_path):
+    constants = {**_EXPLICIT, "omega": omega}
+    with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=constants) as m:
+        m.set_basic_state(**m.get_basic_state(), warn_subtruncation=False)
+        probe = np.zeros(m.state_size)
+        probe[2] = 1e-6
+        expected = m.apply_operator(probe)
+        if fmt == "netcdf":
+            source = m.to_netcdf(tmp_path / f"omega_{omega}.nc")
+            load = DryLBM.from_netcdf
+        else:
+            source = m.to_xarray()
+            load = DryLBM.from_xarray
+        with load(source, num_threads=1) as restored:
+            assert restored.get_physical_config() == m.get_physical_config()
+            assert restored.get_physical_config()["omega"] == omega
+            np.testing.assert_array_equal(restored.apply_operator(probe), expected)
+
+
+@pytest.mark.parametrize("fmt", ["netcdf", "xarray"])
+def test_persisted_physical_constants_partial_attrs_rejected_unless_overridden(fmt, tmp_path):
+    from netCDF4 import Dataset
+
+    with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=_EXPLICIT) as m:
+        if fmt == "netcdf":
+            source = m.to_netcdf(tmp_path / "partial.nc")
+            with Dataset(source, "a") as f:
+                f.delncattr("physical_constants_p_ref")
+            load = DryLBM.from_netcdf
+        else:
+            source = m.to_xarray()
+            del source.attrs["physical_constants_p_ref"]
+            load = DryLBM.from_xarray
+
+    with pytest.raises(ValueError, match="Incomplete persisted physical_constants"):
+        load(source, num_threads=1)
+
+    with load(source, num_threads=1, physical_constants=_EXPLICIT) as overridden:
+        assert {k: overridden.get_physical_config()[k] for k in _FIELDS} == _EXPLICIT
+
+
+@pytest.mark.parametrize("fmt", ["netcdf", "xarray"])
+@pytest.mark.parametrize(
+    ("bad_field", "bad_value"),
+    [
+        ("radius", 0.0),
+        ("gravity", -1.0),
+        ("cp", float("nan")),
+        ("omega", float("inf")),
+        ("r_gas", "287.5"),
+    ],
+)
+def test_persisted_physical_constants_invalid_attrs_rejected_unless_overridden(
+    fmt, bad_field, bad_value, tmp_path
+):
+    from netCDF4 import Dataset
+
+    with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=_EXPLICIT) as m:
+        if fmt == "netcdf":
+            source = m.to_netcdf(tmp_path / f"invalid_{bad_field}.nc")
+            with Dataset(source, "a") as f:
+                f.setncattr(f"physical_constants_{bad_field}", bad_value)
+            load = DryLBM.from_netcdf
+        else:
+            source = m.to_xarray()
+            source.attrs[f"physical_constants_{bad_field}"] = bad_value
+            load = DryLBM.from_xarray
+
+    with pytest.raises(ValueError):
+        load(source, num_threads=1)
+
+    with load(source, num_threads=1, physical_constants=_EXPLICIT) as overridden:
+        assert {k: overridden.get_physical_config()[k] for k in _FIELDS} == _EXPLICIT
+
+
+def test_persisted_physical_constants_bool_attr_rejected_in_xarray():
+    with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=_EXPLICIT) as m:
+        ds = m.to_xarray()
+    ds.attrs["physical_constants_p_ref"] = True
+    with pytest.raises(ValueError, match="not bool"):
+        DryLBM.from_xarray(ds, num_threads=1)
+    with DryLBM.from_xarray(ds, num_threads=1, physical_constants=_EXPLICIT) as overridden:
+        assert {k: overridden.get_physical_config()[k] for k in _FIELDS} == _EXPLICIT
+
+
+@pytest.mark.parametrize("fmt", ["netcdf", "xarray"])
+def test_legacy_earth_file_without_physical_constants_attrs_loads_defaults(fmt, tmp_path):
+    with DryLBM(truncation=3, nlev=2, num_threads=1) as earth:
+        expected_cfg = earth.get_physical_config()
+        if fmt == "netcdf":
+            source = earth.to_netcdf(tmp_path / "earth.nc")
+            load = DryLBM.from_netcdf
+        else:
+            source = earth.to_xarray()
+            load = DryLBM.from_xarray
+    with load(source, num_threads=1) as restored:
+        assert restored.get_physical_config() == expected_cfg
