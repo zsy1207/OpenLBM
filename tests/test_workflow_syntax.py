@@ -215,16 +215,30 @@ def test_agents_and_makefile_ci_parity():
     pytest_step = next(
         s for s in ci_doc["jobs"]["build-and-test"]["steps"] if s.get("name") == "Run test suite"
     )
-    ctest_step = next(
+    cpp_steps = ci_doc["jobs"]["cpp-tests"]["steps"]
+    cpp_linux_build_step = next(
         s
-        for s in ci_doc["jobs"]["cpp-tests"]["steps"]
-        if s.get("name") == "Run C++ unit and API tests with CTest"
+        for s in cpp_steps
+        if s.get("name") == "Configure and build C++ libraries and tests with CMake (Linux)"
+    )
+    cpp_windows_build_step = next(
+        s
+        for s in cpp_steps
+        if s.get("name") == "Configure and build C++ libraries and tests with CMake (Windows)"
+    )
+    ctest_step = next(
+        s for s in cpp_steps if s.get("name") == "Run C++ unit and API tests with CTest"
     )
 
     pytest_warning_flag = "-W error::pytest.PytestUnknownMarkWarning"
     assert pytest_step["env"]["OPENLBM_REQUIRE_ECCODES"] == "1"
     assert pytest_warning_flag in pytest_step["run"]
-    assert "ctest --test-dir build -C Release --output-on-failure" in ctest_step["run"]
+    assert "-DBUILD_TESTING=ON" in cpp_linux_build_step["run"]
+    assert "-DBUILD_TESTING=ON" in cpp_windows_build_step["run"]
+    assert (
+        "ctest --test-dir build -C Release --output-on-failure --no-tests=error"
+        in ctest_step["run"]
+    )
 
     assert "cpp-tests" in agents_md
     assert "-DBUILD_TESTING=ON" in agents_md
