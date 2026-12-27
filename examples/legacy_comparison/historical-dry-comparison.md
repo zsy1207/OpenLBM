@@ -1,10 +1,13 @@
 # Explicit historical dry TINTGR comparison
 
-**No actual old dry result is published by this driver.** It provides a
-reproducible execution entry point for the two fixed heating-only classic dry
-T21L20 and T42L20 cases, once genuine old runs and independent review exist.
-The synthetic tests cover new-model mechanics and rejection controls only.
-They do not represent old-model executions or accuracy measurements.
+This public driver provides a reproducible Slurm-reference execution entry
+point for two fixed heating-only classic dry T21L20/T42L20 cases, using genuine
+old runs and independent review. A separate [actual measured snapshot](measured-historical-dry-e0355b10.md)
+reports the historical dry TINTGR comparisons performed in private cloud
+compute. That study does not release the restricted reference archive or
+supply actual Slurm accounting. The public driver still requires its own
+registered Slurm evidence as described below. Synthetic tests exercise
+new-model mechanics and rejection controls only; they are not old model runs.
 
 This procedure is separate from the established modern SB/IMEX comparison
 in [README.md](README.md), which remains unchanged. In particular the original

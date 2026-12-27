@@ -3,7 +3,7 @@
 For the separate, explicitly opt-in historical dry TINTGR API comparison, see
 [historical dry comparison](historical-dry-comparison.md). It requires actual
 independently reviewed old dry runs and does not modify the modern SB/IMEX
-comparison described here.
+comparison described here. A separate [measured historical dry TINTGR snapshot](measured-historical-dry-e0355b10.md) reports two actual privately executed cases; it is not a public replay archive or evidence for the modern SB/IMEX method.
 
 This is **an experiment template**, not a downloadable historical dataset, a legacy-model implementation, or a guarantee that OpenLBM and older LBM equations are identical. The separate old Fortran program and datasets are not provided or relicensed by OpenLBM's MIT license. Obtain the inputs, historical daily response files, SYSIN and checksum ledger lawfully, review the actual physical setup, and keep filled manifests/field outputs private unless their rights permit sharing. Do not paste credentials into a manifest.
 
@@ -21,9 +21,12 @@ The prescribed physical constants, explicit damping profiles, extra altitude-dep
 The earlier heating-only historical runs had nonzero basic-state water vapour.
 They are **excluded from all dry-only comparisons**; the old checksum ledger
 and recorded CI/source acceptance are immutable historical provenance, not an
-approved contemporary reference. No replacement dry-reference result is
-claimed yet. The current registration schema refuses old manifests, old
-exact-reference ledgers, and missing or nonzero zero-water evidence.
+approved contemporary reference. Actual strictly dry historical TINTGR runs
+for a tested development snapshot are reported separately in the measured
+report above; the authorized raw data and private cloud receipts are not
+distributed or accepted as Slurm accounting. The current registration schema
+still refuses old manifests, old exact-reference ledgers, and missing or
+nonzero zero-water evidence.
 
 A new dry historical run must use the same reviewed dry basic U/V/T/Ps, full
 and half sigma grid and heating-only forcing, with zero basic and initial water

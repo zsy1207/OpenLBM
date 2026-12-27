@@ -4,7 +4,7 @@ The tables below predate separate physical and pinned diagnostics. The historica
 
 The repository includes a recorded [benchmark dataset](../benchmarks/results.json) and its [driver](../benchmarks/benchmark_openlbm.py). OpenLBM timings, process RSS, the small dense comparison and the calibration runs are measurements from one host. **The T21/T42 legacy dense memory and runtime comparisons are estimates, not timings of the legacy executable.** Results depend on the workload, solver tolerance, CPU, compiler, BLAS and thread counts.
 
-The separately distributed Fortran `ln_solver2.2` implementation, inputs and binaries are not included or required for these examples. Here its dimensions are used only for an analytical dense-storage/FLOP-count comparison. The T7L5 direct check assembles the **OpenLBM** operator and tests its solution against a dense solve; it is not a numerical equivalence test against the legacy model.
+A separate [measured historical dry TINTGR comparison](../examples/legacy_comparison/measured-historical-dry-e0355b10.md) reports actual numerical compatibility for two fixed cases, not a controlled comparative timing benchmark. The separately distributed Fortran `ln_solver2.2` implementation, inputs and binaries are not included or required for these examples. Here its dimensions are used only for an analytical dense-storage/FLOP-count comparison. The T7L5 direct check assembles the **OpenLBM** operator and tests its solution against a dense solve; it is not a numerical equivalence test against the legacy model.
 
 ## Hardware & Methodology
 
