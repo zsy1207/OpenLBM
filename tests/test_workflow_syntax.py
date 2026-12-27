@@ -577,6 +577,10 @@ def test_cpp_tests_compiler_matrix_ci_contract():
         in block_text
     )
     assert 'COMPILE_OPTIONS "/arch:AVX2;/clang:-mno-f16c;/clang:-fno-lto"' in block_text
+    assert (
+        "set_property(SOURCE cpp/src/zonal_preconditioner_f16c_avx2.cpp APPEND PROPERTY"
+        in block_text
+    )
     assert 'COMPILE_OPTIONS "/clang:-mf16c"' in block_text
 
 

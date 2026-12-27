@@ -600,7 +600,7 @@ void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ct
             peak = std::max(peak, std::abs(src[i]));
     }
     int exponent = 0;
-    if (std::isfinite(peak)) std::frexp(peak, &exponent);
+    if (std::isfinite(peak)) static_cast<void>(std::frexp(peak, &exponent));
     exponent = std::clamp(exponent, -1000, 1000);
     const double shrink = std::ldexp(1.0, -exponent);
     const double grow = std::ldexp(1.0, exponent);

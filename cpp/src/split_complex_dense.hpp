@@ -755,7 +755,7 @@ inline float split_pack_fp16_column(int len, const float* OPENLBM_RESTRICT src_r
         return 0.0f;
     }
     int exp = 0;
-    std::frexp(max_abs, &exp);
+    static_cast<void>(std::frexp(max_abs, &exp));
     // Map max_abs into [16384, 32768) (safely below FP16 max 65504) using an exact power-of-two
     // scale in [2^-126, 2^127] so scaling introduces zero mantissa rounding and never overflows.
     const int scale_exp = std::clamp(exp - 15, -126, 127);
