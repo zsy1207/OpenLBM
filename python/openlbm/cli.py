@@ -17,6 +17,7 @@ import numpy as np
 
 from . import __version__
 from .io import (
+    DEFAULT_MAX_IO_BYTES,
     FIELD_META,
     _contradicts_field,
     _decode_str_attr,
@@ -786,6 +787,7 @@ def _run_command(args: argparse.Namespace) -> int:
                                 output_interval=None,
                                 include_initial=args.include_initial,
                                 progress=False,
+                                max_bytes=args.max_bytes,
                             )
                     else:
                         res = model.integrate(
@@ -800,6 +802,7 @@ def _run_command(args: argparse.Namespace) -> int:
                             output_interval=args.output_interval,
                             include_initial=args.include_initial,
                             progress=show_progress,
+                            max_bytes=args.max_bytes,
                         )
                 except RuntimeError as exc:
                     if "non-finite" in str(exc).lower():
@@ -945,6 +948,12 @@ def main(argv: list[str] | None = None) -> int:
     p_int.add_argument("--dt", type=_positive_finite_float, default=1800.0, help="Time step [s]")
     p_int.add_argument("--nsteps", type=_c_int_range(0), default=48, help="Number of time steps")
     p_int.add_argument("--scheme", choices=["semi_implicit", "rk4"], default="semi_implicit")
+    p_int.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_MAX_IO_BYTES,
+        help="Maximum byte budget for multi-step trajectory arrays (default: 512 MiB)",
+    )
 
     p_conv = sub.add_parser("convert", help="Convert between NetCDF4 and GRIB2")
     p_conv.add_argument("input", type=Path)
