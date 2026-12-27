@@ -579,6 +579,150 @@ def test_project_preserves_nonzero_representable_coefficients_and_rejects_cast_t
             np.testing.assert_array_equal(aim.project(raw), expected)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_continuous_same_order_mean_weights_and_zero_wind_ke_skip(monkeypatch, reverse):
+    with _model(zonal=True, zonal_ps=True, reverse=reverse) as model:
+        aim = _aim(model)
+        K, nm = model.nlev, model.nmodes
+        shape = (3 * K + 1, nm)
+        sample, scale = _state(model, np.random.default_rng(2026))
+        x_mixed = sample.reshape(shape).copy()
+
+        # Reference using explicit spec_to_grid_3d seam-inclusive mean on m=0 T.
+        def explicit_continuous_same_order(x_in):
+            y_ref = model.apply_operator(x_in.ravel()).reshape(shape)
+            u, v = model.vordiv_to_uv(x_in[:K], x_in[K : 2 * K])
+            y_ref[K : 2 * K] += aim._spectral_lap * model.grid_to_spec_3d(aim._u * u + aim._v * v)
+            temp_m0 = x_in[2 * K : 3 * K].copy()
+            temp_m0[:, aim._order != 0] = 0.0
+            grid_t = model.spec_to_grid_3d(temp_m0)
+            mean = (grid_t.sum(axis=(1, 2)) + grid_t[..., 0].sum(axis=1)) / (
+                model.nlat * (model.nlon + 1)
+            )
+            m0 = model.truncation + 1
+            y_ref[K : 2 * K, :m0] += (aim._pressure_r * mean)[:, None] * aim._lap_logps[:m0]
+            return y_ref
+
+        ref_mixed = explicit_continuous_same_order(x_mixed)
+
+        # Zero-wind state (temperature + log-pressure only).
+        x_nowind = x_mixed.copy()
+        x_nowind[: 2 * K] = 0.0
+        ref_nowind = explicit_continuous_same_order(x_nowind)
+
+        def forbid_spec_to_grid_3d(*args, **kwargs):
+            raise AssertionError("same_order_only=True should not call spec_to_grid_3d")
+
+        def forbid_vordiv_to_uv(*args, **kwargs):
+            raise AssertionError("zero-wind input should skip vordiv_to_uv")
+
+        def forbid_grid_to_spec_3d(*args, **kwargs):
+            raise AssertionError("zero-wind input should skip grid_to_spec_3d")
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(model, "spec_to_grid_3d", forbid_spec_to_grid_3d)
+            got_mixed = aim._continuous(x_mixed, same_order_only=True)
+            np.testing.assert_allclose(
+                got_mixed.ravel() / scale,
+                ref_mixed.ravel() / scale,
+                rtol=1e-13,
+                atol=1e-15,
+            )
+
+            ctx.setattr(model, "vordiv_to_uv", forbid_vordiv_to_uv)
+            ctx.setattr(model, "grid_to_spec_3d", forbid_grid_to_spec_3d)
+            got_nowind = aim._continuous(x_nowind, same_order_only=True)
+            np.testing.assert_allclose(
+                got_nowind.ravel() / scale,
+                ref_nowind.ravel() / scale,
+                rtol=1e-13,
+                atol=1e-15,
+            )
+
+
+@pytest.mark.parametrize("k", [1, 5])
+def test_aim_mode_lu_solve_scipy_and_numpy_fallback(k, monkeypatch):
+    import openlbm.legacy_aim as la
+
+    def retained_array_bytes(obj):
+        return sum(v.nbytes for v in vars(obj).values() if isinstance(v, np.ndarray))
+
+    rng = np.random.default_rng(100 + k)
+    mat = rng.normal(size=(k, k)) + np.eye(k) * 4.0
+    rhs_1d = rng.normal(size=(k,))
+    rhs_2d = rng.normal(size=(k, 7))
+    expected_1d = np.linalg.solve(mat, rhs_1d)
+    expected_2d = np.linalg.solve(mat, rhs_2d)
+
+    factor_default = la._AIMModeLU(mat)
+    assert factor_default.nbytes == la._AIMModeLU.estimated_bytes(k)
+    assert retained_array_bytes(factor_default) == factor_default.nbytes
+    for rhs, expected in ((rhs_1d, expected_1d), (rhs_2d, expected_2d)):
+        rhs_copy = rhs.copy()
+        got = factor_default.solve(rhs)
+        np.testing.assert_array_equal(rhs, rhs_copy)
+        np.testing.assert_allclose(got, expected, rtol=1e-13, atol=1e-13)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(la, "_scipy_dgetrs", None)
+
+        def forbid_linalg_solve(*args, **kwargs):
+            raise AssertionError(
+                "no-SciPy _AIMModeLU.solve must reuse LU factors without refactoring"
+            )
+
+        ctx.setattr(np.linalg, "solve", forbid_linalg_solve)
+        factor_numpy = la._AIMModeLU(mat)
+        assert factor_numpy.nbytes == la._AIMModeLU.estimated_bytes(k) == (k * k + k) * 8
+        assert retained_array_bytes(factor_numpy) == factor_numpy.nbytes
+        # Exercise both a factor created without SciPy and one created before disabling SciPy.
+        for factor in (factor_numpy, factor_default):
+            for rhs, expected in ((rhs_1d, expected_1d), (rhs_2d, expected_2d)):
+                rhs_copy = rhs.copy()
+                got = factor.solve(rhs)
+                np.testing.assert_array_equal(rhs, rhs_copy)
+                np.testing.assert_allclose(got, expected, rtol=1e-13, atol=1e-13)
+        with pytest.raises(FloatingPointError):
+            factor_numpy.solve(np.full_like(rhs_2d, np.inf))
+        with pytest.raises(FloatingPointError):
+            factor_default.solve(np.full_like(rhs_2d, np.inf))
+
+
+@pytest.mark.parametrize("disable_scipy", [False, True])
+def test_aim_factor_budget_matches_retained_bytes_per_backend(monkeypatch, disable_scipy):
+    import openlbm.legacy_aim as la
+
+    def retained_factor_bytes(aim):
+        return sum(
+            v.nbytes
+            for factor in aim._factors
+            for v in vars(factor).values()
+            if isinstance(v, np.ndarray)
+        )
+
+    with monkeypatch.context() as ctx:
+        if disable_scipy:
+            ctx.setattr(la, "_scipy_dgetrs", None)
+        with _model() as model:
+            expected = (model.truncation + 1) * la._AIMModeLU.estimated_bytes(model.nlev)
+            if disable_scipy:
+                assert expected == 384
+            elif la._scipy_dgetrs is not None:
+                assert expected == 336
+
+            with pytest.raises(ValueError, match="memory budget"):
+                _aim(model, max_factor_bytes=expected - 1)
+
+            exact = _aim(model, max_factor_bytes=expected)
+            assert exact.factor_bytes == expected
+            assert sum(f.nbytes for f in exact._factors) == expected
+            assert retained_factor_bytes(exact) == expected
+
+            within_384 = _aim(model, max_factor_bytes=384)
+            assert within_384.factor_bytes == expected <= 384
+            assert retained_factor_bytes(within_384) == expected <= 384
+
+
 def _coupled_midpoint_stage_oracle(model, current, previous, dt, *, diffusion=None):
     """Independent full coupled (D_mid, T_mid, pi_mid) midpoint oracle for _stage."""
     cfg = model.get_physical_config()

@@ -906,6 +906,118 @@ def test_workflow_and_shell_lint_parity():
     assert "shellcheck" in agents_md
 
 
+def test_release_workflow_lint_and_cpp_tests_gates():
+    yaml = pytest.importorskip("yaml")
+    repo_root = Path(__file__).resolve().parents[1]
+
+    lint_doc = yaml.load(
+        (repo_root / ".github/workflows/lint.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    release_doc = yaml.load(
+        (repo_root / ".github/workflows/release.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    agents_md = (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+
+    assert release_doc["permissions"] == {"contents": "read"}
+    jobs = release_doc["jobs"]
+
+    # Both gate jobs run in parallel with verify-and-build and inherit read-only permissions.
+    for gate_name in ("lint", "cpp-tests"):
+        assert gate_name in jobs
+        gate_job = jobs[gate_name]
+        assert "needs" not in gate_job
+        assert "permissions" not in gate_job
+
+    # Verify release lint job matches lint.yml pinned versions and check commands.
+    lint_ci_steps = lint_doc["jobs"]["lint"]["steps"]
+    lint_ci_pip = next(
+        s for s in lint_ci_steps if s.get("name") == "Install Ruff, clang-format, and mypy"
+    )
+    lint_ci_actionlint = next(
+        s for s in lint_ci_steps if s.get("name") == "Install actionlint and ShellCheck"
+    )
+
+    rel_lint = jobs["lint"]
+    assert rel_lint["runs-on"] == "ubuntu-24.04"
+    rel_lint_steps = rel_lint["steps"]
+    rel_lint_checkout = next(
+        s for s in rel_lint_steps if s.get("uses", "").startswith("actions/checkout@")
+    )
+    assert rel_lint_checkout["with"]["persist-credentials"] == "false"
+
+    rel_lint_pip = next(
+        s for s in rel_lint_steps if s.get("name") == "Install Ruff, clang-format, and mypy"
+    )
+    assert rel_lint_pip["run"] == lint_ci_pip["run"]
+    for pinned_pkg in ("ruff==0.17.6", "clang-format==18.1.8", "mypy==2.4.1"):
+        assert pinned_pkg in rel_lint_pip["run"]
+
+    rel_lint_actionlint = next(
+        s for s in rel_lint_steps if s.get("name") == "Install actionlint and ShellCheck"
+    )
+    assert rel_lint_actionlint["env"] == lint_ci_actionlint["env"]
+    assert rel_lint_actionlint["run"] == lint_ci_actionlint["run"]
+
+    rel_lint_runs = [s.get("run", "") for s in rel_lint_steps]
+    for expected_cmd in ("make lint", "make lint-ci", "make typecheck", "make format-check"):
+        assert expected_cmd in rel_lint_runs
+
+    # Verify release cpp-tests job covers Linux and Windows with WERROR and CTest --no-tests=error.
+    rel_cpp = jobs["cpp-tests"]
+    assert rel_cpp["runs-on"] == "${{ matrix.os }}"
+    assert rel_cpp["strategy"]["fail-fast"] == "false"
+    assert rel_cpp["strategy"]["matrix"]["os"] == ["ubuntu-latest", "windows-latest"]
+
+    rel_cpp_steps = rel_cpp["steps"]
+    rel_cpp_checkout = next(
+        s for s in rel_cpp_steps if s.get("uses", "").startswith("actions/checkout@")
+    )
+    assert rel_cpp_checkout["with"]["persist-credentials"] == "false"
+
+    rel_cpp_build = next(
+        s
+        for s in rel_cpp_steps
+        if s.get("name") == "Configure and build C++ libraries and tests with CMake"
+    )
+    assert "-DCMAKE_BUILD_TYPE=Release" in rel_cpp_build["run"]
+    assert "-DBUILD_TESTING=ON" in rel_cpp_build["run"]
+    assert "-DOPENLBM_WERROR=ON" in rel_cpp_build["run"]
+    assert "cmake --build build --config Release --parallel" in rel_cpp_build["run"]
+
+    rel_cpp_ctest = next(
+        s for s in rel_cpp_steps if s.get("name") == "Run C++ unit and API tests with CTest"
+    )
+    assert (
+        "ctest --test-dir build -C Release --output-on-failure --no-tests=error"
+        in rel_cpp_ctest["run"]
+    )
+
+    # Verify stage-release requires both new gates alongside existing build/verification jobs.
+    assert set(jobs["stage-release"]["needs"]) == {
+        "lint",
+        "cpp-tests",
+        "verify-and-build",
+        "verify-source-windows",
+        "build-wheels",
+        "verify-wheel-runtimes",
+    }
+
+    # Verify verify-and-build still builds source archives with plain `make` (default WERROR=OFF).
+    source_verify_step = next(
+        s
+        for s in jobs["verify-and-build"]["steps"]
+        if s.get("name") == "Build and test both source archives from clean extraction"
+    )
+    assert "\n    make\n" in source_verify_step["run"]
+    assert "OPENLBM_WERROR=ON" not in source_verify_step["run"]
+
+    # Verify AGENTS.md documents release workflow parity with lint and cpp-tests.
+    assert ".github/workflows/release.yml" in agents_md
+    assert "stage-release" in agents_md
+
+
 MAX_WORKFLOW_JOB_TIMEOUT_MINUTES = 30
 
 
@@ -978,107 +1090,3 @@ def test_workflow_timeout_validator_accepts_boundary_values():
         },
         "sample.yml",
     )
-
-
-def test_release_workflow_enforces_lint_and_cpp_tests_gates():
-    yaml = pytest.importorskip("yaml")
-    repo_root = Path(__file__).resolve().parents[1]
-    lint_doc = yaml.load(
-        (repo_root / ".github/workflows/lint.yml").read_text(encoding="utf-8"),
-        Loader=yaml.BaseLoader,
-    )
-    release_doc = yaml.load(
-        (repo_root / ".github/workflows/release.yml").read_text(encoding="utf-8"),
-        Loader=yaml.BaseLoader,
-    )
-    agents_md = (repo_root / "AGENTS.md").read_text(encoding="utf-8")
-
-    assert release_doc["permissions"] == {"contents": "read"}
-    release_jobs = release_doc["jobs"]
-
-    # Both quality gates run in parallel with verify-and-build with read-only permissions.
-    for gate_name in ("lint", "cpp-tests"):
-        assert gate_name in release_jobs
-        gate_job = release_jobs[gate_name]
-        assert "needs" not in gate_job
-        assert "permissions" not in gate_job
-        checkout = next(
-            s for s in gate_job["steps"] if s.get("uses", "").startswith("actions/checkout@")
-        )
-        assert checkout.get("with", {}).get("persist-credentials") == "false"
-
-    # Release lint job must match lint.yml runner, pinned tool versions, and make checks.
-    lint_job = lint_doc["jobs"]["lint"]
-    release_lint = release_jobs["lint"]
-    assert release_lint["runs-on"] == lint_job["runs-on"] == "ubuntu-24.04"
-
-    lint_pip_step = next(
-        s for s in lint_job["steps"] if s.get("name") == "Install Ruff, clang-format, and mypy"
-    )
-    release_pip_step = next(
-        s for s in release_lint["steps"] if s.get("name") == "Install Ruff, clang-format, and mypy"
-    )
-    assert release_pip_step["run"] == lint_pip_step["run"]
-    for pinned_pkg in ("ruff==0.17.6", "clang-format==18.1.8", "mypy==2.4.1"):
-        assert pinned_pkg in release_pip_step["run"]
-
-    lint_actionlint_step = next(
-        s for s in lint_job["steps"] if s.get("name") == "Install actionlint and ShellCheck"
-    )
-    release_actionlint_step = next(
-        s for s in release_lint["steps"] if s.get("name") == "Install actionlint and ShellCheck"
-    )
-    assert release_actionlint_step["env"] == lint_actionlint_step["env"]
-    assert release_actionlint_step["run"] == lint_actionlint_step["run"]
-
-    release_lint_runs = [s.get("run") for s in release_lint["steps"]]
-    for make_cmd in ("make lint", "make lint-ci", "make typecheck", "make format-check"):
-        assert make_cmd in release_lint_runs
-
-    # Release cpp-tests job must run on Ubuntu and Windows with -DBUILD_TESTING=ON,
-    # -DOPENLBM_WERROR=ON, and ctest --no-tests=error.
-    release_cpp = release_jobs["cpp-tests"]
-    assert release_cpp["runs-on"] == "${{ matrix.os }}"
-    assert release_cpp["strategy"]["fail-fast"] == "false"
-    assert release_cpp["strategy"]["matrix"]["os"] == ["ubuntu-latest", "windows-latest"]
-
-    cpp_build_step = next(
-        s
-        for s in release_cpp["steps"]
-        if s.get("name") == "Configure and build C++ libraries and tests with CMake"
-    )
-    assert "-DCMAKE_BUILD_TYPE=Release" in cpp_build_step["run"]
-    assert "-DBUILD_TESTING=ON" in cpp_build_step["run"]
-    assert "-DOPENLBM_WERROR=ON" in cpp_build_step["run"]
-    assert "cmake --build build --config Release --parallel" in cpp_build_step["run"]
-
-    cpp_ctest_step = next(
-        s for s in release_cpp["steps"] if s.get("name") == "Run C++ unit and API tests with CTest"
-    )
-    assert (
-        "ctest --test-dir build -C Release --output-on-failure --no-tests=error"
-        in cpp_ctest_step["run"]
-    )
-
-    # stage-release must require both lint and cpp-tests alongside existing verification jobs.
-    assert set(release_jobs["stage-release"]["needs"]) == {
-        "lint",
-        "cpp-tests",
-        "verify-and-build",
-        "verify-source-windows",
-        "build-wheels",
-        "verify-wheel-runtimes",
-    }
-
-    # Clean source archive verification in verify-and-build keeps default plain `make`.
-    source_verify_step = next(
-        s
-        for s in release_jobs["verify-and-build"]["steps"]
-        if s.get("name") == "Build and test both source archives from clean extraction"
-    )
-    assert "\n    make\n" in source_verify_step["run"]
-    assert "OPENLBM_WERROR=ON" not in source_verify_step["run"]
-
-    # AGENTS.md documents release workflow gate parity with PR CI.
-    assert ".github/workflows/release.yml" in agents_md
-    assert "stage-release" in agents_md

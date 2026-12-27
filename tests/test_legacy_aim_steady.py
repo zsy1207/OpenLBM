@@ -568,3 +568,28 @@ def test_close_to_roundoff_uses_literal_target_without_lowering_accuracy(monkeyp
         calls.clear()
         solver.solve(_sample(F), tol=1e-10, restart=8, max_iter=3)
         assert not calls
+
+
+def test_ensure_factors_falls_back_for_zonal_subclass():
+    pytest.importorskip("scipy")
+    subclass_calls = []
+
+    class TrackedZonal(LegacyAIMDry):
+        def apply_zonal_matrix_tendency(self, state_spec, *, nstp=1):
+            subclass_calls.append(1)
+            return super().apply_zonal_matrix_tendency(state_spec, nstp=nstp)
+
+    with _pair() as (F, Z):
+        flags = dict(
+            delta=Z.delta,
+            classic_omit_cross_ke=Z._omit_ke,
+            subtract_arithmetic_temperature_mean=Z._subtract_mean,
+            fast_reference_temperature=F.reference_temperature,
+            vor_tau_days=1000,
+            div_tau_days=1000,
+            temperature_tau_days=1000,
+        )
+        Z_sub = TrackedZonal(Z._model, **flags)
+        solver = LegacyAIMSteadyDry(F, Z_sub)
+        solver._ensure_factors()
+        assert len(subclass_calls) == solver._setup_calls > 0
