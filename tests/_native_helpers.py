@@ -58,6 +58,25 @@ def run_native_binary(
     )
 
 
+_DEFAULT_CXX_CANDIDATES: tuple[str, ...] = ("g++", "clang++", "c++")
+
+
+def _resolve_cxx_compiler() -> str:
+    """Resolve a C++ compiler from ``CXX`` or fall back to ``g++``, ``clang++``, ``c++``."""
+    env_cxx = os.environ.get("CXX", "").strip()
+    if env_cxx:
+        resolved = shutil.which(env_cxx)
+        if resolved is None:
+            pytest.skip(f"C++ compiler '{env_cxx}' not available on PATH")
+        return resolved
+
+    for candidate in _DEFAULT_CXX_CANDIDATES:
+        resolved = shutil.which(candidate)
+        if resolved is not None:
+            return resolved
+    pytest.skip("No C++ compiler found on PATH (tried g++, clang++, c++)")
+
+
 def compile_inline_cpp_harness(
     name: str,
     source: str,
@@ -82,9 +101,7 @@ def compile_inline_cpp_harness(
     elif platform is not None:
         raise ValueError(f"Unsupported platform guard: {platform!r}")
 
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
+    cxx = _resolve_cxx_compiler()
 
     cpp_src = tmp_path / f"{name}.cpp"
     cpp_src.write_text(source, encoding="utf-8")
