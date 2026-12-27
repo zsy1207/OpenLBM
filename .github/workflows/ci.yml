@@ -528,7 +528,7 @@ jobs:
       - name: Install Windows PE proof validator
         if: runner.os == 'Windows'
         run: >-
-          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26
+          python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26 capstone==5.0.9
 
       - name: Verify wheel clean install, default I/O and loaded runtime
         shell: bash
