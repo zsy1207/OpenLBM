@@ -2166,13 +2166,15 @@ int main() {
                 2 * K * static_cast<std::size_t>(grid.nmodes) * sizeof(double) +
                 tile_threads * (4 * K + 1) * 64 * sizeof(double);
 
-            // 7 PaddedBasicStateCache 3D buffers (6*K + (K+1)) + 6 ApplyScratch 3D buffers (6*K)
-            // = (13*K + 1) * stride * 8 plus non-3D scratch (2D, spectral, per-thread tile buffers),
-            // strictly below 14*K 3D buffers (would be >= 16*K with 9 scratch buffers).
+            const std::size_t ntiles = (n2d + 63) / 64;
+            const std::size_t packed_bs_bytes = ntiles * K * 7 * 64 * sizeof(double);
+            // 1 tile-major packed PaddedBasicStateCache buffer [ntiles][K][7][64] +
+            // 6 ApplyScratch 3D buffers (6*K*stride) plus non-3D scratch (2D, spectral,
+            // per-thread tile buffers), strictly below +1 extra K*stride buffer.
             const std::size_t min_expected =
-                (13 * K + 1) * stride * sizeof(double) + non_3d_scratch;
+                packed_bs_bytes + 6 * K * stride * sizeof(double) + non_3d_scratch;
             const std::size_t max_expected =
-                (14 * K + 1) * stride * sizeof(double) + non_3d_scratch + 64 * 1024;
+                packed_bs_bytes + 7 * K * stride * sizeof(double) + non_3d_scratch + 64 * 1024;
             CHECK(delta >= min_expected);
             CHECK(delta < max_expected);
 

@@ -477,32 +477,54 @@ std::size_t LinearOperator::ApplyScratch::memory_bytes() const noexcept {
 void LinearOperator::pack_basic_state_into_existing(const BasicState& bs,
                                                     PaddedBasicStateCache& dst) const noexcept {
     const std::size_t K = static_cast<std::size_t>(grid_.nlev);
-    const std::size_t n2d =
-        static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
-    const std::size_t stride = dst.level_stride;
-    const std::size_t slice_bytes = n2d * sizeof(double);
+    const std::size_t n2d = dst.n2d;
+    constexpr std::size_t TILE = static_cast<std::size_t>(kApplyTile);
+    const std::size_t ntiles = dst.ntiles;
+    const std::size_t level_tile_stride = kBsPackedFields * TILE;
+    const std::size_t tile_stride = K * level_tile_stride;
+    double* packed = dst.packed.data();
 
-    auto pack_3d = [n2d, stride, slice_bytes](const std::vector<double>& src, PaddedBuffer& out,
-                                              std::size_t nlevels) noexcept {
-        const double* s = src.data();
-        double* d = out.data();
-        for (std::size_t k = 0; k < nlevels; ++k) {
-            std::memcpy(d + k * stride, s + k * n2d, slice_bytes);
-        }
-    };
+    for (std::size_t tile = 0; tile < ntiles; ++tile) {
+        const std::size_t i0 = tile * TILE;
+        const std::size_t len = std::min(TILE, n2d - i0);
+        const std::size_t bytes = len * sizeof(double);
+        const std::size_t tail_bytes = (TILE - len) * sizeof(double);
+        double* tile_base = packed + tile * tile_stride;
+        for (std::size_t p = 0; p < K; ++p) {
+            const std::size_t k = static_cast<std::size_t>(grid_.top_to_bot[p]);
+            const std::size_t src_off = k * n2d + i0;
+            double* lvl = tile_base + p * level_tile_stride;
 
-    pack_3d(bs.u, dst.bs_u, K);
-    pack_3d(bs.v, dst.bs_v, K);
-    pack_3d(bs.abs_vor, dst.bs_abs_vor, K);
-    pack_3d(bs.div, dst.bs_div, K);
-    pack_3d(bs.T, dst.bs_T, K);
-    pack_3d(bs.omega_over_p, dst.bs_omega_over_p, K);
-    pack_3d(bs.sigdot_half_tb, dst.bs_sigdot_half_tb, K + 1);
-    if (!bs.sigdot_over_sigma) {
-        for (std::size_t p = 1; p < K; ++p) {
-            double* face = dst.bs_sigdot_half_tb.data() + p * stride;
-            for (std::size_t i = 0; i < n2d; ++i)
-                face[i] /= grid_.sigma_half_tb[p];
+            std::memcpy(lvl + 0 * TILE, bs.u.data() + src_off, bytes);
+            std::memcpy(lvl + 1 * TILE, bs.v.data() + src_off, bytes);
+            std::memcpy(lvl + 2 * TILE, bs.abs_vor.data() + src_off, bytes);
+            std::memcpy(lvl + 3 * TILE, bs.div.data() + src_off, bytes);
+            std::memcpy(lvl + 4 * TILE, bs.T.data() + src_off, bytes);
+            std::memcpy(lvl + 5 * TILE, bs.omega_over_p.data() + src_off, bytes);
+
+            double* sd_dst = lvl + 6 * TILE;
+            if (p + 1 < K) {
+                const double* sd_src = bs.sigdot_half_tb.data() + (p + 1) * n2d + i0;
+                if (bs.sigdot_over_sigma) {
+                    std::memcpy(sd_dst, sd_src, bytes);
+                } else {
+                    const double sig_face = grid_.sigma_half_tb[p + 1];
+                    for (std::size_t t = 0; t < len; ++t) {
+                        sd_dst[t] = sd_src[t] / sig_face;
+                    }
+                }
+                if (tail_bytes > 0) {
+                    std::memset(sd_dst + len, 0, tail_bytes);
+                }
+            } else {
+                std::memset(sd_dst, 0, TILE * sizeof(double));
+            }
+
+            if (tail_bytes > 0) {
+                for (std::size_t f = 0; f < 6; ++f) {
+                    std::memset(lvl + f * TILE + len, 0, tail_bytes);
+                }
+            }
         }
     }
 }
@@ -511,43 +533,47 @@ void LinearOperator::pack_basic_state_into(const BasicState& bs, PaddedBasicStat
     const std::size_t K = static_cast<std::size_t>(grid_.nlev);
     const std::size_t n2d =
         static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
+    constexpr std::size_t TILE = static_cast<std::size_t>(kApplyTile);
+    const std::size_t ntiles = (n2d + TILE - 1) / TILE;
     const std::size_t stride = compute_level_stride(n2d);
-    const std::size_t n3d = K * stride;
-    const std::size_t n3d_half = (K + 1) * stride;
+    const std::size_t total_elems = ntiles * K * kBsPackedFields * TILE;
 
     PaddedBasicStateCache next;
+    next.ntiles = ntiles;
+    next.n2d = n2d;
     next.level_stride = stride;
-    next.bs_u.allocate(n3d, buffer_stagger_doubles(9));
-    next.bs_v.allocate(n3d, buffer_stagger_doubles(10));
-    next.bs_abs_vor.allocate(n3d, buffer_stagger_doubles(11));
-    next.bs_div.allocate(n3d, buffer_stagger_doubles(12));
-    next.bs_T.allocate(n3d, buffer_stagger_doubles(13));
-    next.bs_omega_over_p.allocate(n3d, buffer_stagger_doubles(14));
-    next.bs_sigdot_half_tb.allocate(n3d_half, buffer_stagger_doubles(15));
+    next.packed.allocate(total_elems, 0);
 
     pack_basic_state_into_existing(bs, next);
     out = std::move(next);
 }
 
 bool LinearOperator::unpack_basic_state_3d(double* u, double* v, double* T) const noexcept {
-    if (!bs_ || bs_->is_rest || bs_cache_.level_stride == 0) {
+    if (!bs_ || bs_->is_rest || bs_cache_.ntiles == 0 || bs_cache_.packed.storage.empty()) {
         return false;
     }
     const std::size_t K = static_cast<std::size_t>(grid_.nlev);
-    const std::size_t n2d =
-        static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
-    const std::size_t stride = bs_cache_.level_stride;
-    const std::size_t slice_bytes = n2d * sizeof(double);
-    auto unpack_3d = [K, n2d, stride, slice_bytes](const PaddedBuffer& src, double* dst) noexcept {
-        if (!dst) return;
-        const double* s = src.data();
-        for (std::size_t k = 0; k < K; ++k) {
-            std::memcpy(dst + k * n2d, s + k * stride, slice_bytes);
+    const std::size_t n2d = bs_cache_.n2d;
+    constexpr std::size_t TILE = static_cast<std::size_t>(kApplyTile);
+    const std::size_t ntiles = bs_cache_.ntiles;
+    const std::size_t level_tile_stride = kBsPackedFields * TILE;
+    const std::size_t tile_stride = K * level_tile_stride;
+    const double* packed = bs_cache_.packed.data();
+
+    for (std::size_t tile = 0; tile < ntiles; ++tile) {
+        const std::size_t i0 = tile * TILE;
+        const std::size_t len = std::min(TILE, n2d - i0);
+        const std::size_t bytes = len * sizeof(double);
+        const double* tile_base = packed + tile * tile_stride;
+        for (std::size_t p = 0; p < K; ++p) {
+            const std::size_t k = static_cast<std::size_t>(grid_.top_to_bot[p]);
+            const double* lvl = tile_base + p * level_tile_stride;
+            const std::size_t dst_off = k * n2d + i0;
+            if (u) std::memcpy(u + dst_off, lvl + 0 * TILE, bytes);
+            if (v) std::memcpy(v + dst_off, lvl + 1 * TILE, bytes);
+            if (T) std::memcpy(T + dst_off, lvl + 4 * TILE, bytes);
         }
-    };
-    unpack_3d(bs_cache_.bs_u, u);
-    unpack_3d(bs_cache_.bs_v, v);
-    unpack_3d(bs_cache_.bs_T, T);
+    }
     return true;
 }
 
@@ -667,8 +693,11 @@ void LinearOperator::set_basic_state_impl(const BasicState& bs, bool steady_capa
         static_cast<std::size_t>(grid_.nlat) * static_cast<std::size_t>(grid_.nlon);
     if (!bs.is_rest) {
         const std::size_t expected_stride = compute_level_stride(n2d);
+        constexpr std::size_t TILE = static_cast<std::size_t>(kApplyTile);
+        const std::size_t expected_ntiles = (n2d + TILE - 1) / TILE;
         if (bs_ != nullptr && !bs_->is_rest && bs_cache_.level_stride == expected_stride &&
-            bs_cache_.bs_u.data() != nullptr && bs_cache_.bs_sigdot_half_tb.data() != nullptr) {
+            bs_cache_.ntiles == expected_ntiles && bs_cache_.n2d == n2d &&
+            !bs_cache_.packed.storage.empty()) {
             // Same-grid 3D-to-3D rebind: overwrite bs_cache_ in place during the noexcept commit
             // phase and reuse the existing pooled ApplyScratch without allocating duplicates.
             reuse_bs_cache = true;
@@ -760,8 +789,8 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
     }
 
     const detail::ZonalPreconditioner::BasicStateView bs_view{
-        bs_cache_.bs_u.data(), bs_cache_.bs_abs_vor.data(), bs_cache_.bs_T.data(),
-        bs_cache_.level_stride, bs_->T0};
+        bs_cache_.packed.data(), bs_cache_.ntiles, bs_cache_.n2d,
+        static_cast<std::size_t>(kApplyTile), bs_->T0};
 
     // When both old and new cutoffs use the zonal preconditioner, share the immutable
     // cutoff-independent level tables (vor_inv, temp_inv, vor_to_temp) and keep the unchanged
@@ -1179,18 +1208,12 @@ void LinearOperator::apply(const double* x, double* y) const {
 
     const std::size_t level_stride = bs_cache_.level_stride;
 
-    const double* OPENLBM_RESTRICT bs_u = bs_cache_.bs_u.data();
-    const double* OPENLBM_RESTRICT bs_v = bs_cache_.bs_v.data();
-    const double* OPENLBM_RESTRICT bs_abs_vor = bs_cache_.bs_abs_vor.data();
-    const double* OPENLBM_RESTRICT bs_div = bs_cache_.bs_div.data();
-    const double* OPENLBM_RESTRICT bs_T = bs_cache_.bs_T.data();
+    const double* OPENLBM_RESTRICT bs_packed = bs_cache_.packed.data();
     const double* OPENLBM_RESTRICT bs_dpx = bs_->dpi_dx.data();
     const double* OPENLBM_RESTRICT bs_dpy = bs_->dpi_dy.data();
-    const double* OPENLBM_RESTRICT bs_sd = bs_cache_.bs_sigdot_half_tb.data();
-    const double* OPENLBM_RESTRICT bs_op = bs_cache_.bs_omega_over_p.data();
 
     constexpr std::size_t TILE = static_cast<std::size_t>(kApplyTile);
-    const std::size_t ntiles = (ngrid2d + TILE - 1) / TILE;
+    const std::size_t ntiles = bs_cache_.ntiles;
     const std::size_t tile_k = K_sz * TILE;
     const std::size_t tile_kp1 = (K_sz + 1) * TILE;
 
@@ -1224,9 +1247,8 @@ void LinearOperator::apply(const double* x, double* y) const {
         double* OPENLBM_RESTRICT sigdot_p_tb_buf = ws.tile_sigdot_p_tb.data() + tid * tile_kp1;
         double* OPENLBM_RESTRICT omega_p_buf = ws.tile_omega_p.data() + tid * tile_k;
         const detail::ApplyPhase2TileContext p2_ctx{
-            grid_,  level_stride, bs_->T0.data(), bs_u,     bs_v,        bs_abs_vor, bs_div, bs_T,
-            bs_dpx, bs_dpy,       bs_sd,          bs_op,    u_p,         v_p,        vor_p,  div_p,
-            T_p,    dpi_p_dx,     dpi_p_dy,       T_flux_y, dpi_dt_grid,
+            grid_, level_stride, bs_->T0.data(), bs_packed, bs_dpx,   bs_dpy,      u_p, v_p, vor_p,
+            div_p, T_p,          dpi_p_dx,       dpi_p_dy,  T_flux_y, dpi_dt_grid,
         };
 
         const std::ptrdiff_t ntiles_omp = static_cast<std::ptrdiff_t>(ntiles);
@@ -1388,8 +1410,8 @@ void LinearOperator::build_coriolis_preconditioner_for(
 
     if (need_zonal) {
         const detail::ZonalPreconditioner::BasicStateView bs_view{
-            bs_cache.bs_u.data(), bs_cache.bs_abs_vor.data(), bs_cache.bs_T.data(),
-            bs_cache.level_stride, bs.T0};
+            bs_cache.packed.data(), bs_cache.ntiles, bs_cache.n2d,
+            static_cast<std::size_t>(kApplyTile), bs.T0};
         out_zonal_precond = std::make_shared<const detail::ZonalPreconditioner>(
             grid_, spec_, cfg_, bs_view,
             detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw, cor_minus_,
@@ -1611,8 +1633,8 @@ std::shared_ptr<const LinearOperator::BtdTable> LinearOperator::ensure_btd_table
             next_zonal = std::make_shared<const detail::ZonalPreconditioner>(
                 grid_, spec_, cfg_,
                 detail::ZonalPreconditioner::BasicStateView{
-                    bs_cache_.bs_u.data(), bs_cache_.bs_abs_vor.data(), bs_cache_.bs_T.data(),
-                    bs_cache_.level_stride, bs_->T0},
+                    bs_cache_.packed.data(), bs_cache_.ntiles, bs_cache_.n2d,
+                    static_cast<std::size_t>(kApplyTile), bs_->T0},
                 detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw_,
                                                        cor_minus_, cor_plus_, cor_beta_},
                 cutoff);
