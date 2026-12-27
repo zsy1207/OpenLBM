@@ -3788,6 +3788,32 @@ def test_unscaled_norm_converges_at_tolerance_near_rounding_level(seed: int) -> 
             assert info.iterations < 100
 
 
+@pytest.mark.parametrize("solver", ["gmres_lowmem", "gcrodr"])
+def test_unscaled_norm_near_rounding_level_other_krylov_solvers(solver: str) -> None:
+    """Low-memory GMRES and GCRO-DR also avoid 2-step restart oscillation near rounding floor."""
+    with DryLBM(truncation=21, nlev=8, num_threads=1) as model:
+        model.set_basic_state(
+            **make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=25.0)
+        )
+        nk = 2 * model.nlev * (model.state_size // (3 * model.nlev + 1))
+        f_spec = np.random.default_rng(3).standard_normal(model.state_size)
+        f_spec[:nk] *= 1e-10
+        f_spec[nk : nk + nk // 2] *= 1e-5
+        f_spec[nk + nk // 2 :] *= 1e-7
+        f_spec[nk + nk // 2] = 0.0
+        for tol in (1e-13, 5e-14):
+            _, info = model.solve_steady_spec(
+                f_spec,
+                solver=solver,
+                tol=tol,
+                max_iter=200,
+                restart=30,
+                residual_norm="unscaled",
+            )
+            assert info.pinned_converged and info.pinned_rel_residual <= tol
+            assert info.iterations < 100
+
+
 @pytest.mark.parametrize("basic_state", ["rest", "zonal", "3d"])
 def test_global_mean_of_vorticity_and_divergence_forcing_is_removed(basic_state: str) -> None:
     """A uniform part of the vor/div forcing has no wind and must not change the response."""
