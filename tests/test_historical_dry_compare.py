@@ -1,6 +1,9 @@
 """Synthetic mechanics only: never manufacture a successful old-LBM reference."""
 
+import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -424,27 +427,41 @@ def test_native_input_rejects_synthetic_defects(driver, defect):
             driver.install_historical_input(model, c, d)
 
 
-@pytest.mark.parametrize("selector", [None, "auto"])
+@pytest.mark.parametrize("selector", [None, "auto", "avx2-fma-legacy"])
 def test_registered_default_simd_receipt(driver, monkeypatch, selector):
     if selector is None:
         monkeypatch.delenv("OPENLBM_SIMD", raising=False)
     else:
         monkeypatch.setenv("OPENLBM_SIMD", selector)
     recorded = driver.default_simd_request()
+    expected_policy = "historical_legacy" if selector == "avx2-fma-legacy" else "default"
     core = SimpleNamespace(
-        has_avx2_analysis_panels_enabled=True, avx2_analysis_panels_enabled=lambda: False
+        has_avx2_analysis_panels_enabled=True,
+        avx2_analysis_panels_enabled=lambda: False,
+        has_avx2_analysis_packed_enabled=True,
+        avx2_analysis_packed_enabled=lambda: False,
     )
     model = SimpleNamespace(_core=core)
     assert driver.default_simd_receipt(model, recorded) == {
         "OPENLBM_SIMD": selector,
+        "policy": expected_policy,
         "avx2_analysis_panels_enabled": False,
+        "avx2_analysis_packed_enabled": False,
     }
-    # A cached/externally enabled panel is not made default by the environment.
+    # Under default policy (unset/auto), active native panels are recorded;
+    # under avx2-fma-legacy, active panels must be rejected.
     core.avx2_analysis_panels_enabled = lambda: True
-    with pytest.raises(ValueError, match="opt-in native analysis panels active"):
-        driver.default_simd_receipt(model, recorded)
+    if selector == "avx2-fma-legacy":
+        with pytest.raises(ValueError, match="native analysis panels active under avx2-fma-legacy"):
+            driver.default_simd_receipt(model, recorded)
+    else:
+        assert driver.default_simd_receipt(model, recorded) == {
+            "OPENLBM_SIMD": selector,
+            "policy": "default",
+            "avx2_analysis_panels_enabled": True,
+            "avx2_analysis_packed_enabled": False,
+        }
     core.avx2_analysis_panels_enabled = lambda: False
-    core.has_avx2_analysis_packed_enabled = True
     core.avx2_analysis_packed_enabled = lambda: True
     with pytest.raises(ValueError, match="opt-in native packed analysis active"):
         driver.default_simd_receipt(model, recorded)
@@ -463,12 +480,159 @@ def test_registered_default_simd_receipt(driver, monkeypatch, selector):
 
 
 @pytest.mark.parametrize(
-    "setting", ["", "AUTO", "sse2", "avx2-fma-panels", "avx2-fma-packed", "typo"]
+    "setting",
+    ["", "AUTO", "AVX2-FMA-LEGACY", "sse2", "avx2-fma-panels", "avx2-fma-packed", "typo"],
 )
 def test_formal_run_rejects_nondefault_simd_before_import(driver, monkeypatch, setting):
     monkeypatch.setenv("OPENLBM_SIMD", setting)
-    with pytest.raises(ValueError, match="unset or auto"):
+    with pytest.raises(ValueError, match="unset, auto, or avx2-fma-legacy"):
         driver.default_simd_request()
+
+
+def test_historical_dry_compare_real_script_and_simd_modes(tmp_path):
+    """Real script CLI preflight + real native DryLBM execution across allowed SIMD modes."""
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "examples/legacy_comparison/historical_dry_compare.py"
+    dummy = str(tmp_path / "nonexistent-manifest.json")
+    cli_args = [
+        sys.executable,
+        "-B",
+        str(script),
+        "--manifest",
+        dummy,
+        "--archive-root",
+        str(tmp_path),
+        "--reference-ledger",
+        dummy,
+        "--old-review",
+        dummy,
+        "--old-review-sha",
+        "0" * 64,
+        "--old-accounting",
+        dummy,
+        "--accounting-sha",
+        "0" * 64,
+        "--native-build-review",
+        dummy,
+        "--native-build-review-sha",
+        "0" * 64,
+        "--native-build-log",
+        dummy,
+        "--native-build-log-sha",
+        "0" * 64,
+        "--execute",
+    ]
+
+    # 1. Verify the actual script CLI rejects disallowed OPENLBM_SIMD values at
+    #    preflight and accepts unset, auto, and avx2-fma-legacy past SIMD preflight.
+    for setting in ("sse2", "avx2-fma-panels", "avx2-fma-packed"):
+        env = os.environ.copy()
+        env["OPENLBM_SIMD"] = setting
+        proc = subprocess.run(cli_args, env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode != 0
+        assert "unset, auto, or avx2-fma-legacy" in proc.stderr
+
+    for setting in (None, "auto", "avx2-fma-legacy"):
+        env = os.environ.copy()
+        if setting is None:
+            env.pop("OPENLBM_SIMD", None)
+        else:
+            env["OPENLBM_SIMD"] = setting
+        proc = subprocess.run(cli_args, env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode != 0
+        assert "unset, auto, or avx2-fma-legacy" not in proc.stderr
+        assert "FileNotFoundError" in proc.stderr
+
+    # 2. Verify real native DryLBM + default_simd_request/receipt + integrate_history
+    #    in fresh processes for unset, auto, and avx2-fma-legacy.
+    worker_code = """
+import json, sys, warnings
+from pathlib import Path
+import numpy as np
+
+repo_root = Path(sys.argv[1])
+sys.path.insert(0, str(repo_root / "examples/legacy_comparison"))
+sys.path.insert(0, str(repo_root / "tests"))
+
+import historical_dry_compare as driver
+
+req = driver.default_simd_request()
+
+import openlbm
+from test_historical_dry_compare import synthetic_setup
+
+model, c, d = synthetic_setup(driver)
+with model:
+    simd_before = driver.default_simd_receipt(model, req)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        out, _forcing, stats = driver.integrate_history(model, c, d)
+    simd_after = driver.default_simd_receipt(model, req)
+    assert simd_before == simd_after
+
+payload = {
+    "simd": simd_before,
+    "configuration_sha256": stats["configuration_sha256"],
+    "u_hex": out["u"].tobytes().hex(),
+    "ps_hex": out["ps_Pa"].tobytes().hex(),
+    "u": out["u"].tolist(),
+    "ps_Pa": out["ps_Pa"].tolist(),
+}
+print(json.dumps(payload))
+"""
+
+    def run_mode(setting):
+        env = os.environ.copy()
+        if setting is None:
+            env.pop("OPENLBM_SIMD", None)
+        else:
+            env["OPENLBM_SIMD"] = setting
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", worker_code, str(repo_root)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    res_unset = run_mode(None)
+    res_auto = run_mode("auto")
+    res_legacy = run_mode("avx2-fma-legacy")
+
+    assert res_unset["simd"]["OPENLBM_SIMD"] is None
+    assert res_unset["simd"]["policy"] == "default"
+    assert res_unset["simd"]["avx2_analysis_packed_enabled"] is False
+    assert res_auto["simd"]["OPENLBM_SIMD"] == "auto"
+    assert res_auto["simd"]["policy"] == "default"
+    assert (
+        res_auto["simd"]["avx2_analysis_panels_enabled"]
+        is res_unset["simd"]["avx2_analysis_panels_enabled"]
+    )
+    assert res_auto["simd"]["avx2_analysis_packed_enabled"] is False
+    assert res_auto["configuration_sha256"] == res_unset["configuration_sha256"]
+    assert res_auto["u_hex"] == res_unset["u_hex"]
+    assert res_auto["ps_hex"] == res_unset["ps_hex"]
+
+    assert res_legacy["simd"] == {
+        "OPENLBM_SIMD": "avx2-fma-legacy",
+        "policy": "historical_legacy",
+        "avx2_analysis_panels_enabled": False,
+        "avx2_analysis_packed_enabled": False,
+    }
+    if res_unset["simd"]["avx2_analysis_panels_enabled"]:
+        # On AVX2+FMA hosts, default (panels active) and historical legacy
+        # (panels inactive) must keep distinct checkpoint fingerprints while
+        # agreeing to floating-point rounding level.
+        assert res_legacy["configuration_sha256"] != res_unset["configuration_sha256"]
+    else:
+        assert res_legacy["configuration_sha256"] == res_unset["configuration_sha256"]
+
+    for field in ("u", "ps_Pa"):
+        a = np.asarray(res_unset[field], dtype=np.float64)
+        b = np.asarray(res_legacy[field], dtype=np.float64)
+        rel_l2 = np.linalg.norm(a - b) / np.linalg.norm(a)
+        assert rel_l2 < 1e-12, f"{field} default vs avx2-fma-legacy rel_l2={rel_l2:.3e}"
 
 
 def test_actual_loaded_native_version_gate(driver):

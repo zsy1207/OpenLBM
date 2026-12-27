@@ -142,16 +142,29 @@ where the fresh, absolute output directory is outside both the archive and
 source checkout. `--execution-mode wsl` is available only under the preexisting
 strict WSL2 runtime restrictions. Repeat separately for each fixed case.
 
-For an actual `--execute` run, start a fresh process with `OPENLBM_SIMD`
-unset or exactly `auto`. Other values, including forced `sse2` and opt-in
-`avx2-fma-panels`, are not the registered default execution policy.
-The driver checks this request before importing OpenLBM and reads the loaded
-native panel-status API before and after integration. An unavailable query
-or active opt-in panels invalidates the run. The `historical_simd_runtime`
-receipt distinguishes an unset request (JSON null) from explicit `auto` and
-records the observed panel status. This identifies the default *policy*, not
-the CPU's complete instruction set or a measured old/new agreement.
-Reference-only preflight does not load the native library or claim this check.
+For an actual `--execute` run, start a fresh process with either:
+
+- `OPENLBM_SIMD` unset or exactly `auto` for the **current default dispatch
+  policy** (which enables AVX2+FMA analysis panels on AVX2+FMA hardware and
+  leaves them inactive on non-AVX2+FMA hardware), or
+- `OPENLBM_SIMD=avx2-fma-legacy` for **explicit historical default
+  reproducibility** (selecting the pre-promotion non-panel AVX2 path used in
+  earlier measured snapshots such as `e0355b10`, and retaining the pre-promotion
+  non-panel `LegacyTintgrDry` checkpoint fingerprint).
+
+Other values—including forced `sse2`, explicit `avx2-fma-panels`, opt-in
+`avx2-fma-packed`, empty strings, and mismatched case—are rejected before
+importing OpenLBM. The driver checks this request before importing OpenLBM and
+reads the loaded native panel-status (and packed-status) API before and after
+integration. An unavailable panel query, active opt-in packed analysis, active
+panels under `avx2-fma-legacy`, or any status change during calculation
+invalidates the run. The `historical_simd_runtime` receipt records
+`OPENLBM_SIMD` (JSON `null` when unset, `"auto"`, or `"avx2-fma-legacy"`),
+`policy` (`"default"` or `"historical_legacy"`), `avx2_analysis_panels_enabled`
+(the actual observed native panel status), and `avx2_analysis_packed_enabled`
+(`false`). This identifies the dispatch *policy* and panel status, not the
+CPU's complete instruction set or a measured old/new agreement. Reference-only
+preflight does not load the native library or claim this check.
 
 The new run explicitly uses the public `DryLBM` and
 `openlbm.legacy_tintgr.LegacyTintgrDry` APIs: Arakawa–Suarez vertical scheme,
