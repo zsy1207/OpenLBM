@@ -21,6 +21,7 @@ from .io import (
     _is_time_dim,
     _known_role,
     _normalize_cf_time_for_write,
+    _resolve_selected_time_coord,
     _validate_damping_profile_metadata,
     _validate_io_field_axes,
     convert_fields_to_si,
@@ -268,7 +269,10 @@ def _write_any(path: Path, data, *, time_index: int | None = None):
         if time_bearing and ntime is not None:
             idx = -1 if time_index is None else time_index
             resolved_idx = idx + ntime if idx < 0 else idx
-            time_arr, _, _ = _normalize_cf_time_for_write(data.get("time"), data.get("time_attrs"))
+            raw_time, raw_time_attrs = _resolve_selected_time_coord(
+                data, time_bearing, allow_missing=True
+            )
+            time_arr, _, _ = _normalize_cf_time_for_write(raw_time, raw_time_attrs)
             if time_index is None:
                 snap_desc = (
                     f"final snapshot (t={float(time_arr[resolved_idx]):g}s)"
@@ -307,8 +311,9 @@ def _write_any(path: Path, data, *, time_index: int | None = None):
         else:
             nc_fields = fields
             if time_bearing:
+                raw_time, raw_time_attrs = _resolve_selected_time_coord(data, time_bearing)
                 nc_time, nc_time_origin, nc_calendar = _normalize_cf_time_for_write(
-                    data.get("time"), data.get("time_attrs")
+                    raw_time, raw_time_attrs
                 )
                 nc_var_dims = {
                     name: (
