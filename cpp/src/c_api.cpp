@@ -19,6 +19,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -83,7 +84,7 @@ struct OpenLBMPreparedBasicState {
     std::unique_ptr<openlbm::BasicState> bs;
     std::vector<double> vor_s;
     std::vector<double> div_s;
-    bool committed = false;
+    bool consumed = false;
 };
 
 namespace {
@@ -1447,7 +1448,7 @@ int openlbm_prepare_basic_state_grid_checked(OpenLBMHandle* h, const double* u, 
             staged->bs = std::move(candidate_bs);
             staged->vor_s = std::move(prep.vor_s);
             staged->div_s = std::move(prep.div_s);
-            staged->committed = false;
+            staged->consumed = false;
             *out_prepared = staged.release();
             return 0;
         }
@@ -1469,20 +1470,20 @@ int openlbm_commit_prepared_basic_state(OpenLBMHandle* h, OpenLBMPreparedBasicSt
             throw std::invalid_argument(
                 "commit_prepared_basic_state: prepared basic state belongs to a different handle");
         }
-        if (prepared->committed || !prepared->bs) {
+        if (prepared->consumed || !prepared->bs) {
             throw std::invalid_argument(
-                "commit_prepared_basic_state: prepared basic state has already been committed");
+                "commit_prepared_basic_state: prepared basic state has already been committed or "
+                "consumed");
         }
 
+        static_assert(std::is_nothrow_move_constructible_v<std::vector<double>>,
+                      "std::vector<double> move construction must be noexcept");
         auto candidate_bs = std::move(prepared->bs);
-        prepared->committed = true;
-        finish_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, prepared->vor_s,
-                                       prepared->div_s, false);
+        auto vor_s = std::move(prepared->vor_s);
+        auto div_s = std::move(prepared->div_s);
+        prepared->consumed = true;
+        finish_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, vor_s, div_s, false);
         commit_prepared_basic_state(h, std::move(candidate_bs));
-        prepared->vor_s.clear();
-        prepared->vor_s.shrink_to_fit();
-        prepared->div_s.clear();
-        prepared->div_s.shrink_to_fit();
         return 0;
     });
 }

@@ -529,8 +529,10 @@ OPENLBM_C_API int openlbm_set_basic_state_grid_checked(OpenLBMHandle* handle, co
 /**
  * Opaque handle owning a validated, partially transformed grid-space basic state
  * returned by openlbm_prepare_basic_state_grid_checked() when sub-truncation
- * residuals exceed warn_threshold. Must be released with
- * openlbm_free_prepared_basic_state() whether or not it is committed.
+ * residuals exceed warn_threshold. Bound to the originating OpenLBMHandle*,
+ * which must remain alive until any openlbm_commit_prepared_basic_state() call
+ * completes. Must always be released with openlbm_free_prepared_basic_state()
+ * whether committed, failed, or uncommitted.
  */
 typedef struct OpenLBMPreparedBasicState OpenLBMPreparedBasicState;
 
@@ -558,16 +560,27 @@ openlbm_prepare_basic_state_grid_checked(OpenLBMHandle* handle, const double* u,
 
 /**
  * Finish diagnostics and commit a staged basic state produced by
- * openlbm_prepare_basic_state_grid_checked() for the same handle.
- * Rejects NULL pointers, mismatched handles, or already-committed staged handles
- * by returning -1 with an error message on handle while leaving committed state
- * intact. Caller still owns freeing `prepared` via
- * openlbm_free_prepared_basic_state().
+ * openlbm_prepare_basic_state_grid_checked() for the same live handle.
+ * - Lifetime: `handle` must be the same live OpenLBMHandle* that created
+ *   `prepared` (calling commit after openlbm_destroy(handle) is undefined
+ *   behavior).
+ * - Validation: NULL pointers or mismatched handles return -1 with an error
+ *   message on handle without mutating handle state or consuming `prepared`.
+ * - Single-use semantics: once a valid (handle, prepared) commit begins,
+ *   `prepared` is consumed even if finishing diagnostics or publishing to
+ *   `handle` fails (in which case `handle`'s previously committed basic state
+ *   and operator remain intact, and any subsequent commit attempt returns -1).
+ * - Ownership: caller always retains responsibility for freeing `prepared` via
+ *   openlbm_free_prepared_basic_state().
  */
 OPENLBM_C_API int openlbm_commit_prepared_basic_state(OpenLBMHandle* handle,
                                                       OpenLBMPreparedBasicState* prepared);
 
-/** Release a staged basic state handle (NULL is a no-op). */
+/**
+ * Release a staged basic state handle (NULL is a no-op). Does not access the
+ * originating OpenLBMHandle* and may safely be called before or after
+ * openlbm_destroy(handle).
+ */
 OPENLBM_C_API void openlbm_free_prepared_basic_state(OpenLBMPreparedBasicState* prepared);
 
 /** Copy current basic state grid fields into caller buffers (any pointer may be NULL). */

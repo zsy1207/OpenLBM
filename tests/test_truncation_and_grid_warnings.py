@@ -1379,3 +1379,88 @@ def test_staged_basic_state_c_api_validation_and_error_cases() -> None:
         finally:
             if staged.value:
                 lib.openlbm_free_prepared_basic_state(staged)
+
+        # Failed first valid commit (underflowing derived ps0 during finish_basic_state_diagnostics)
+        # preserves handle state/operator and consumes the staged handle (single-use).
+        bs_a_before_fail = {k: v.copy() for k, v in model_a.get_basic_state().items()}
+        x_spec = _make_wavenumber4_temp_perturbation(model_a, amplitude_k=1e-2)
+        y_a_before_fail = model_a.apply_operator(x_spec)
+        ps_subnormal = np.full(
+            (model_a.nlat, model_a.nlon), np.nextafter(0.0, 1.0), dtype=np.float64
+        )
+        ps_subnormal_ptr = ps_subnormal.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        staged_fail = ctypes.c_void_p()
+        exceeded_fail = ctypes.c_int(0)
+        try:
+            assert (
+                lib.openlbm_prepare_basic_state_grid_checked(
+                    ha,
+                    u_ptr,
+                    None,
+                    None,
+                    ps_subnormal_ptr,
+                    1e-6,
+                    None,
+                    ctypes.byref(exceeded_fail),
+                    ctypes.byref(staged_fail),
+                )
+                == 0
+            )
+            assert exceeded_fail.value == 1
+            assert staged_fail.value is not None
+
+            assert lib.openlbm_commit_prepared_basic_state(ha, staged_fail) == -1
+            assert "derived ps0 must be finite and strictly positive" in lib.openlbm_last_error(
+                ha
+            ).decode("utf-8")
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_array_equal(model_a.get_basic_state()[key], bs_a_before_fail[key])
+            np.testing.assert_array_equal(model_a.apply_operator(x_spec), y_a_before_fail)
+
+            # Subsequent commit attempt must be rejected because the failed first valid commit
+            # consumed the stage.
+            assert lib.openlbm_commit_prepared_basic_state(ha, staged_fail) == -1
+            assert "already been committed or consumed" in lib.openlbm_last_error(ha).decode(
+                "utf-8"
+            )
+            for key in ("u", "v", "T", "ps"):
+                np.testing.assert_array_equal(model_a.get_basic_state()[key], bs_a_before_fail[key])
+            np.testing.assert_array_equal(model_a.apply_operator(x_spec), y_a_before_fail)
+        finally:
+            if staged_fail.value:
+                lib.openlbm_free_prepared_basic_state(staged_fail)
+
+    # Freeing a staged handle after its owning OpenLBMHandle has been destroyed is safe.
+    staged_after_destroy = ctypes.c_void_p()
+    exceeded_after_destroy = ctypes.c_int(0)
+    with DryLBM(truncation=15, nlev=5, num_threads=1, pi_damping=1e-6) as temp_model:
+        temp_lib = temp_model._lib
+        temp_h = temp_model._require_handle()
+        lat_rad = np.deg2rad(temp_model.lat)
+        lon_rad = np.deg2rad(temp_model.lon)
+        env = np.cos(lat_rad)[:, None] ** 2
+        m20 = env * np.cos(20.0 * lon_rad)[None, :]
+        u_temp = np.ascontiguousarray(
+            np.broadcast_to(
+                (10.0 * m20)[None, :, :], (temp_model.nlev, temp_model.nlat, temp_model.nlon)
+            )
+        )
+        u_temp_ptr = u_temp.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        assert (
+            temp_lib.openlbm_prepare_basic_state_grid_checked(
+                temp_h,
+                u_temp_ptr,
+                None,
+                None,
+                None,
+                1e-6,
+                None,
+                ctypes.byref(exceeded_after_destroy),
+                ctypes.byref(staged_after_destroy),
+            )
+            == 0
+        )
+        assert exceeded_after_destroy.value == 1
+        assert staged_after_destroy.value is not None
+    # temp_model handle is now destroyed; freeing staged_after_destroy must remain safe
+    temp_lib.openlbm_free_prepared_basic_state(staged_after_destroy)
