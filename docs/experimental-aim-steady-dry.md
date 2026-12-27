@@ -61,7 +61,7 @@ from openlbm.legacy_aim_steady import LegacyAIMSteadyDry
 
 with LegacyAIMSteadyDry.from_model(
     full_model,
-    delta=2400,
+    dt=2400,
     classic_omit_cross_ke=True,
     subtract_arithmetic_temperature_mean=True,
     vor_tau_days=1000,
@@ -75,13 +75,18 @@ with LegacyAIMSteadyDry.from_model(
     # Explicit projection: this removes n=0 in *every* row. Inspect or retain
     # original forcing first if global-mean forcing is scientifically relevant.
     f = solver.project(f_spec)
-    result = solver.solve(f, tol=1e-10, restart=128, max_iter=512)
+    result = solver.solve(f_spec=f, tol=1e-10, restart=128, max_iter=512)
     if not result.converged:
         raise RuntimeError(result.termination)
     print(result.relative_projected_discrete_residual)
     print(result.relative_unprojected_modern_residual)
-    response = solver.grid_response(result.state_spec)  # physical pressure anomaly Pa
+    response = solver.grid_response(x_spec=result.state_spec)  # canonical {'u', 'v', 'T', 'ps'} (Pa)
 ```
+
+*(Post-`0.2.0`, `main`)*: `dt`, `x_spec`, and `f_spec` are the canonical parameter
+names (`delta`, `state_spec`, and `forcing_spec` remain accepted as
+backward-compatible aliases emitting `DeprecationWarning`), and
+`grid_response(...)` returns canonical key `'ps'` (`'ps_Pa'` is deprecated).
 
 ### Manual two-model setup (advanced)
 
@@ -100,7 +105,7 @@ zone_model.set_basic_state(
     warn_subtruncation=False,
 )
 options = dict(
-    delta=2400,
+    dt=2400,
     classic_omit_cross_ke=True,
     subtract_arithmetic_temperature_mean=True,
     vor_tau_days=1000,
@@ -119,12 +124,12 @@ solver = LegacyAIMSteadyDry(
 # Explicit projection: this removes n=0 in *every* row. Inspect or retain
 # original forcing first if global-mean forcing is scientifically relevant.
 f = full.project(f_spec)
-result = solver.solve(f, tol=1e-10, restart=128, max_iter=512)
+result = solver.solve(f_spec=f, tol=1e-10, restart=128, max_iter=512)
 if not result.converged:
     raise RuntimeError(result.termination)
 print(result.relative_projected_discrete_residual)
 print(result.relative_unprojected_modern_residual)
-response = full.grid_response(result.state_spec)  # physical pressure anomaly Pa
+response = full.grid_response(x_spec=result.state_spec)  # canonical {'u', 'v', 'T', 'ps'} (Pa)
 solver.close()  # releases cached factors; leaves full_model and zone_model open
 ```
 

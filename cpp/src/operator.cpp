@@ -8,7 +8,6 @@
 #include "damping_floor.hpp"
 #include "flush_denormals.hpp"
 #include "operator_kernels.hpp"
-#include "vertical_recurrence_detail.hpp"
 #include "zonal_preconditioner.hpp"
 
 #include <algorithm>
@@ -107,75 +106,6 @@ int resolve_schur_cutoff(int T, int default_cutoff) noexcept {
         }
     }
     return std::clamp(cutoff, 0, T);
-}
-
-// Back-substitute T and pi in O(K) for a packed [level][mode] tile using the top-to-bottom
-// C_gw prefix recurrence, fusing x_div and x_T scatters and reusing column_div for x_pi.
-template <int Width>
-void backsub_cgw_and_scatter_tile(const Grid& grid, int B, int n, bool has_m0, int npairs,
-                                  const int* OPENLBM_RESTRICT pair_idx, double alpha,
-                                  double alpha_inv_a_pi, const double* OPENLBM_RESTRICT T0,
-                                  const double* OPENLBM_RESTRICT inv_a_T,
-                                  const double* OPENLBM_RESTRICT D_sol_buf,
-                                  const double* OPENLBM_RESTRICT rT_hat_buf,
-                                  const double* OPENLBM_RESTRICT rpi_hat_buf,
-                                  double* OPENLBM_RESTRICT x_div, double* OPENLBM_RESTRICT x_T,
-                                  double* OPENLBM_RESTRICT x_pi) noexcept {
-    const int K = grid.nlev;
-    const std::size_t B_sz = static_cast<std::size_t>(B);
-    const std::size_t nmodes_sz = static_cast<std::size_t>(grid.nmodes);
-    const int b0 = has_m0 ? 1 : 0;
-
-    // 1. Column-integrated divergence in canonical top-to-bottom order
-    double column_div[Width] = {};
-    for (int p = 0; p < K; ++p) {
-        const int k = grid.top_to_bot[p];
-        const double ds = grid.dsigma_tb[p];
-        const double* OPENLBM_RESTRICT D_k = D_sol_buf + static_cast<std::size_t>(k) * B_sz;
-        for (int b = 0; b < B; ++b) {
-            column_div[b] += ds * D_k[b];
-        }
-    }
-
-    // 2. O(K) C_gw back-substitution for T fused with x_div and x_T scatter
-    double T_row[Width];
-    apply_cgw_tile<Width>(
-        grid, B, T0, D_sol_buf, B_sz, column_div,
-        [&](int k, int b, double adiabatic, double vertical_flux) noexcept {
-            const std::size_t ku = static_cast<std::size_t>(k);
-            const double cgw_d = -adiabatic - vertical_flux;
-            T_row[b] =
-                rT_hat_buf[ku * B_sz + static_cast<std::size_t>(b)] + (alpha * inv_a_T[k]) * cgw_d;
-        },
-        [&](int k) noexcept {
-            const std::size_t ku = static_cast<std::size_t>(k);
-            const double* OPENLBM_RESTRICT D_k = D_sol_buf + ku * B_sz;
-            double* OPENLBM_RESTRICT xd_k = x_div + ku * nmodes_sz;
-            double* OPENLBM_RESTRICT xt_k = x_T + ku * nmodes_sz;
-            if (has_m0) {
-                xd_k[n] = D_k[0];
-                xt_k[n] = T_row[0];
-            }
-            for (int j = 0; j < npairs; ++j) {
-                const int idx = pair_idx[j];
-                const int b = b0 + 2 * j;
-                xd_k[idx] = D_k[b];
-                xd_k[idx + 1] = D_k[b + 1];
-                xt_k[idx] = T_row[b];
-                xt_k[idx + 1] = T_row[b + 1];
-            }
-        });
-
-    // 3. Back-substitute and scatter pi reusing column_div
-    if (has_m0) {
-        x_pi[n] = rpi_hat_buf[0] - alpha_inv_a_pi * column_div[0];
-    }
-    for (int j = 0; j < npairs; ++j) {
-        const int idx = pair_idx[j];
-        const int b = b0 + 2 * j;
-        x_pi[idx] = rpi_hat_buf[b] - alpha_inv_a_pi * column_div[b];
-        x_pi[idx + 1] = rpi_hat_buf[b + 1] - alpha_inv_a_pi * column_div[b + 1];
-    }
 }
 
 inline double safe_imex_denom(double val) noexcept {
@@ -287,49 +217,6 @@ void lu_solve(int n, const T* OPENLBM_RESTRICT LU, const int* OPENLBM_RESTRICT p
     }
     for (int i = 0; i < n; ++i)
         b[i] = x[i];
-}
-
-// Solve LU * X = RHS for B contiguous right-hand sides stored in [n][B] row-major layout.
-// Writes solution directly to x (size n * B); rhs and x must not alias.
-void lu_solve_multi(int n, int B, const double* OPENLBM_RESTRICT LU,
-                    const int* OPENLBM_RESTRICT piv, const double* OPENLBM_RESTRICT rhs,
-                    double* OPENLBM_RESTRICT x) {
-    const std::size_t n_sz = static_cast<std::size_t>(n);
-    const std::size_t B_sz = static_cast<std::size_t>(B);
-
-    for (int i = 0; i < n; ++i) {
-        const double* OPENLBM_RESTRICT src = rhs + static_cast<std::size_t>(piv[i]) * B_sz;
-        double* OPENLBM_RESTRICT dst = x + static_cast<std::size_t>(i) * B_sz;
-        for (int b = 0; b < B; ++b) {
-            dst[b] = src[b];
-        }
-    }
-    for (int i = 0; i < n; ++i) {
-        double* OPENLBM_RESTRICT xi = x + static_cast<std::size_t>(i) * B_sz;
-        const double* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n_sz;
-        for (int j = 0; j < i; ++j) {
-            const double lij = row[j];
-            const double* OPENLBM_RESTRICT xj = x + static_cast<std::size_t>(j) * B_sz;
-            for (int b = 0; b < B; ++b) {
-                xi[b] -= lij * xj[b];
-            }
-        }
-    }
-    for (int i = n - 1; i >= 0; --i) {
-        double* OPENLBM_RESTRICT xi = x + static_cast<std::size_t>(i) * B_sz;
-        const double* OPENLBM_RESTRICT row = LU + static_cast<std::size_t>(i) * n_sz;
-        for (int j = i + 1; j < n; ++j) {
-            const double uij = row[j];
-            const double* OPENLBM_RESTRICT xj = x + static_cast<std::size_t>(j) * B_sz;
-            for (int b = 0; b < B; ++b) {
-                xi[b] -= uij * xj[b];
-            }
-        }
-        const double inv_diag = 1.0 / row[i];
-        for (int b = 0; b < B; ++b) {
-            xi[b] *= inv_diag;
-        }
-    }
 }
 
 // Spectral tile length (real coefficients) for level-summation kernels.
@@ -2130,7 +2017,8 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
                         }
                     }
 
-                    lu_solve_multi(dim, B, full_LU, full_piv, fb_rhs.data(), fb_sol.data());
+                    detail::dispatch_lu_solve_multi(dim, B, full_LU, full_piv, fb_rhs.data(),
+                                                    fb_sol.data());
 
                     for (int k = 0; k < K; ++k) {
                         const std::size_t ku = static_cast<std::size_t>(k);
@@ -2213,14 +2101,14 @@ void LinearOperator::solve_imex_step(double alpha, const double* rhs, double* x_
                 // Form reduced divergence RHS:
                 // rD_tilde[k, b] = rD[k, b] + neg_alpha_lam * (sum_m G[k, m]*rT_hat[m, b] +
                 // r_gas*T0[k]*rpi_hat[b])
-                add_hydrostatic_tile<kImexBatchTile>(grid_, B, neg_alpha_lam, T0, rpi_hat_buf,
-                                                     rT_hat_buf, rD_buf);
+                detail::dispatch_add_hydrostatic_tile(grid_, B, neg_alpha_lam, T0, rpi_hat_buf,
+                                                      rT_hat_buf, rD_buf);
 
                 // Solve S_n * D_sol = rD_tilde for all B right-hand sides
-                lu_solve_multi(K, B, LU, piv, rD_buf, D_sol_buf);
+                detail::dispatch_lu_solve_multi(K, B, LU, piv, rD_buf, D_sol_buf);
 
                 // O(K) C_gw back-substitution for T and pi fused with x_div, x_T, x_pi scatters
-                backsub_cgw_and_scatter_tile<kImexBatchTile>(
+                detail::dispatch_backsub_cgw_and_scatter_tile(
                     grid_, B, n, has_m0, npairs, idx_buf, alpha, alpha_inv_a_pi, T0, inv_a_T,
                     D_sol_buf, rT_hat_buf, rpi_hat_buf, x_div, x_T, x_pi);
 

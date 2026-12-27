@@ -31,7 +31,7 @@ python3 -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2
 python -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2.0/openlbm-0.2.0-py3-none-win_amd64.whl
 ```
 
-> **Released `0.2.0` vs. `main`**: `pip install openlbm` installs `0.2.0`. Post-`0.2.0` features on `main` (`VerticalScheme.ARAKAWA_SUAREZ`, `hdiff_momentum_mode="historical_shifted"`, `transient_only`, NetCDF4/xarray persistence of damping/hyper-diffusion settings and custom six-constant `physical_constants`, and newer CLI flags) require a `main` source install.
+> **Released `0.2.0` vs. `main`**: `pip install openlbm` installs `0.2.0`. Post-`0.2.0` features on `main` (`VerticalScheme.ARAKAWA_SUAREZ`, `hdiff_momentum_mode="historical_shifted"`, `transient_only`, NetCDF4/xarray persistence of damping/hyper-diffusion settings and custom six-constant `physical_constants`, in-package reanalysis preparation via `openlbm.reanalysis` / `prepare_basic_state` and opt-in `convert_units=True` / `convert_fields_to_si`, xarray CF trajectory export and restarts via `to_xarray(..., time_origin=..., calendar=...)` / `read_forcing_xarray` / `read_state_xarray` / `integrate(..., initial_state=ds)`, harmonized legacy keywords `dt`/`ps`/`x_spec`/`f_spec`, and newer CLI flags) require a `main` source install.
 
 For editable development from a local checkout (adding test, lint, and formatting tools):
 
@@ -185,6 +185,55 @@ with DryLBM.from_grib("basic_state.grib2", vertical_scheme=VerticalScheme.SIMMON
     assert m_grib.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
 ```
 
+### xarray Trajectories, Restarts & Unit Conversion (`main`)
+
+On `main`, `DryLBM.to_xarray(..., time_origin=..., calendar=...)` exports multi-step `integrate(...)` trajectories with CF-1.8 time coordinates, `read_forcing_xarray(...)` and `read_state_xarray(...)` load forcings and time-indexed snapshots directly from `xarray.Dataset` objects, and `integrate(..., initial_state=ds)` accepts a single-snapshot `xarray.Dataset` directly for restarts:
+
+```python
+import numpy as np
+import xarray as xr
+from openlbm import DryLBM, TimeScheme
+
+with DryLBM(truncation=7, nlev=5, transient_only=True) as model:
+    # Build a CF-labeled heating dataset in K day-1 and load it with opt-in unit conversion
+    heating_k_day = np.zeros((model.nlev, model.nlat, model.nlon))
+    heating_k_day[2] = 2.0 * np.cos(np.deg2rad(model.lat))[:, None]
+    forcing_ds = xr.Dataset(
+        {"forcing_T": (("sigma", "lat", "lon"), heating_k_day, {"units": "K day-1"})},
+        coords={"sigma": model.sigma, "lat": model.lat, "lon": model.lon},
+    )
+    forcing = model.read_forcing_xarray(forcing_ds, convert_units=True)
+
+    # Integrate and export a multi-step trajectory with CF-1.8 time metadata
+    traj = model.integrate(
+        forcing_T=forcing["forcing_T"],
+        dt=1800.0,
+        nsteps=4,
+        output_interval=2,
+        include_initial=True,
+        scheme=TimeScheme.SEMI_IMPLICIT,
+    )
+    traj_ds = model.to_xarray(
+        traj, time_origin="2000-01-01 00:00:00", calendar="proleptic_gregorian"
+    )
+
+    # Read back a specific snapshot with read_state_xarray, or restart directly from an xarray.Dataset
+    last_state = model.read_state_xarray(traj_ds, time_index=-1)
+    restarted = model.integrate(
+        initial_state=traj_ds.isel(time=-1),
+        dt=1800.0,
+        nsteps=2,
+        scheme=TimeScheme.SEMI_IMPLICIT,
+    )
+    assert last_state["T"].shape == restarted["T"].shape
+```
+
+All `DryLBM` loaders (`from_netcdf`, `from_grib`, `from_xarray`, `read_forcing`, `read_forcing_xarray`, `read_state`, `read_state_xarray`) default to strict SI validation (`convert_units=False`) and accept opt-in `convert_units=True` to convert recognized CF units (such as `hPa`, `degC`, or `K day-1`) to SI in memory; `openlbm.convert_fields_to_si` exposes the same conversion directly for field dictionaries.
+
+### Reanalysis Basic-State Preparation (`main`)
+
+Installed wheel and package users can prepare pressure-level or hybrid-sigma-pressure ERA5/NCEP/CMIP datasets onto native `DryLBM` sigma and Gaussian grids directly in Python via `openlbm.prepare_basic_state` and the composable helpers in `openlbm.reanalysis` (`regrid_horizontal_to_gaussian`, `interpolate_pressure_to_sigma`, `interpolate_hybrid_to_sigma`), without cloning the repository. See [Reanalysis-driven transient experiments](docs/reanalysis_experiments.md#prepare-your-own-inputs) for usage details and scientific guardrails.
+
 ### Variable Naming, CF Metadata & Forcing Migration
 
 Basic-state loaders accept canonical names (`u`, `v`, `T`, `ps`) and CF-1.8 geographic aliases, while forcing loaders require explicit tendency names (`forcing_vor`, `forcing_div`, `forcing_T`, `forcing_ps`), tendency aliases, or CF tendency metadata in SI units on sigma levels.
@@ -211,7 +260,7 @@ See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#vertical-discretization
 - [Independent Gaussian harmonic diagnostics for dry-model comparison](validation/legacy_alignment/README.md) — NumPy-only diagnostic suite for strictly dry daily anomaly archives on native Gaussian grids.
 - [Historical LBM comparison: dry-only protocol](examples/legacy_comparison/README.md) — Dry heating-only comparison templates, provenance rules, and a [measured historical dry TINTGR snapshot](examples/legacy_comparison/measured-historical-dry-e0355b10.md).
 - [Matsuno-Gill quickstart example](examples/matsuno_gill_quickstart.py) — Source-checkout example (not packaged in binary wheels) running a self-contained steady-state and transient experiment with `numpy` and `openlbm`, with optional `--write-forcing`, `--write-basic-state`, and `--write-response` NetCDF4 exports.
-- [Reanalysis basic-state preparation example](examples/prepare_reanalysis_basic_state.py) — Converts pressure-level ERA5/NCEP NetCDF inputs (`u`, `v`, `T`, true surface pressure `ps`, and optional 2 m `T` / 10 m `u`/`v` anchors) onto native OpenLBM sigma and Gaussian grids using only `numpy`, `xarray`, and `openlbm` (supports `--demo`).
+- [Reanalysis basic-state preparation](docs/reanalysis_experiments.md#prepare-your-own-inputs) — Wheel-compatible Python workflow via `openlbm.prepare_basic_state` and `openlbm.reanalysis` helpers (`regrid_horizontal_to_gaussian`, `interpolate_pressure_to_sigma`, `interpolate_hybrid_to_sigma`) to convert pressure-level or hybrid-level ERA5/NCEP NetCDF/xarray inputs (`u`, `v`, `T`, true surface pressure `ps`, and optional 2 m `T` / 10 m `u`/`v` anchors) onto native OpenLBM sigma and Gaussian grids; [examples/prepare_reanalysis_basic_state.py](examples/prepare_reanalysis_basic_state.py) provides an optional source-checkout CLI wrapper (not packaged in binary wheels, supports `--demo`).
 - [T42L20 reanalysis transient example](examples/reanalysis_transient.py) — Runnable transient integration script for user-supplied native-sigma reanalysis data.
 - [Fu et al. (2024) heating reconstruction example](examples/reconstruct_fu_forcing.py) — Constrained heating candidate digitization script from user-supplied Fig. S8 EPS.
 

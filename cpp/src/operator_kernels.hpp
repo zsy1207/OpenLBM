@@ -108,4 +108,22 @@ OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_apply_phase4_tile, apply_phase4_
 OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_apply_rest_m, apply_rest_m_impl,
                                  (const detail::ApplyRestContext& ctx, int m), (ctx, m));
 
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_lu_solve_multi, lu_solve_multi_impl,
+                                 (int n, int B, const double* LU, const int* piv, const double* rhs,
+                                  double* x),
+                                 (n, B, LU, piv, rhs, x));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_add_hydrostatic_tile, add_hydrostatic_tile_impl,
+                                 (const Grid& grid, int B, double scale, const double* T0,
+                                  const double* pi, const double* temperature, double* out),
+                                 (grid, B, scale, T0, pi, temperature, out));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(
+    void, dispatch_backsub_cgw_and_scatter_tile, backsub_cgw_and_scatter_tile_impl,
+    (const Grid& grid, int B, int n, bool has_m0, int npairs, const int* pair_idx, double alpha,
+     double alpha_inv_a_pi, const double* T0, const double* inv_a_T, const double* D_sol_buf,
+     const double* rT_hat_buf, const double* rpi_hat_buf, double* x_div, double* x_T, double* x_pi),
+    (grid, B, n, has_m0, npairs, pair_idx, alpha, alpha_inv_a_pi, T0, inv_a_T, D_sol_buf,
+     rT_hat_buf, rpi_hat_buf, x_div, x_T, x_pi));
+
 #endif // OPENLBM_OPERATOR_KERNELS_HPP
