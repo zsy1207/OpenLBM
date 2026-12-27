@@ -903,49 +903,50 @@ inline KrylovRhsStatus init_krylov_rhs(const double* OPENLBM_RESTRICT f_spec,
     return KrylovRhsStatus::Ready;
 }
 
-// Note: work and res_out may alias (e.g., in-place u_tmp in solve_bicgstab).
-inline void eval_physical_and_pinned_residuals(const EquationScale& eq, const LinearOperator& op,
-                                               const double* x, const double* b, double b_norm,
-                                               double b_sc_norm, bool use_unscaled,
-                                               std::size_t pi0_off, double pin_rate, double* work,
-                                               double* res_out, std::size_t N, int& matvecs,
-                                               double& phys_abs_res, double& phys_rel_res,
-                                               double& pinned_abs_res, double& pinned_rel_res) {
-    op.apply(x, work);
-    ++matvecs;
-    if (use_unscaled) {
-        for (std::size_t i = 0; i < N; ++i) {
-            res_out[i] = b[i] - work[i];
+// Apply prior Givens rotations to Hessenberg column `col_idx`, compute and append the new
+// rotation (cj, sj), update `h_col` and `g`, and return the rotation denominator.
+inline double apply_givens_rotation(double* h_col, int col_idx, std::vector<double>& cs,
+                                    std::vector<double>& sn, std::vector<double>& g) {
+    for (int i = 0; i < col_idx; ++i) {
+        const double h1 = h_col[i];
+        const double h2 = h_col[i + 1];
+        const std::size_t ui = static_cast<std::size_t>(i);
+        h_col[i] = cs[ui] * h1 + sn[ui] * h2;
+        h_col[i + 1] = -sn[ui] * h1 + cs[ui] * h2;
+    }
+
+    const double hj = h_col[col_idx];
+    const double hj1 = h_col[col_idx + 1];
+    const double denom = std::hypot(hj, hj1);
+    double cj = 1.0, sj = 0.0;
+    if (denom > 0.0) {
+        cj = hj / denom;
+        sj = hj1 / denom;
+    }
+    cs.push_back(cj);
+    sn.push_back(sj);
+    h_col[col_idx] = cj * hj + sj * hj1;
+    h_col[col_idx + 1] = 0.0;
+
+    const double gj = g[static_cast<std::size_t>(col_idx)];
+    g[static_cast<std::size_t>(col_idx)] = cj * gj;
+    g.push_back(-sj * gj);
+    return denom;
+}
+
+// Back-substitution for upper-triangular column-major Hessenberg H[0..m-1][0..m-1] y = g[0..m-1].
+inline void solve_upper_triangular_hessenberg(const std::vector<std::vector<double>>& H,
+                                              const std::vector<double>& g, int m,
+                                              std::vector<double>& y) {
+    y.assign(static_cast<std::size_t>(m), 0.0);
+    for (int i = m - 1; i >= 0; --i) {
+        double s = g[static_cast<std::size_t>(i)];
+        for (int k = i + 1; k < m; ++k) {
+            s -= H[static_cast<std::size_t>(k)][static_cast<std::size_t>(i)] *
+                 y[static_cast<std::size_t>(k)];
         }
-        phys_abs_res = norm2(res_out, N);
-        phys_rel_res = phys_abs_res / b_norm;
-        if (pin_rate > 0.0) {
-            res_out[pi0_off] += pin_rate * x[pi0_off];
-            pinned_abs_res = norm2(res_out, N);
-            pinned_rel_res = pinned_abs_res / b_norm;
-        } else {
-            pinned_abs_res = phys_abs_res;
-            pinned_rel_res = phys_rel_res;
-        }
-    } else {
-        // Save raw physical pi0 residual before res_out overwrites work (work and res_out may
-        // alias) so the gauge-pin cancellation happens in raw units before energy scaling.
-        const double pi0_raw_phys =
-            (pin_rate > 0.0 && pi0_off < N) ? (b[pi0_off] - work[pi0_off]) : 0.0;
-        const double* wp = eq.w.data();
-        for (std::size_t i = 0; i < N; ++i) {
-            res_out[i] = wp[i] * (b[i] - work[i]);
-        }
-        phys_abs_res = norm2(res_out, N);
-        phys_rel_res = phys_abs_res / b_sc_norm;
-        if (pin_rate > 0.0) {
-            res_out[pi0_off] = wp[pi0_off] * (pi0_raw_phys + pin_rate * x[pi0_off]);
-            pinned_abs_res = norm2(res_out, N);
-            pinned_rel_res = pinned_abs_res / b_sc_norm;
-        } else {
-            pinned_abs_res = phys_abs_res;
-            pinned_rel_res = phys_rel_res;
-        }
+        const double diag = H[static_cast<std::size_t>(i)][static_cast<std::size_t>(i)];
+        y[static_cast<std::size_t>(i)] = (std::abs(diag) > 1e-300) ? (s / diag) : 0.0;
     }
 }
 
@@ -1287,31 +1288,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
                 const double h_next = orthogonalizer_d.step(V_d, j, w, h_col);
                 h_col[j + 1] = h_next;
 
-                // Apply previous Givens rotations to column j of H
-                for (int i = 0; i < j; ++i) {
-                    const double h1 = h_col[i];
-                    const double h2 = h_col[i + 1];
-                    h_col[i] = cs[i] * h1 + sn[i] * h2;
-                    h_col[i + 1] = -sn[i] * h1 + cs[i] * h2;
-                }
-
-                // Compute new Givens rotation
-                const double hj = h_col[j];
-                const double hj1 = h_col[j + 1];
-                const double denom = std::hypot(hj, hj1);
-                double cj = 1.0, sj = 0.0;
-                if (denom > 0.0) {
-                    cj = hj / denom;
-                    sj = hj1 / denom;
-                }
-                cs.push_back(cj);
-                sn.push_back(sj);
-                h_col[j] = cj * hj + sj * hj1;
-                h_col[j + 1] = 0.0;
-
-                const double gj = g[static_cast<std::size_t>(j)];
-                g[static_cast<std::size_t>(j)] = cj * gj;
-                g.push_back(-sj * gj);
+                const double denom = apply_givens_rotation(h_col, j, cs, sn, g);
 
                 ++j;
                 if (!std::isfinite(g[static_cast<std::size_t>(j)]) || !std::isfinite(h_next) ||
@@ -1464,29 +1441,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
                     const double h_next = orthogonalizer_f.norm_det(wp);
                     h_col[col_idx + 1] = h_next;
 
-                    for (int i = 0; i < col_idx; ++i) {
-                        const double h1 = h_col[i];
-                        const double h2 = h_col[i + 1];
-                        h_col[i] = cs[i] * h1 + sn[i] * h2;
-                        h_col[i + 1] = -sn[i] * h1 + cs[i] * h2;
-                    }
-
-                    const double hj = h_col[col_idx];
-                    const double hj1 = h_col[col_idx + 1];
-                    const double denom = std::hypot(hj, hj1);
-                    double cj = 1.0, sj = 0.0;
-                    if (denom > 0.0) {
-                        cj = hj / denom;
-                        sj = hj1 / denom;
-                    }
-                    cs.push_back(cj);
-                    sn.push_back(sj);
-                    h_col[col_idx] = cj * hj + sj * hj1;
-                    h_col[col_idx + 1] = 0.0;
-
-                    const double gj = g[static_cast<std::size_t>(col_idx)];
-                    g[static_cast<std::size_t>(col_idx)] = cj * gj;
-                    g.push_back(-sj * gj);
+                    const double denom = apply_givens_rotation(h_col, col_idx, cs, sn, g);
 
                     j = col_idx + 1;
                     const double cur_res = std::abs(g[static_cast<std::size_t>(j)]);
@@ -1520,16 +1475,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
         }
 
         // Back-substitution for upper-triangular H[0..j-1][0..j-1] y = g[0..j-1]
-        y_sol.assign(static_cast<std::size_t>(j), 0.0);
-        for (int i = j - 1; i >= 0; --i) {
-            double s = g[static_cast<std::size_t>(i)];
-            for (int k = i + 1; k < j; ++k) {
-                s -= H[static_cast<std::size_t>(k)][static_cast<std::size_t>(i)] *
-                     y_sol[static_cast<std::size_t>(k)];
-            }
-            const double diag = H[static_cast<std::size_t>(i)][static_cast<std::size_t>(i)];
-            y_sol[static_cast<std::size_t>(i)] = (std::abs(diag) > 1e-300) ? (s / diag) : 0.0;
-        }
+        solve_upper_triangular_hessenberg(H, g, j, y_sol);
 
         // Accumulate dx = M^{-1} V[:, 0..j_arn-1] * y + sum_p y[m_arn+p] * Z_aug[p]
         const int j_arn = std::min(j, m_arnoldi);
@@ -1564,10 +1510,10 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
 
         // One physical matvec per cycle provides both diagnostics and
         // the next pinned residual. No additional final matvec is needed.
-        eval_physical_and_pinned_residuals(
-            eq, op, x_spec, b.data(), b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate, w,
-            use_unscaled ? u_tmp.data() : w, N, matvecs, phys_abs_res, phys_rel_res, pinned_abs_res,
-            pinned_rel_res);
+        detail::eval_physical_and_pinned_residuals(
+            eq.w.data(), op, x_spec, b.data(), b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate,
+            w, use_unscaled ? u_tmp.data() : w, N, matvecs, phys_abs_res, phys_rel_res,
+            pinned_abs_res, pinned_rel_res, norm2);
         if (((!refresh_only || !use_unscaled) && pinned_rel_res <= tol) ||
             !std::isfinite(pinned_rel_res) || total_iter == max_iter) {
             break;
@@ -1911,31 +1857,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
                 H_rot.emplace_back(H_raw.back());
                 double* h_col = H_rot.back().data();
 
-                // Apply previous Givens rotations to column j of H_rot
-                for (int i = 0; i < j; ++i) {
-                    const double h1 = h_col[i];
-                    const double h2 = h_col[i + 1];
-                    h_col[i] = cs[i] * h1 + sn[i] * h2;
-                    h_col[i + 1] = -sn[i] * h1 + cs[i] * h2;
-                }
-
-                // Compute new Givens rotation
-                const double hj = h_col[j];
-                const double hj1 = h_col[j + 1];
-                const double denom = std::hypot(hj, hj1);
-                double cj = 1.0, sj = 0.0;
-                if (denom > 0.0) {
-                    cj = hj / denom;
-                    sj = hj1 / denom;
-                }
-                cs.push_back(cj);
-                sn.push_back(sj);
-                h_col[j] = cj * hj + sj * hj1;
-                h_col[j + 1] = 0.0;
-
-                const double gj = g[static_cast<std::size_t>(j)];
-                g[static_cast<std::size_t>(j)] = cj * gj;
-                g.push_back(-sj * gj);
+                const double denom = apply_givens_rotation(h_col, j, cs, sn, g);
 
                 ++j;
                 const bool non_finite = !std::isfinite(g[static_cast<std::size_t>(j)]) ||
@@ -1967,16 +1889,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
         }
 
         // Back-substitution for upper-triangular H_rot[0..j-1][0..j-1] y2 = g[0..j-1]
-        y2.assign(static_cast<std::size_t>(j), 0.0);
-        for (int i = j - 1; i >= 0; --i) {
-            double s = g[static_cast<std::size_t>(i)];
-            for (int l = i + 1; l < j; ++l) {
-                s -= H_rot[static_cast<std::size_t>(l)][static_cast<std::size_t>(i)] *
-                     y2[static_cast<std::size_t>(l)];
-            }
-            const double diag = H_rot[static_cast<std::size_t>(i)][static_cast<std::size_t>(i)];
-            y2[static_cast<std::size_t>(i)] = (std::abs(diag) > 1e-300) ? (s / diag) : 0.0;
-        }
+        solve_upper_triangular_hessenberg(H_rot, g, j, y2);
 
         // Combine recycled coefficients y1 = D_k^{-1} * (c_proj - B * y2) with y2
         const int m_total = k_cur + j;
@@ -2025,10 +1938,10 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
 
         // One physical matvec per cycle provides both diagnostics and
         // the next pinned residual. No additional final matvec is needed.
-        eval_physical_and_pinned_residuals(eq, op, x_spec, b, b_norm, b_sc_norm, use_unscaled,
-                                           pi0_off, pin_rate, w, use_unscaled ? u_tmp : w, N,
-                                           matvecs, phys_abs_res, phys_rel_res, pinned_abs_res,
-                                           pinned_rel_res);
+        detail::eval_physical_and_pinned_residuals(
+            eq.w.data(), op, x_spec, b, b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate, w,
+            use_unscaled ? u_tmp : w, N, matvecs, phys_abs_res, phys_rel_res, pinned_abs_res,
+            pinned_rel_res, norm2);
         if (pinned_rel_res <= tol || !std::isfinite(pinned_rel_res) || total_iter == max_iter) {
             break;
         }

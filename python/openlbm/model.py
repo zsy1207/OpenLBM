@@ -3542,50 +3542,20 @@ class DryLBM:
             attrs = data.get("attrs") or {}
             var_vtypes = data.get("var_vertical_coord_types")
             attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
-            orig_var_dims = data.get("var_dims") or {}
-            time_dims = data.get("time_dims")
-
-            _validate_selected_time_axes(
-                data,
-                tuple(key for key in resolved.values() if key is not None),
-            )
 
             sliced_fields: dict[str, np.ndarray] = dict(data["fields"])
-            sliced_var_dims: dict[str, tuple[str, ...]] = dict(orig_var_dims)
             sliced_2d_keys: set[str] = set()
 
             for target_name, key in resolved.items():
                 if key is None:
                     continue
                 arr = _unmask_float64(data["fields"][key])
-                dims = tuple(orig_var_dims.get(key, ()))
                 expected_ndim = 2 if target_name == "ps" else 3
-                if len(dims) == expected_ndim + 1 and dims and _is_time_dim(dims[0], time_dims):
-                    ntime = int(arr.shape[0])
-                    if idx < -ntime or idx >= ntime:
-                        raise ValueError(
-                            f"time_index={idx} is out of bounds for field '{target_name}' "
-                            f"with time dimension of length {ntime}"
-                        )
-                    arr = np.ascontiguousarray(arr[idx])
-                    sliced_var_dims[key] = dims[1:]
-                elif (
-                    len(dims) == expected_ndim
-                    and dims
-                    and _is_time_dim(dims[0], time_dims)
-                    and arr.shape[0] > 1
-                ):
+                if idx not in (0, -1):
                     raise ValueError(
-                        f"State field '{target_name}' has a multi-timestep leading time dimension "
-                        f"'{dims[0]}' of length {arr.shape[0]} (shape {arr.shape}) instead of a "
-                        f"vertical level dimension"
+                        f"time_index={idx} cannot be applied to single-snapshot field "
+                        f"'{target_name}' without a time dimension"
                     )
-                else:
-                    if idx not in (0, -1):
-                        raise ValueError(
-                            f"time_index={idx} cannot be applied to single-snapshot field "
-                            f"'{target_name}' without a time dimension"
-                        )
                 if arr.ndim != expected_ndim:
                     raise ValueError(
                         f"State field '{target_name}' must be {expected_ndim}D after time "
@@ -3603,7 +3573,6 @@ class DryLBM:
             sliced_data = {
                 **data,
                 "fields": sliced_fields,
-                "var_dims": sliced_var_dims,
                 "var_vertical_coord_types": sliced_var_vtypes,
             }
         else:

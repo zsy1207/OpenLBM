@@ -465,42 +465,10 @@ detail::BicgstabKernelResult solve_bicgstab_ex_impl(const detail::BicgstabKernel
     };
 
     auto eval_residuals = [&]() {
-        args.op.apply(x_spec, u_tmp);
-        ++res.matvecs;
-        if (args.use_unscaled) {
-            for (std::size_t i = 0; i < N; ++i) {
-                u_tmp[i] = b[i] - u_tmp[i];
-            }
-            res.phys_abs_res = norm2_impl(u_tmp, N);
-            res.phys_rel_res = res.phys_abs_res / args.b_norm;
-            if (args.pin_rate > 0.0) {
-                u_tmp[args.pi0_off] += args.pin_rate * x_spec[args.pi0_off];
-                res.pinned_abs_res = norm2_impl(u_tmp, N);
-                res.pinned_rel_res = res.pinned_abs_res / args.b_norm;
-            } else {
-                res.pinned_abs_res = res.phys_abs_res;
-                res.pinned_rel_res = res.phys_rel_res;
-            }
-        } else {
-            const double pi0_raw_phys = (args.pin_rate > 0.0 && args.pi0_off < N)
-                                            ? (b[args.pi0_off] - u_tmp[args.pi0_off])
-                                            : 0.0;
-            const double* OPENLBM_RESTRICT wp = args.eq_w;
-            for (std::size_t i = 0; i < N; ++i) {
-                u_tmp[i] = wp[i] * (b[i] - u_tmp[i]);
-            }
-            res.phys_abs_res = norm2_impl(u_tmp, N);
-            res.phys_rel_res = res.phys_abs_res / args.b_sc_norm;
-            if (args.pin_rate > 0.0) {
-                u_tmp[args.pi0_off] =
-                    wp[args.pi0_off] * (pi0_raw_phys + args.pin_rate * x_spec[args.pi0_off]);
-                res.pinned_abs_res = norm2_impl(u_tmp, N);
-                res.pinned_rel_res = res.pinned_abs_res / args.b_sc_norm;
-            } else {
-                res.pinned_abs_res = res.phys_abs_res;
-                res.pinned_rel_res = res.phys_rel_res;
-            }
-        }
+        detail::eval_physical_and_pinned_residuals(
+            args.eq_w, args.op, x_spec, b, args.b_norm, args.b_sc_norm, args.use_unscaled,
+            args.pi0_off, args.pin_rate, u_tmp, u_tmp, N, res.matvecs, res.phys_abs_res,
+            res.phys_rel_res, res.pinned_abs_res, res.pinned_rel_res, norm2_impl);
     };
 
     double rho = 1.0, alpha = 1.0, omega = 1.0;
