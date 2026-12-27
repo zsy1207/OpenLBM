@@ -346,6 +346,18 @@ jobs:
                   check=True,
                   env=env,
               )
+              # The freshly extracted Windows sdist test suite includes the
+              # fail-closed PE ISA isolation audit. These are test-only tools.
+              subprocess.run(
+                  [
+                      str(venv_python), "-m", "pip", "install",
+                      "--no-deps", "--only-binary=:all:",
+                      "pefile==2024.8.26", "capstone==5.0.9",
+                  ],
+                  cwd=tmp_dir,
+                  check=True,
+                  env=env,
+              )
 
               subprocess.run([str(venv_cli), "--help"], cwd=tmp_dir, check=True, env=env)
               subprocess.run([str(venv_cli), "info", "-T", "7", "-L", "5"], cwd=tmp_dir, check=True, env=env)
