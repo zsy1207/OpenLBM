@@ -7612,16 +7612,17 @@ def test_cli_prepare_conversion_filters_non_sigma_before_unit_conversion(
 ) -> None:
     """_prepare_conversion drops non-sigma fields before convert_fields_to_si runs."""
     import openlbm.cli as cli_mod
+    import openlbm.io as io_mod
 
     sigma = np.array([0.8, 0.2], dtype=np.float64)
     seen_in_si: list[list[str]] = []
-    orig_convert = cli_mod.convert_fields_to_si
+    orig_convert = io_mod.convert_fields_to_si
 
     def _spy_convert(fields, var_attrs):
         seen_in_si.append(sorted(fields))
         return orig_convert(fields, var_attrs)
 
-    monkeypatch.setattr(cli_mod, "convert_fields_to_si", _spy_convert)
+    monkeypatch.setattr(io_mod, "convert_fields_to_si", _spy_convert)
 
     data = {
         "fields": {

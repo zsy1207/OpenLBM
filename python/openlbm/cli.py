@@ -13,61 +13,16 @@ import warnings
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Literal, cast
-
-import numpy as np
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from . import __version__
-from .io import (
-    _COORD_ALIASES,
-    DEFAULT_MAX_IO_BYTES,
-    FIELD_META,
-    _apply_derived_vertical_coord_type,
-    _classify_3d_field,
-    _contradicts_field,
-    _DatasetByteBudget,
-    _decode_str_attr,
-    _detect_cf_vertical_coord_type,
-    _discover_alt_vertical_coords,
-    _has_numeric_dtype,
-    _inspect_field_vertical_coords,
-    _inspect_grib_metadata,
-    _inspect_netcdf_data_vars,
-    _inspect_netcdf_metadata,
-    _io_coordinate_info,
-    _is_si_unit,
-    _is_time_dim,
-    _known_role,
-    _nc_attrs,
-    _normalize_cf_time_for_write,
-    _open_netcdf_dataset,
-    _parse_unit,
-    _read_netcdf_dataset,
-    _resolve_selected_time_coord,
-    _unmask_float64,
-    _validate_1d_coord,
-    _validate_1d_coord_shape,
-    _validate_damping_profile_metadata,
-    _validate_io_field_axes,
-    convert_fields_to_si,
-    is_grib_path,
-    read_grib,
-    read_netcdf,
-    write_grib,
-    write_netcdf,
-)
-from .model import (
-    _INT32_MAX,
-    DryLBM,
-    _check_grib_nonroundtrippable_config,
-    _format_sim_time,
-    _resolve_io_truncation,
-    _resolve_selected_sigma,
-    _supports_transient_only_native,
-    _validate_1d_coord_shapes_from_mapping,
-    _validate_vertical_coord_types,
-)
 
+if TYPE_CHECKING:
+    import numpy as np
+
+    from .model import DryLBM
+
+_INT32_MAX: int = (1 << 31) - 1
 _HEARTBEAT_INTERVAL_SEC = 0.5
 
 
@@ -190,6 +145,8 @@ def _c_int_range(min_value: int, max_value: int = _INT32_MAX) -> Callable[[str],
 
 
 def _read_any(path: Path):
+    from .io import is_grib_path, read_grib, read_netcdf
+
     return read_grib(path) if is_grib_path(path) else read_netcdf(path)
 
 
@@ -200,6 +157,34 @@ def _read_netcdf_for_convert(
     time_index: int | None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Read NetCDF4 input for ``openlbm convert`` using metadata-first filtering and slicing."""
+    import numpy as np
+
+    from .io import (
+        _COORD_ALIASES,
+        DEFAULT_MAX_IO_BYTES,
+        _apply_derived_vertical_coord_type,
+        _classify_3d_field,
+        _DatasetByteBudget,
+        _detect_cf_vertical_coord_type,
+        _discover_alt_vertical_coords,
+        _has_numeric_dtype,
+        _inspect_field_vertical_coords,
+        _inspect_netcdf_data_vars,
+        _io_coordinate_info,
+        _is_time_dim,
+        _known_role,
+        _nc_attrs,
+        _open_netcdf_dataset,
+        _read_netcdf_dataset,
+        _unmask_float64,
+        _validate_1d_coord,
+        _validate_1d_coord_shape,
+    )
+    from .model import (
+        _validate_1d_coord_shapes_from_mapping,
+        _validate_vertical_coord_types,
+    )
+
     with _open_netcdf_dataset(path) as ds:
         _validate_1d_coord_shapes_from_mapping(ds.variables)
         meta_shapes, meta_dims, meta_attrs, time_dims = _inspect_netcdf_data_vars(ds)
@@ -440,6 +425,8 @@ def _read_netcdf_for_convert(
 
 def _has_leading_time_axis(name: str, arr: np.ndarray, data: Mapping[str, Any]) -> bool:
     """Return True if ``arr`` carries a leading time dimension in ``data``."""
+    from .io import _is_time_dim
+
     if arr.ndim not in (3, 4):
         return False
     var_dims = data.get("var_dims") or {}
@@ -463,6 +450,11 @@ def _select_sigma_fields(
     Model fields on other than sigma levels are an error. Other variables that do not fit
     the sigma levels of the model fields are left out with a warning.
     """
+    import numpy as np
+
+    from .io import _known_role
+    from .model import _resolve_selected_sigma, _validate_vertical_coord_types
+
     level_types = data.get("var_vertical_coord_types") or {}
     var_sigma = data.get("var_sigma") or {}
 
@@ -553,6 +545,14 @@ def _select_sigma_fields(
 
 def _prepare_conversion(data: Mapping[str, Any], to_grib: bool) -> dict[str, Any]:
     """Convert known fields to SI units and reject data that does not fit the output."""
+    from .io import (
+        FIELD_META,
+        _contradicts_field,
+        _decode_str_attr,
+        _is_si_unit,
+        convert_fields_to_si,
+    )
+
     raw_var_attrs = data.get("var_attrs") or {}
     output = _select_sigma_fields(data, data["fields"], raw_var_attrs)
     fields, var_attrs = convert_fields_to_si(output["fields"], raw_var_attrs)
@@ -589,6 +589,19 @@ def _write_any(
     dropped_attrs: list[str] | None = None,
     pre_sliced: Mapping[str, Any] | None = None,
 ) -> bool:
+    import numpy as np
+
+    from .io import (
+        _normalize_cf_time_for_write,
+        _resolve_selected_time_coord,
+        _validate_damping_profile_metadata,
+        _validate_io_field_axes,
+        is_grib_path,
+        write_grib,
+        write_netcdf,
+    )
+    from .model import _check_grib_nonroundtrippable_config
+
     _validate_io_field_axes(data, tuple(data["fields"]), allow_time_axis=True)
     damping_profiles = data.get("damping_profiles") or {}
     _validate_damping_profile_metadata(
@@ -752,6 +765,8 @@ def _write_model_output(
     *,
     time_origin: str | None = None,
 ) -> None:
+    from .io import is_grib_path
+
     if is_grib_path(path):
         if time_origin is not None:
             raise ValueError(
@@ -907,6 +922,9 @@ def _open_model(
     transient_only: bool = False,
     convert_units: bool = False,
 ) -> DryLBM:
+    from .io import is_grib_path
+    from .model import DryLBM
+
     extra_kwargs: dict[str, Any] = {}
     if damping_preset is not None:
         extra_kwargs["damping_preset"] = damping_preset
@@ -972,6 +990,8 @@ _PERSISTED_PHYSICS_ATTRS: tuple[str, ...] = (
 
 
 def _json_safe(value: Any) -> Any:
+    import numpy as np
+
     if isinstance(value, (bool, np.bool_)):
         return bool(value)
     if isinstance(value, np.integer):
@@ -993,6 +1013,18 @@ def _json_safe(value: Any) -> Any:
 
 
 def _inspect_file_metadata(path: Path) -> dict[str, Any]:
+    from .io import (
+        FIELD_META,
+        _decode_str_attr,
+        _inspect_grib_metadata,
+        _inspect_netcdf_metadata,
+        _is_si_unit,
+        _known_role,
+        _parse_unit,
+        is_grib_path,
+    )
+    from .model import _resolve_io_truncation
+
     grib = is_grib_path(path)
     meta = _inspect_grib_metadata(path) if grib else _inspect_netcdf_metadata(path)
     attrs: Mapping[str, Any] = meta["attrs"]
@@ -1256,6 +1288,8 @@ def _add_prepare_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _verify_prepared_reload(path: Path) -> None:
+    from .model import DryLBM
+
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with DryLBM.from_netcdf(path, spectral_truncate=True) as model:
@@ -1447,7 +1481,6 @@ def _run_prepare_command(args: argparse.Namespace) -> int:
 
 
 def _run_command(args: argparse.Namespace) -> int:
-
     if args.cmd == "info":
         if args.file is not None:
             if args.truncation is not None or args.nlev is not None:
@@ -1460,6 +1493,8 @@ def _run_command(args: argparse.Namespace) -> int:
             else:
                 print(_format_file_info(file_info))
             return 0
+        from .model import DryLBM
+
         truncation = 21 if args.truncation is None else args.truncation
         nlev = 20 if args.nlev is None else args.nlev
         with DryLBM(truncation=truncation, nlev=nlev, num_threads=args.threads) as model:
@@ -1491,6 +1526,8 @@ def _run_command(args: argparse.Namespace) -> int:
         return _run_prepare_command(args)
 
     if args.cmd == "convert":
+        from .io import is_grib_path
+
         to_grib = is_grib_path(args.output)
         pre_sliced: dict[str, Any] | None = None
         if is_grib_path(args.input):
@@ -1524,6 +1561,11 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd in ("solve", "integrate"):
+        import numpy as np
+
+        from .io import DEFAULT_MAX_IO_BYTES, is_grib_path
+        from .model import _format_sim_time, _supports_transient_only_native
+
         if args.cmd == "integrate" and args.forcing is None and args.initial_state is None:
             raise ValueError(
                 "openlbm integrate requires at least one of --forcing or --initial-state"
@@ -1605,6 +1647,7 @@ def _run_command(args: argparse.Namespace) -> int:
                     if args.initial_state is not None
                     else None
                 )
+                max_bytes = DEFAULT_MAX_IO_BYTES if args.max_bytes is None else args.max_bytes
                 try:
                     if args.output_interval is None:
                         start_msg = (
@@ -1630,7 +1673,7 @@ def _run_command(args: argparse.Namespace) -> int:
                                 output_interval=None,
                                 include_initial=args.include_initial,
                                 progress=False,
-                                max_bytes=args.max_bytes,
+                                max_bytes=max_bytes,
                             )
                     else:
                         res = model.integrate(
@@ -1645,7 +1688,7 @@ def _run_command(args: argparse.Namespace) -> int:
                             output_interval=args.output_interval,
                             include_initial=args.include_initial,
                             progress=show_progress,
-                            max_bytes=args.max_bytes,
+                            max_bytes=max_bytes,
                         )
                 except RuntimeError as exc:
                     if "non-finite" in str(exc).lower():
@@ -1819,7 +1862,7 @@ def main(argv: list[str] | None = None) -> int:
     p_int.add_argument(
         "--max-bytes",
         type=int,
-        default=DEFAULT_MAX_IO_BYTES,
+        default=None,
         help="Maximum byte budget for multi-step trajectory arrays (default: 512 MiB)",
     )
 

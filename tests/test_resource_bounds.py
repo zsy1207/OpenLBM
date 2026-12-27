@@ -2869,7 +2869,7 @@ def test_cli_convert_pushes_variables_and_time_slices_and_handles_over_512mib_tr
     """CLI convert pushes variable filtering and single-step time_slices into _read_netcdf_dataset."""
     import warnings
 
-    import openlbm.cli as cli_mod
+    import openlbm.io as io_mod
     from openlbm.cli import main as cli_main
     from openlbm.io import read_grib
 
@@ -2912,10 +2912,10 @@ def test_cli_convert_pushes_variables_and_time_slices_and_handles_over_512mib_tr
         vz[:] = 5000.0
 
     calls: list[dict[str, object]] = []
-    orig_read_ds = cli_mod._read_netcdf_dataset
+    orig_read_ds = io_mod._read_netcdf_dataset
 
     def _spy_read_ds(
-        ds, *, max_bytes=cli_mod.DEFAULT_MAX_IO_BYTES, variables=None, time_slices=None
+        ds, *, max_bytes=io_mod.DEFAULT_MAX_IO_BYTES, variables=None, time_slices=None
     ):
         calls.append(
             {
@@ -2925,7 +2925,7 @@ def test_cli_convert_pushes_variables_and_time_slices_and_handles_over_512mib_tr
         )
         return orig_read_ds(ds, max_bytes=max_bytes, variables=variables, time_slices=time_slices)
 
-    monkeypatch.setattr(cli_mod, "_read_netcdf_dataset", _spy_read_ds)
+    monkeypatch.setattr(io_mod, "_read_netcdf_dataset", _spy_read_ds)
 
     spy = _NetCDFDatasetSpy()
     monkeypatch.setattr(netCDF4, "Dataset", spy.dataset_cls)
