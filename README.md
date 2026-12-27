@@ -53,6 +53,16 @@ with DryLBM(truncation=21, nlev=20) as model:
     )
     info = result["info"]
     assert info.converged and info.rel_residual < 1e-8
+    print(
+        f"Converged in {info.iterations} iters (rel_residual={info.rel_residual:.2e}); "
+        f"max |u|={np.max(np.abs(result['u'])):.2f} m/s, "
+        f"max |T|={np.max(np.abs(result['T'])):.2f} K, "
+        f"max |ps|={np.max(np.abs(result['ps'])):.1f} Pa"
+    )
+
+    # Convert the steady response dict into a labeled xarray.Dataset
+    ds = model.to_xarray(result)
+    print(ds)
 
     # Or integrate transiently in time (10 days at dt = 1800 s)
     transient = model.integrate(
@@ -63,6 +73,18 @@ with DryLBM(truncation=21, nlev=20) as model:
     model.to_netcdf("openlbm_response.nc", result)
     model.to_grib("openlbm_response.grib2", result)
 ```
+
+`DryLBM.solve_steady(...)` returns a dictionary with the grid-space linear response arrays (all `float64` in SI units) and solver diagnostics:
+
+| Key | Description | Shape | SI Units |
+| --- | --- | --- | --- |
+| `u` | Zonal wind perturbation | `(nlev, nlat, nlon)` | `m s-1` |
+| `v` | Meridional wind perturbation | `(nlev, nlat, nlon)` | `m s-1` |
+| `vor` | Relative vorticity perturbation | `(nlev, nlat, nlon)` | `s-1` |
+| `div` | Horizontal divergence perturbation | `(nlev, nlat, nlon)` | `s-1` |
+| `T` | Temperature perturbation | `(nlev, nlat, nlon)` | `K` |
+| `ps` | Surface pressure perturbation | `(nlat, nlon)` | `Pa` |
+| `info` | `SolveInfo` diagnostics (`converged`, `iterations`, `rel_residual`, `abs_residual`, `residual_norm`, …) | scalar metadata | — |
 
 For a model that will only evaluate the dry operator or integrate in time, pass
 `transient_only=True` to `DryLBM(...)`. This explicitly disables every steady solver
@@ -79,16 +101,15 @@ persisted physical state or a total memory limit. Older native libraries raise
 # Show model grid, spectral modes, DOF count, and native memory footprint
 openlbm info -T 42 -L 20
 
-# Generate a synthetic tropical Gill heating file (forcing.nc) and verify steady/transient solves
-python examples/matsuno_gill_quickstart.py --write-forcing forcing.nc
+# Generate synthetic tropical Gill heating (forcing.nc) and basic state (basic_state.nc) using only the installed wheel
+python -c "import numpy as np; from openlbm import DryLBM, write_netcdf; m = DryLBM(21, 20); dlon = ((m.lon - 120.0 + 180.0) % 360.0) - 180.0; fT = (2.0 / 86400.0) * np.sin(np.pi * np.clip(m.sigma, 0.0, 1.0))[:, None, None] * np.exp(-0.5 * (m.lat[:, None] / 10.0) ** 2 - 0.5 * (dlon[None, :] / 25.0) ** 2)[None, :, :]; write_netcdf('forcing.nc', {'forcing_T': fT}, sigma=m.sigma, sigma_half=m.sigma_half, lat=m.lat, lon=m.lon); m.to_netcdf('basic_state.nc'); m.close()"
 
 # Solve steady linear response from NetCDF4 or GRIB2 forcing (and optional --basic-state)
 openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --restart 60
 
-# Override vertical physics, momentum hyper-diffusion, preconditioner memory budget, or pi damping
+# Solve with an explicit basic state and momentum hyper-diffusion mode
 openlbm solve --basic-state basic_state.nc --forcing forcing.nc --output response.nc \
-  --vertical-scheme simmons_burridge --hdiff-momentum-mode shifted \
-  --precond-max-bytes 268435456 --pi-damping 1e-6
+  --hdiff-momentum-mode shifted
 
 # Opt into legacy v0.1 raw Euclidean 2-norm convergence gating when migrating existing tolerances
 openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --residual-norm unscaled
@@ -100,9 +121,18 @@ openlbm integrate -T 21 -L 20 --forcing forcing.nc --output transient.nc --dt 18
 openlbm convert response.nc response.grib2
 ```
 
-Both `openlbm solve` and `openlbm integrate` accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode` (`shifted`, `legacy`, `historical_shifted`), `--precond-max-bytes`, and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary.
-
 If integration produces a non-finite state, residual, or output field, `openlbm integrate` exits with status 2 before writing the output. Any existing output file is preserved. Try reducing `--dt`.
+
+### Development-Source CLI Options (`main`)
+
+When installed from a local development checkout (`python -m pip install -e '.[dev]'`), `openlbm solve` and `openlbm integrate` additionally accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode historical_shifted`, `--precond-max-bytes`, and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary (these flags are not yet in the published `v0.2.0` wheel):
+
+```bash
+# Development source (main) only — override vertical physics, preconditioner memory budget, or pi damping
+openlbm solve --basic-state basic_state.nc --forcing forcing.nc --output response.nc \
+  --vertical-scheme simmons_burridge --hdiff-momentum-mode shifted \
+  --precond-max-bytes 268435456 --pi-damping 1e-6
+```
 
 ### Residual Norms, Migration & Stored Metadata
 
@@ -151,8 +181,8 @@ with DryLBM.from_grib("basic_state.grib2", vertical_scheme=VerticalScheme.SIMMON
 
 - **Fresh-model default change**: Newly constructed `DryLBM(...)` models (and the versioned C API `openlbm_default_config_v2` / `openlbm_create_v2`) default to `VerticalScheme.SIMMONS_BURRIDGE` (Simmons & Burridge 1981 Eq. 3.11) using the exact CCSR/NIES L20 half-level interfaces when `nlev == 20`. Pass `vertical_scheme=VerticalScheme.LEGACY_MIDPOINT` to reproduce v0.1 arithmetic-midpoint results. The v0.1 C ABI (`OpenLBMConfig`, `openlbm_default_config`, `openlbm_create`) remains binary- and behavior-compatible with v0.1 legacy midpoint.
 - **Optional AS vertical physics**: `vertical_scheme=VerticalScheme.ARAKAWA_SUAREZ` selects Exner-coordinate hydrostatic and thermodynamic differences with a historical centered top internal temperature face. Supply the actual full/half sigma arrays for historical comparisons. This is an opt-in dry linear physical scheme, not a replacement for the default or a complete reproduction of historical time stepping, diffusion, moisture or nonlinear terms. See [the equations](docs/equations.md).
-- **NetCDF4 & xarray round-trips**: `model.to_netcdf()` and `model.to_xarray()` persist both `sigma_half` and `vertical_scheme`, so `DryLBM.from_netcdf()` and `DryLBM.from_xarray()` restore the exact vertical discretization automatically. Legacy v0.1 NetCDF files (or datasets without a `vertical_scheme` attribute) default to `VerticalScheme.LEGACY_MIDPOINT` on reload so existing files are not silently reinterpreted; pass `vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE` explicitly to migrate them.
-- **GRIB2 export & explicit import**: GRIB2 stores full-level `sigma` values only (not `vertical_scheme` or `sigma_half`). `model.to_grib()` emits a `UserWarning` when exporting models with a non-legacy vertical scheme or non-midpoint `sigma_half` interfaces, and `DryLBM.from_grib()` defaults to `VerticalScheme.LEGACY_MIDPOINT` with arithmetic-midpoint interfaces. Pass `vertical_scheme=...` (and `sigma_half=...` for custom interfaces) explicitly to `DryLBM.from_grib()`, or use NetCDF4 / xarray for lossless vertical-grid round-trips.
+- **NetCDF4 & xarray round-trips**: `model.to_netcdf()` and `model.to_xarray()` persist `sigma_half`, `vertical_scheme`, `hdiff_momentum_mode`, `damping_preset`, `hdiff_order`, `hdiff_efold_sec`, `pi_damping`, 1D damping profiles (`rayleigh_vor`, `rayleigh_div`, `newtonian_T`), and custom `physical_constants` (`physical_constants_*` attributes for `radius`, `omega`, `gravity`, `r_gas`, `cp`, `p_ref`), so `DryLBM.from_netcdf()` and `DryLBM.from_xarray()` restore those persisted settings automatically (explicit keyword arguments override persisted attributes; runtime options such as `transient_only`, `num_threads`, and TINTGR history are not persisted). Legacy v0.1 NetCDF files (or datasets without a `vertical_scheme` attribute) default to `VerticalScheme.LEGACY_MIDPOINT` on reload so existing files are not silently reinterpreted; pass `vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE` explicitly to migrate them.
+- **GRIB2 export & explicit import**: GRIB2 stores full-level `sigma` values only (not `vertical_scheme`, `sigma_half`, `hdiff_momentum_mode`, damping/hyper-diffusion settings, or custom `physical_constants`). `model.to_grib()` emits a `UserWarning` when exporting models with non-legacy/non-default configuration or custom `physical_constants`, and `DryLBM.from_grib()` defaults to `VerticalScheme.LEGACY_MIDPOINT` with arithmetic-midpoint interfaces, `HdiffMomentumMode.LEGACY`, and default damping and Earth constants. Pass those options explicitly to `DryLBM.from_grib()`, or use NetCDF4 / xarray to retain supported vertical-grid, damping/hyper-diffusion, and custom `physical_constants` metadata across round-trips.
 - **C ABI & migration decision**:
   - **v0.1 (`OpenLBMConfig`, `openlbm_default_config`, `openlbm_create`)** is frozen at its 128-byte LP64 layout and v0.1 semantics (legacy midpoint vertical discretization, linear grids allowed) so existing C/C++ consumers compiled against v0.1 headers continue to work without recompilation or silent physics changes.
   - **v2 (`OpenLBMConfigV2`, `openlbm_default_config_v2`, `openlbm_create_v2`, `OPENLBM_CONFIG_V2_ABI_VERSION == 2`)** uses a single unified, prefix-sized, append-only layout coordinated across vertical discretization (`sigma_half`, `vertical_scheme`), the reserved deprecated no-op slot `allow_aliased_grid` (accepts `0` or `1` with no runtime effect; linear grid bounds remain active and callers can check quadratic dealiasing via `openlbm_is_grid_quadratic()`), and momentum hyper-diffusion (`hdiff_momentum_mode`). Callers pass `sizeof(*cfg)` to `openlbm_default_config_v2`; omitted trailing fields take their V2 defaults, and future fields may only be appended at the end with `0` as default (unknown non-zero trailing bytes are rejected). New C/C++ callers should migrate to `openlbm_default_config_v2` / `openlbm_create_v2`.
@@ -175,7 +205,7 @@ with DryLBM.from_grib("basic_state.grib2", vertical_scheme=VerticalScheme.SIMMON
 - [Independent nonlinear finite-difference validation](validation/nonlinear_fd/README.md) — Standalone nonlinear reference and exact-commit tangent-linear verification results.
 - [Independent Gaussian harmonic diagnostics for dry-model comparison](validation/legacy_alignment/README.md) — NumPy-only diagnostic suite for strictly dry daily anomaly archives on native Gaussian grids.
 - [Historical LBM comparison: dry-only protocol](examples/legacy_comparison/README.md) — Dry heating-only comparison templates, provenance rules, and a [measured historical dry TINTGR snapshot](examples/legacy_comparison/measured-historical-dry-e0355b10.md).
-- [Matsuno-Gill quickstart example](examples/matsuno_gill_quickstart.py) — Self-contained steady-state and transient experiment using core dependencies only (`numpy`, `openlbm`), with `--write-forcing`, `--write-basic-state`, and `--write-response` outputs for the CLI walkthrough.
+- [Matsuno-Gill quickstart example](examples/matsuno_gill_quickstart.py) — Source-checkout example (not packaged in binary wheels) running a self-contained steady-state and transient experiment with `numpy` and `openlbm`, with optional `--write-forcing`, `--write-basic-state`, and `--write-response` NetCDF4 exports.
 - [Reanalysis basic-state preparation example](examples/prepare_reanalysis_basic_state.py) — Converts pressure-level ERA5/NCEP NetCDF inputs (`u`, `v`, `T`, true surface pressure `ps`, and optional 2 m `T` / 10 m `u`/`v` anchors) onto native OpenLBM sigma and Gaussian grids using only `numpy`, `xarray`, and `openlbm` (supports `--demo`).
 - [T42L20 reanalysis transient example](examples/reanalysis_transient.py) — Runnable transient integration script for user-supplied native-sigma reanalysis data.
 - [Fu et al. (2024) heating reconstruction example](examples/reconstruct_fu_forcing.py) — Constrained heating candidate digitization script from user-supplied Fig. S8 EPS.

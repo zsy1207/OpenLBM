@@ -8,7 +8,7 @@ Guide for contributors and coding agents working in `OpenLBM`.
 - `CMakeLists.txt` & `pyproject.toml` — Cross-platform CMake build and `scikit-build-core` PEP 517 packaging.
 - `python/openlbm/` — Python `DryLBM` API, NetCDF4/xarray/GRIB2 I/O, and `openlbm` CLI.
 - `tests/` — `pytest` verification suite covering spectral, physics, dense-reference, I/O, CLI, and packaging.
-- `.github/workflows/ci.yml` — Unified Linux (`ubuntu-latest`) and Windows (`windows-latest`) CI workflow (`build-and-test` across Python 3.10–3.12, `cpp-tests` C++ libraries and CTest, and `build-wheels` via `cibuildwheel` with isolated wheel smoke tests).
+- `.github/workflows/ci.yml` — Unified Linux (`ubuntu-latest`) and Windows (`windows-latest`) CI workflow (`build-and-test` across Python 3.10–3.12, `cpp-tests` C++ libraries and CTest, `build-wheels` via `cibuildwheel` with isolated wheel smoke tests, and `verify-wheel-runtimes` across Python 3.10–3.15).
 
 ## Prerequisites
 
@@ -110,10 +110,19 @@ python -m pip wheel --no-deps --wheel-dir wheelhouse dist/openlbm-*.tar.gz
 
 ## Lint and formatting checks
 
-Use Ruff 0.17.6, clang-format 18.1.8, and mypy 2.4.1 (included in the development extras).
-Run `make lint`, `make typecheck`, and `make format-check` from a Git checkout before opening a PR.
+Use Ruff 0.17.6, clang-format 18.1.8, and mypy 2.4.1 (included in the development extras), plus pinned `actionlint` 1.7.12 and `shellcheck` 0.12.0 (`shellcheck-py==0.12.0.1`) for GitHub Actions workflows and shell scripts.
+To install workflow and shell linters locally (matching CI):
+
+```bash
+python -m pip install --only-binary=:all: shellcheck-py==0.12.0.1
+# Install actionlint 1.7.12 from https://github.com/rhysd/actionlint/releases/tag/v1.7.12
+# (or with Go: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12)
+```
+
+Run `make lint`, `make lint-ci`, `make typecheck`, and `make format-check` from a Git checkout before opening a PR.
+`make lint-ci` runs `actionlint` on tracked `.github/workflows/*.yml` / `*.yaml` files (and automatically lints embedded `run:` shell blocks when `shellcheck` is on `PATH`) and runs `shellcheck` on tracked `*.sh` scripts.
 `make typecheck` runs `mypy` on `python/openlbm` and `.github/scripts` using `[tool.mypy]` in `pyproject.toml`.
 `make format` applies formatting to tracked Python, C and C++ source/test files.
-The corresponding Lint workflow (`.github/workflows/lint.yml`) runs `make lint`, `make typecheck`, and `make format-check` on pull requests and pushes to `main`.
-Optional pre-commit hooks (`.pre-commit-config.yaml`) pin the same Ruff, clang-format, and mypy versions; inspect lint fixes
+The corresponding Lint workflow (`.github/workflows/lint.yml`) runs `make lint`, `make lint-ci`, `make typecheck`, and `make format-check` on pull requests and pushes to `main`.
+Optional pre-commit hooks (`.pre-commit-config.yaml`) pin the same Ruff, clang-format, mypy, `actionlint` (`v1.7.12`), and `shellcheck` (`v0.12.0.1`) versions; inspect lint fixes
 before applying them and do not change numerical behavior to satisfy formatting or type checks.

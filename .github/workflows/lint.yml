@@ -17,6 +17,7 @@ jobs:
   lint:
     name: Python and C++ Lint & Format
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -32,8 +33,33 @@ jobs:
         run: >-
           python -m pip install --no-cache-dir --only-binary=:all: ruff==0.17.6 clang-format==18.1.8 mypy==2.4.1
 
+      - name: Install actionlint and ShellCheck
+        shell: bash
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir --only-binary=:all: shellcheck-py==0.12.0.1
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          url="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          install_dir="${RUNNER_TEMP}/actionlint"
+          mkdir -p "${install_dir}"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' \
+            --output "${install_dir}/${archive}" "${url}"
+          printf '%s  %s\n' "${ACTIONLINT_SHA256}" "${install_dir}/${archive}" | sha256sum -c -
+          tar -xzf "${install_dir}/${archive}" -C "${install_dir}" actionlint
+          rm -f "${install_dir}/${archive}"
+          echo "${install_dir}" >> "$GITHUB_PATH"
+          "${install_dir}/actionlint" -version
+          shellcheck --version
+
       - name: Check Python lint and formatting
         run: make lint
+
+      - name: Check GitHub Actions workflows and shell scripts
+        run: make lint-ci
 
       - name: Check Python static types
         run: make typecheck

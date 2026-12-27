@@ -491,7 +491,15 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
     // - SSE2: NB <= 2 -> <= 8 xmm accumulators (+ 2 temps <= 10 of 16 xmms, zero spilling)
     // Larger NB or other targets delegate cleanly to two gemm_synth_pair_panel calls.
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
-    if constexpr (NB <= 3) {
+    constexpr int kQuadMaxNB = 3;
+#elif defined(__aarch64__)
+    constexpr int kQuadMaxNB = 3;
+#elif defined(OPENLBM_HAS_SSE2_PAIR_KERNEL)
+    constexpr int kQuadMaxNB = 2;
+#else
+    constexpr int kQuadMaxNB = 0;
+#endif
+    if constexpr (NB <= kQuadMaxNB) {
         double* OPENLBM_RESTRICT o0_0 = out0_base;
         double* OPENLBM_RESTRICT o1_0 = out1_base;
         double* OPENLBM_RESTRICT o2_0 = out2_base;
@@ -514,6 +522,7 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
             (NB > 2) ? (out3_base + 2 * level_stride) : nullptr;
 
         int jh = 0;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
         for (; jh + 4 <= nh; jh += 4) {
             __m256d a00 = _mm256_setzero_pd();
             __m256d a10 = _mm256_setzero_pd();
@@ -591,96 +600,7 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                 _mm256_storeu_pd(o3_2 + jh, a32);
             }
         }
-        for (; jh < nh; ++jh) {
-            double a00 = 0.0, a10 = 0.0, a20 = 0.0, a30 = 0.0;
-            [[maybe_unused]] double a01 = 0.0, a11 = 0.0, a21 = 0.0, a31 = 0.0;
-            [[maybe_unused]] double a02 = 0.0, a12 = 0.0, a22 = 0.0, a32 = 0.0;
-            if constexpr (Accumulate) {
-                a00 = o0_0[jh];
-                a10 = o1_0[jh];
-                a20 = o2_0[jh];
-                a30 = o3_0[jh];
-                if constexpr (NB > 1) {
-                    a01 = o0_1[jh];
-                    a11 = o1_1[jh];
-                    a21 = o2_1[jh];
-                    a31 = o3_1[jh];
-                }
-                if constexpr (NB > 2) {
-                    a02 = o0_2[jh];
-                    a12 = o1_2[jh];
-                    a22 = o2_2[jh];
-                    a32 = o3_2[jh];
-                }
-            }
-            const double* OPENLBM_RESTRICT Tp = T_table + jh;
-            for (int k = 0; k < count; ++k) {
-                const double p = Tp[0];
-                a00 += C0[k * NB + 0] * p;
-                a10 += C1[k * NB + 0] * p;
-                a20 += C2[k * NB + 0] * p;
-                a30 += C3[k * NB + 0] * p;
-                if constexpr (NB > 1) {
-                    a01 += C0[k * NB + 1] * p;
-                    a11 += C1[k * NB + 1] * p;
-                    a21 += C2[k * NB + 1] * p;
-                    a31 += C3[k * NB + 1] * p;
-                }
-                if constexpr (NB > 2) {
-                    a02 += C0[k * NB + 2] * p;
-                    a12 += C1[k * NB + 2] * p;
-                    a22 += C2[k * NB + 2] * p;
-                    a32 += C3[k * NB + 2] * p;
-                }
-                Tp += nh;
-            }
-            o0_0[jh] = a00;
-            o1_0[jh] = a10;
-            o2_0[jh] = a20;
-            o3_0[jh] = a30;
-            if constexpr (NB > 1) {
-                o0_1[jh] = a01;
-                o1_1[jh] = a11;
-                o2_1[jh] = a21;
-                o3_1[jh] = a31;
-            }
-            if constexpr (NB > 2) {
-                o0_2[jh] = a02;
-                o1_2[jh] = a12;
-                o2_2[jh] = a22;
-                o3_2[jh] = a32;
-            }
-        }
-    } else {
-        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C0, C1, out0_base, out1_base,
-                                              level_stride);
-        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C2, C3, out2_base, out3_base,
-                                              level_stride);
-    }
 #elif defined(__aarch64__)
-    if constexpr (NB <= 3) {
-        double* OPENLBM_RESTRICT o0_0 = out0_base;
-        double* OPENLBM_RESTRICT o1_0 = out1_base;
-        double* OPENLBM_RESTRICT o2_0 = out2_base;
-        double* OPENLBM_RESTRICT o3_0 = out3_base;
-        [[maybe_unused]] double* OPENLBM_RESTRICT o0_1 =
-            (NB > 1) ? (out0_base + level_stride) : nullptr;
-        [[maybe_unused]] double* OPENLBM_RESTRICT o1_1 =
-            (NB > 1) ? (out1_base + level_stride) : nullptr;
-        [[maybe_unused]] double* OPENLBM_RESTRICT o2_1 =
-            (NB > 1) ? (out2_base + level_stride) : nullptr;
-        [[maybe_unused]] double* OPENLBM_RESTRICT o3_1 =
-            (NB > 1) ? (out3_base + level_stride) : nullptr;
-        [[maybe_unused]] double* OPENLBM_RESTRICT o0_2 =
-            (NB > 2) ? (out0_base + 2 * level_stride) : nullptr;
-        [[maybe_unused]] double* OPENLBM_RESTRICT o1_2 =
-            (NB > 2) ? (out1_base + 2 * level_stride) : nullptr;
-        [[maybe_unused]] double* OPENLBM_RESTRICT o2_2 =
-            (NB > 2) ? (out2_base + 2 * level_stride) : nullptr;
-        [[maybe_unused]] double* OPENLBM_RESTRICT o3_2 =
-            (NB > 2) ? (out3_base + 2 * level_stride) : nullptr;
-
-        int jh = 0;
         for (; jh + 4 <= nh; jh += 4) {
             float64x2_t a00a = vdupq_n_f64(0.0), a00b = vdupq_n_f64(0.0);
             float64x2_t a10a = vdupq_n_f64(0.0), a10b = vdupq_n_f64(0.0);
@@ -795,6 +715,63 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                 vst1q_f64(o3_2 + jh + 2, a32b);
             }
         }
+#elif defined(OPENLBM_HAS_SSE2_PAIR_KERNEL)
+        for (; jh + 2 <= nh; jh += 2) {
+            __m128d a00 = _mm_setzero_pd();
+            __m128d a10 = _mm_setzero_pd();
+            __m128d a20 = _mm_setzero_pd();
+            __m128d a30 = _mm_setzero_pd();
+            [[maybe_unused]] __m128d a01 = _mm_setzero_pd();
+            [[maybe_unused]] __m128d a11 = _mm_setzero_pd();
+            [[maybe_unused]] __m128d a21 = _mm_setzero_pd();
+            [[maybe_unused]] __m128d a31 = _mm_setzero_pd();
+            if constexpr (Accumulate) {
+                a00 = _mm_loadu_pd(o0_0 + jh);
+                a10 = _mm_loadu_pd(o1_0 + jh);
+                a20 = _mm_loadu_pd(o2_0 + jh);
+                a30 = _mm_loadu_pd(o3_0 + jh);
+                if constexpr (NB > 1) {
+                    a01 = _mm_loadu_pd(o0_1 + jh);
+                    a11 = _mm_loadu_pd(o1_1 + jh);
+                    a21 = _mm_loadu_pd(o2_1 + jh);
+                    a31 = _mm_loadu_pd(o3_1 + jh);
+                }
+            }
+            const double* OPENLBM_RESTRICT Tp = T_table + jh;
+            const double* OPENLBM_RESTRICT c0p = C0;
+            const double* OPENLBM_RESTRICT c1p = C1;
+            const double* OPENLBM_RESTRICT c2p = C2;
+            const double* OPENLBM_RESTRICT c3p = C3;
+            for (int k = 0; k < count; ++k) {
+                const __m128d p = _mm_loadu_pd(Tp);
+                a00 = _mm_add_pd(a00, _mm_mul_pd(_mm_load1_pd(c0p), p));
+                a10 = _mm_add_pd(a10, _mm_mul_pd(_mm_load1_pd(c1p), p));
+                a20 = _mm_add_pd(a20, _mm_mul_pd(_mm_load1_pd(c2p), p));
+                a30 = _mm_add_pd(a30, _mm_mul_pd(_mm_load1_pd(c3p), p));
+                if constexpr (NB > 1) {
+                    a01 = _mm_add_pd(a01, _mm_mul_pd(_mm_load1_pd(c0p + 1), p));
+                    a11 = _mm_add_pd(a11, _mm_mul_pd(_mm_load1_pd(c1p + 1), p));
+                    a21 = _mm_add_pd(a21, _mm_mul_pd(_mm_load1_pd(c2p + 1), p));
+                    a31 = _mm_add_pd(a31, _mm_mul_pd(_mm_load1_pd(c3p + 1), p));
+                }
+                Tp += nh;
+                c0p += NB;
+                c1p += NB;
+                c2p += NB;
+                c3p += NB;
+            }
+            _mm_storeu_pd(o0_0 + jh, a00);
+            _mm_storeu_pd(o1_0 + jh, a10);
+            _mm_storeu_pd(o2_0 + jh, a20);
+            _mm_storeu_pd(o3_0 + jh, a30);
+            if constexpr (NB > 1) {
+                _mm_storeu_pd(o0_1 + jh, a01);
+                _mm_storeu_pd(o1_1 + jh, a11);
+                _mm_storeu_pd(o2_1 + jh, a21);
+                _mm_storeu_pd(o3_1 + jh, a31);
+            }
+        }
+#endif
         for (; jh < nh; ++jh) {
             double a00 = 0.0, a10 = 0.0, a20 = 0.0, a30 = 0.0;
             [[maybe_unused]] double a01 = 0.0, a11 = 0.0, a21 = 0.0, a31 = 0.0;
@@ -861,130 +838,6 @@ gemm_synth_quad_panel(const double* OPENLBM_RESTRICT T_table, int count, int nh,
         gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C2, C3, out2_base, out3_base,
                                               level_stride);
     }
-#elif defined(OPENLBM_HAS_SSE2_PAIR_KERNEL)
-    if constexpr (NB <= 2) {
-        double* OPENLBM_RESTRICT o0_0 = out0_base;
-        double* OPENLBM_RESTRICT o1_0 = out1_base;
-        double* OPENLBM_RESTRICT o2_0 = out2_base;
-        double* OPENLBM_RESTRICT o3_0 = out3_base;
-        [[maybe_unused]] double* OPENLBM_RESTRICT o0_1 =
-            (NB > 1) ? (out0_base + level_stride) : nullptr;
-        [[maybe_unused]] double* OPENLBM_RESTRICT o1_1 =
-            (NB > 1) ? (out1_base + level_stride) : nullptr;
-        [[maybe_unused]] double* OPENLBM_RESTRICT o2_1 =
-            (NB > 1) ? (out2_base + level_stride) : nullptr;
-        [[maybe_unused]] double* OPENLBM_RESTRICT o3_1 =
-            (NB > 1) ? (out3_base + level_stride) : nullptr;
-
-        int jh = 0;
-        for (; jh + 2 <= nh; jh += 2) {
-            __m128d a00 = _mm_setzero_pd();
-            __m128d a10 = _mm_setzero_pd();
-            __m128d a20 = _mm_setzero_pd();
-            __m128d a30 = _mm_setzero_pd();
-            [[maybe_unused]] __m128d a01 = _mm_setzero_pd();
-            [[maybe_unused]] __m128d a11 = _mm_setzero_pd();
-            [[maybe_unused]] __m128d a21 = _mm_setzero_pd();
-            [[maybe_unused]] __m128d a31 = _mm_setzero_pd();
-            if constexpr (Accumulate) {
-                a00 = _mm_loadu_pd(o0_0 + jh);
-                a10 = _mm_loadu_pd(o1_0 + jh);
-                a20 = _mm_loadu_pd(o2_0 + jh);
-                a30 = _mm_loadu_pd(o3_0 + jh);
-                if constexpr (NB > 1) {
-                    a01 = _mm_loadu_pd(o0_1 + jh);
-                    a11 = _mm_loadu_pd(o1_1 + jh);
-                    a21 = _mm_loadu_pd(o2_1 + jh);
-                    a31 = _mm_loadu_pd(o3_1 + jh);
-                }
-            }
-            const double* OPENLBM_RESTRICT Tp = T_table + jh;
-            const double* OPENLBM_RESTRICT c0p = C0;
-            const double* OPENLBM_RESTRICT c1p = C1;
-            const double* OPENLBM_RESTRICT c2p = C2;
-            const double* OPENLBM_RESTRICT c3p = C3;
-            for (int k = 0; k < count; ++k) {
-                const __m128d p = _mm_loadu_pd(Tp);
-                a00 = _mm_add_pd(a00, _mm_mul_pd(_mm_load1_pd(c0p), p));
-                a10 = _mm_add_pd(a10, _mm_mul_pd(_mm_load1_pd(c1p), p));
-                a20 = _mm_add_pd(a20, _mm_mul_pd(_mm_load1_pd(c2p), p));
-                a30 = _mm_add_pd(a30, _mm_mul_pd(_mm_load1_pd(c3p), p));
-                if constexpr (NB > 1) {
-                    a01 = _mm_add_pd(a01, _mm_mul_pd(_mm_load1_pd(c0p + 1), p));
-                    a11 = _mm_add_pd(a11, _mm_mul_pd(_mm_load1_pd(c1p + 1), p));
-                    a21 = _mm_add_pd(a21, _mm_mul_pd(_mm_load1_pd(c2p + 1), p));
-                    a31 = _mm_add_pd(a31, _mm_mul_pd(_mm_load1_pd(c3p + 1), p));
-                }
-                Tp += nh;
-                c0p += NB;
-                c1p += NB;
-                c2p += NB;
-                c3p += NB;
-            }
-            _mm_storeu_pd(o0_0 + jh, a00);
-            _mm_storeu_pd(o1_0 + jh, a10);
-            _mm_storeu_pd(o2_0 + jh, a20);
-            _mm_storeu_pd(o3_0 + jh, a30);
-            if constexpr (NB > 1) {
-                _mm_storeu_pd(o0_1 + jh, a01);
-                _mm_storeu_pd(o1_1 + jh, a11);
-                _mm_storeu_pd(o2_1 + jh, a21);
-                _mm_storeu_pd(o3_1 + jh, a31);
-            }
-        }
-        for (; jh < nh; ++jh) {
-            double a00 = 0.0, a10 = 0.0, a20 = 0.0, a30 = 0.0;
-            [[maybe_unused]] double a01 = 0.0, a11 = 0.0, a21 = 0.0, a31 = 0.0;
-            if constexpr (Accumulate) {
-                a00 = o0_0[jh];
-                a10 = o1_0[jh];
-                a20 = o2_0[jh];
-                a30 = o3_0[jh];
-                if constexpr (NB > 1) {
-                    a01 = o0_1[jh];
-                    a11 = o1_1[jh];
-                    a21 = o2_1[jh];
-                    a31 = o3_1[jh];
-                }
-            }
-            const double* OPENLBM_RESTRICT Tp = T_table + jh;
-            for (int k = 0; k < count; ++k) {
-                const double p = Tp[0];
-                a00 += C0[k * NB + 0] * p;
-                a10 += C1[k * NB + 0] * p;
-                a20 += C2[k * NB + 0] * p;
-                a30 += C3[k * NB + 0] * p;
-                if constexpr (NB > 1) {
-                    a01 += C0[k * NB + 1] * p;
-                    a11 += C1[k * NB + 1] * p;
-                    a21 += C2[k * NB + 1] * p;
-                    a31 += C3[k * NB + 1] * p;
-                }
-                Tp += nh;
-            }
-            o0_0[jh] = a00;
-            o1_0[jh] = a10;
-            o2_0[jh] = a20;
-            o3_0[jh] = a30;
-            if constexpr (NB > 1) {
-                o0_1[jh] = a01;
-                o1_1[jh] = a11;
-                o2_1[jh] = a21;
-                o3_1[jh] = a31;
-            }
-        }
-    } else {
-        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C0, C1, out0_base, out1_base,
-                                              level_stride);
-        gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C2, C3, out2_base, out3_base,
-                                              level_stride);
-    }
-#else
-    gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C0, C1, out0_base, out1_base,
-                                          level_stride);
-    gemm_synth_pair_panel<Accumulate, NB>(T_table, count, nh, C2, C3, out2_base, out3_base,
-                                          level_stride);
-#endif
 }
 
 template <bool Accumulate, int NB>
@@ -1515,6 +1368,107 @@ inline double hsum256_pd(__m256d v) noexcept {
 }
 
 template <bool Accumulate, int NB>
+inline void store_anal_panel_row_avx2_fma(double* OPENLBM_RESTRICT dst, double alpha, double a0,
+                                          [[maybe_unused]] double a1, [[maybe_unused]] double a2,
+                                          [[maybe_unused]] double a3) noexcept {
+    if constexpr (Accumulate) {
+        dst[0] += alpha * a0;
+        if constexpr (NB > 1) dst[1] += alpha * a1;
+        if constexpr (NB > 2) dst[2] += alpha * a2;
+        if constexpr (NB > 3) dst[3] += alpha * a3;
+    } else {
+        dst[0] = alpha * a0;
+        if constexpr (NB > 1) dst[1] = alpha * a1;
+        if constexpr (NB > 2) dst[2] = alpha * a2;
+        if constexpr (NB > 3) dst[3] = alpha * a3;
+    }
+}
+
+template <int NB>
+inline void reduce_anal_pair_row_avx2_fma(
+    const double* OPENLBM_RESTRICT T0, int nh, const double* OPENLBM_RESTRICT r0,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT r1,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT r2,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT r3, const double* OPENLBM_RESTRICT i0,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT i1,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT i2,
+    [[maybe_unused]] const double* OPENLBM_RESTRICT i3, double& ar0, [[maybe_unused]] double& ar1,
+    [[maybe_unused]] double& ar2, [[maybe_unused]] double& ar3, double& ai0,
+    [[maybe_unused]] double& ai1, [[maybe_unused]] double& ai2,
+    [[maybe_unused]] double& ai3) noexcept {
+    int jh = 0;
+    __m256d vr0 = _mm256_setzero_pd(), vi0 = _mm256_setzero_pd();
+    [[maybe_unused]] __m256d vr1 = _mm256_setzero_pd(), vi1 = _mm256_setzero_pd();
+    [[maybe_unused]] __m256d vr2 = _mm256_setzero_pd(), vi2 = _mm256_setzero_pd();
+    [[maybe_unused]] __m256d vr3 = _mm256_setzero_pd(), vi3 = _mm256_setzero_pd();
+    for (; jh + 4 <= nh; jh += 4) {
+        const __m256d t = _mm256_loadu_pd(T0 + jh);
+        vr0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r0 + jh), vr0);
+        vi0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i0 + jh), vi0);
+        if constexpr (NB > 1) {
+            vr1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r1 + jh), vr1);
+            vi1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i1 + jh), vi1);
+        }
+        if constexpr (NB > 2) {
+            vr2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r2 + jh), vr2);
+            vi2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i2 + jh), vi2);
+        }
+        if constexpr (NB > 3) {
+            vr3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r3 + jh), vr3);
+            vi3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i3 + jh), vi3);
+        }
+    }
+    double sr0 = hsum256_pd(vr0);
+    double si0 = hsum256_pd(vi0);
+    [[maybe_unused]] double sr1 = 0.0, si1 = 0.0;
+    [[maybe_unused]] double sr2 = 0.0, si2 = 0.0;
+    [[maybe_unused]] double sr3 = 0.0, si3 = 0.0;
+    if constexpr (NB > 1) {
+        sr1 = hsum256_pd(vr1);
+        si1 = hsum256_pd(vi1);
+    }
+    if constexpr (NB > 2) {
+        sr2 = hsum256_pd(vr2);
+        si2 = hsum256_pd(vi2);
+    }
+    if constexpr (NB > 3) {
+        sr3 = hsum256_pd(vr3);
+        si3 = hsum256_pd(vi3);
+    }
+    for (; jh < nh; ++jh) {
+        const double t = T0[jh];
+        sr0 += t * r0[jh];
+        si0 += t * i0[jh];
+        if constexpr (NB > 1) {
+            sr1 += t * r1[jh];
+            si1 += t * i1[jh];
+        }
+        if constexpr (NB > 2) {
+            sr2 += t * r2[jh];
+            si2 += t * i2[jh];
+        }
+        if constexpr (NB > 3) {
+            sr3 += t * r3[jh];
+            si3 += t * i3[jh];
+        }
+    }
+    ar0 = sr0;
+    ai0 = si0;
+    if constexpr (NB > 1) {
+        ar1 = sr1;
+        ai1 = si1;
+    }
+    if constexpr (NB > 2) {
+        ar2 = sr2;
+        ai2 = si2;
+    }
+    if constexpr (NB > 3) {
+        ar3 = sr3;
+        ai3 = si3;
+    }
+}
+
+template <bool Accumulate, int NB>
 inline void gemm_anal_panel_impl_avx2_fma(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                                           double alpha, const double* OPENLBM_RESTRICT in0,
                                           [[maybe_unused]] const double* OPENLBM_RESTRICT in1,
@@ -1593,38 +1547,8 @@ inline void gemm_anal_panel_impl_avx2_fma(const double* OPENLBM_RESTRICT T_table
             }
         }
         double* dst0 = out + static_cast<std::size_t>(i) * NB;
-        double* dst1 = dst0 + NB;
-        if constexpr (Accumulate) {
-            dst0[0] += alpha * a00;
-            dst1[0] += alpha * a10;
-            if constexpr (NB > 1) {
-                dst0[1] += alpha * a01;
-                dst1[1] += alpha * a11;
-            }
-            if constexpr (NB > 2) {
-                dst0[2] += alpha * a02;
-                dst1[2] += alpha * a12;
-            }
-            if constexpr (NB > 3) {
-                dst0[3] += alpha * a03;
-                dst1[3] += alpha * a13;
-            }
-        } else {
-            dst0[0] = alpha * a00;
-            dst1[0] = alpha * a10;
-            if constexpr (NB > 1) {
-                dst0[1] = alpha * a01;
-                dst1[1] = alpha * a11;
-            }
-            if constexpr (NB > 2) {
-                dst0[2] = alpha * a02;
-                dst1[2] = alpha * a12;
-            }
-            if constexpr (NB > 3) {
-                dst0[3] = alpha * a03;
-                dst1[3] = alpha * a13;
-            }
-        }
+        store_anal_panel_row_avx2_fma<Accumulate, NB>(dst0, alpha, a00, a01, a02, a03);
+        store_anal_panel_row_avx2_fma<Accumulate, NB>(dst0 + NB, alpha, a10, a11, a12, a13);
     }
     if (i < count) {
         const double* OPENLBM_RESTRICT T0 = T_table + static_cast<std::size_t>(i) * nh;
@@ -1655,18 +1579,8 @@ inline void gemm_anal_panel_impl_avx2_fma(const double* OPENLBM_RESTRICT T_table
             if constexpr (NB > 2) a02 += t0 * in2[jh];
             if constexpr (NB > 3) a03 += t0 * in3[jh];
         }
-        double* dst0 = out + static_cast<std::size_t>(i) * NB;
-        if constexpr (Accumulate) {
-            dst0[0] += alpha * a00;
-            if constexpr (NB > 1) dst0[1] += alpha * a01;
-            if constexpr (NB > 2) dst0[2] += alpha * a02;
-            if constexpr (NB > 3) dst0[3] += alpha * a03;
-        } else {
-            dst0[0] = alpha * a00;
-            if constexpr (NB > 1) dst0[1] = alpha * a01;
-            if constexpr (NB > 2) dst0[2] = alpha * a02;
-            if constexpr (NB > 3) dst0[3] = alpha * a03;
-        }
+        store_anal_panel_row_avx2_fma<Accumulate, NB>(out + static_cast<std::size_t>(i) * NB, alpha,
+                                                      a00, a01, a02, a03);
     }
 }
 
@@ -1707,92 +1621,11 @@ inline void gemm_anal_pair_panel_avx2_fma(const double* OPENLBM_RESTRICT T_table
         [[maybe_unused]] double ar1 = 0.0, ai1 = 0.0;
         [[maybe_unused]] double ar2 = 0.0, ai2 = 0.0;
         [[maybe_unused]] double ar3 = 0.0, ai3 = 0.0;
-        int jh = 0;
-        __m256d vr0 = _mm256_setzero_pd(), vi0 = _mm256_setzero_pd();
-        [[maybe_unused]] __m256d vr1 = _mm256_setzero_pd(), vi1 = _mm256_setzero_pd();
-        [[maybe_unused]] __m256d vr2 = _mm256_setzero_pd(), vi2 = _mm256_setzero_pd();
-        [[maybe_unused]] __m256d vr3 = _mm256_setzero_pd(), vi3 = _mm256_setzero_pd();
-        for (; jh + 4 <= nh; jh += 4) {
-            const __m256d t = _mm256_loadu_pd(T0 + jh);
-            vr0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r0 + jh), vr0);
-            vi0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i0 + jh), vi0);
-            if constexpr (NB > 1) {
-                vr1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r1 + jh), vr1);
-                vi1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i1 + jh), vi1);
-            }
-            if constexpr (NB > 2) {
-                vr2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r2 + jh), vr2);
-                vi2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i2 + jh), vi2);
-            }
-            if constexpr (NB > 3) {
-                vr3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r3 + jh), vr3);
-                vi3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i3 + jh), vi3);
-            }
-        }
-        ar0 = hsum256_pd(vr0);
-        ai0 = hsum256_pd(vi0);
-        if constexpr (NB > 1) {
-            ar1 = hsum256_pd(vr1);
-            ai1 = hsum256_pd(vi1);
-        }
-        if constexpr (NB > 2) {
-            ar2 = hsum256_pd(vr2);
-            ai2 = hsum256_pd(vi2);
-        }
-        if constexpr (NB > 3) {
-            ar3 = hsum256_pd(vr3);
-            ai3 = hsum256_pd(vi3);
-        }
-        for (; jh < nh; ++jh) {
-            const double t = T0[jh];
-            ar0 += t * r0[jh];
-            ai0 += t * i0[jh];
-            if constexpr (NB > 1) {
-                ar1 += t * r1[jh];
-                ai1 += t * i1[jh];
-            }
-            if constexpr (NB > 2) {
-                ar2 += t * r2[jh];
-                ai2 += t * i2[jh];
-            }
-            if constexpr (NB > 3) {
-                ar3 += t * r3[jh];
-                ai3 += t * i3[jh];
-            }
-        }
-        double* dstR = outR + static_cast<std::size_t>(i) * NB;
-        double* dstI = outI + static_cast<std::size_t>(i) * NB;
-        if constexpr (Accumulate) {
-            dstR[0] += alphaR * ar0;
-            dstI[0] += alphaI * ai0;
-            if constexpr (NB > 1) {
-                dstR[1] += alphaR * ar1;
-                dstI[1] += alphaI * ai1;
-            }
-            if constexpr (NB > 2) {
-                dstR[2] += alphaR * ar2;
-                dstI[2] += alphaI * ai2;
-            }
-            if constexpr (NB > 3) {
-                dstR[3] += alphaR * ar3;
-                dstI[3] += alphaI * ai3;
-            }
-        } else {
-            dstR[0] = alphaR * ar0;
-            dstI[0] = alphaI * ai0;
-            if constexpr (NB > 1) {
-                dstR[1] = alphaR * ar1;
-                dstI[1] = alphaI * ai1;
-            }
-            if constexpr (NB > 2) {
-                dstR[2] = alphaR * ar2;
-                dstI[2] = alphaI * ai2;
-            }
-            if constexpr (NB > 3) {
-                dstR[3] = alphaR * ar3;
-                dstI[3] = alphaI * ai3;
-            }
-        }
+        reduce_anal_pair_row_avx2_fma<NB>(T0, nh, r0, r1, r2, r3, i0, i1, i2, i3, ar0, ar1, ar2,
+                                          ar3, ai0, ai1, ai2, ai3);
+        const std::size_t off = static_cast<std::size_t>(i) * NB;
+        store_anal_panel_row_avx2_fma<Accumulate, NB>(outR + off, alphaR, ar0, ar1, ar2, ar3);
+        store_anal_panel_row_avx2_fma<Accumulate, NB>(outI + off, alphaI, ai0, ai1, ai2, ai3);
     }
 }
 
@@ -1881,145 +1714,16 @@ inline void gemm_anal_quad_panel_avx2_fma(
                 }
             }
         } else {
-            {
-                int jh = 0;
-                __m256d var0 = _mm256_setzero_pd(), vai0 = _mm256_setzero_pd();
-                __m256d var1 = _mm256_setzero_pd(), vai1 = _mm256_setzero_pd();
-                __m256d var2 = _mm256_setzero_pd(), vai2 = _mm256_setzero_pd();
-                [[maybe_unused]] __m256d var3 = _mm256_setzero_pd(), vai3 = _mm256_setzero_pd();
-                for (; jh + 4 <= nh; jh += 4) {
-                    const __m256d t = _mm256_loadu_pd(T0 + jh);
-                    var0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar0p + jh), var0);
-                    vai0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai0p + jh), vai0);
-                    var1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar1p + jh), var1);
-                    vai1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai1p + jh), vai1);
-                    var2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar2p + jh), var2);
-                    vai2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai2p + jh), vai2);
-                    if constexpr (NB > 3) {
-                        var3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar3p + jh), var3);
-                        vai3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai3p + jh), vai3);
-                    }
-                }
-                ar0 = hsum256_pd(var0);
-                ai0 = hsum256_pd(vai0);
-                ar1 = hsum256_pd(var1);
-                ai1 = hsum256_pd(vai1);
-                ar2 = hsum256_pd(var2);
-                ai2 = hsum256_pd(vai2);
-                if constexpr (NB > 3) {
-                    ar3 = hsum256_pd(var3);
-                    ai3 = hsum256_pd(vai3);
-                }
-                for (; jh < nh; ++jh) {
-                    const double t = T0[jh];
-                    ar0 += t * ar0p[jh];
-                    ai0 += t * ai0p[jh];
-                    ar1 += t * ar1p[jh];
-                    ai1 += t * ai1p[jh];
-                    ar2 += t * ar2p[jh];
-                    ai2 += t * ai2p[jh];
-                    if constexpr (NB > 3) {
-                        ar3 += t * ar3p[jh];
-                        ai3 += t * ai3p[jh];
-                    }
-                }
-            }
-            {
-                int jh = 0;
-                __m256d vbr0 = _mm256_setzero_pd(), vbi0 = _mm256_setzero_pd();
-                __m256d vbr1 = _mm256_setzero_pd(), vbi1 = _mm256_setzero_pd();
-                __m256d vbr2 = _mm256_setzero_pd(), vbi2 = _mm256_setzero_pd();
-                [[maybe_unused]] __m256d vbr3 = _mm256_setzero_pd(), vbi3 = _mm256_setzero_pd();
-                for (; jh + 4 <= nh; jh += 4) {
-                    const __m256d t = _mm256_loadu_pd(T0 + jh);
-                    vbr0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br0p + jh), vbr0);
-                    vbi0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi0p + jh), vbi0);
-                    vbr1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br1p + jh), vbr1);
-                    vbi1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi1p + jh), vbi1);
-                    vbr2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br2p + jh), vbr2);
-                    vbi2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi2p + jh), vbi2);
-                    if constexpr (NB > 3) {
-                        vbr3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br3p + jh), vbr3);
-                        vbi3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi3p + jh), vbi3);
-                    }
-                }
-                br0 = hsum256_pd(vbr0);
-                bi0 = hsum256_pd(vbi0);
-                br1 = hsum256_pd(vbr1);
-                bi1 = hsum256_pd(vbi1);
-                br2 = hsum256_pd(vbr2);
-                bi2 = hsum256_pd(vbi2);
-                if constexpr (NB > 3) {
-                    br3 = hsum256_pd(vbr3);
-                    bi3 = hsum256_pd(vbi3);
-                }
-                for (; jh < nh; ++jh) {
-                    const double t = T0[jh];
-                    br0 += t * br0p[jh];
-                    bi0 += t * bi0p[jh];
-                    br1 += t * br1p[jh];
-                    bi1 += t * bi1p[jh];
-                    br2 += t * br2p[jh];
-                    bi2 += t * bi2p[jh];
-                    if constexpr (NB > 3) {
-                        br3 += t * br3p[jh];
-                        bi3 += t * bi3p[jh];
-                    }
-                }
-            }
+            reduce_anal_pair_row_avx2_fma<NB>(T0, nh, ar0p, ar1p, ar2p, ar3p, ai0p, ai1p, ai2p,
+                                              ai3p, ar0, ar1, ar2, ar3, ai0, ai1, ai2, ai3);
+            reduce_anal_pair_row_avx2_fma<NB>(T0, nh, br0p, br1p, br2p, br3p, bi0p, bi1p, bi2p,
+                                              bi3p, br0, br1, br2, br3, bi0, bi1, bi2, bi3);
         }
         const std::size_t off = static_cast<std::size_t>(i) * NB;
-        double* dstAR = outAR + off;
-        double* dstAI = outAI + off;
-        double* dstBR = outBR + off;
-        double* dstBI = outBI + off;
-        if constexpr (Accumulate) {
-            dstAR[0] += alphaAR * ar0;
-            dstAI[0] += alphaAI * ai0;
-            dstBR[0] += alphaBR * br0;
-            dstBI[0] += alphaBI * bi0;
-            if constexpr (NB > 1) {
-                dstAR[1] += alphaAR * ar1;
-                dstAI[1] += alphaAI * ai1;
-                dstBR[1] += alphaBR * br1;
-                dstBI[1] += alphaBI * bi1;
-            }
-            if constexpr (NB > 2) {
-                dstAR[2] += alphaAR * ar2;
-                dstAI[2] += alphaAI * ai2;
-                dstBR[2] += alphaBR * br2;
-                dstBI[2] += alphaBI * bi2;
-            }
-            if constexpr (NB > 3) {
-                dstAR[3] += alphaAR * ar3;
-                dstAI[3] += alphaAI * ai3;
-                dstBR[3] += alphaBR * br3;
-                dstBI[3] += alphaBI * bi3;
-            }
-        } else {
-            dstAR[0] = alphaAR * ar0;
-            dstAI[0] = alphaAI * ai0;
-            dstBR[0] = alphaBR * br0;
-            dstBI[0] = alphaBI * bi0;
-            if constexpr (NB > 1) {
-                dstAR[1] = alphaAR * ar1;
-                dstAI[1] = alphaAI * ai1;
-                dstBR[1] = alphaBR * br1;
-                dstBI[1] = alphaBI * bi1;
-            }
-            if constexpr (NB > 2) {
-                dstAR[2] = alphaAR * ar2;
-                dstAI[2] = alphaAI * ai2;
-                dstBR[2] = alphaBR * br2;
-                dstBI[2] = alphaBI * bi2;
-            }
-            if constexpr (NB > 3) {
-                dstAR[3] = alphaAR * ar3;
-                dstAI[3] = alphaAI * ai3;
-                dstBR[3] = alphaBR * br3;
-                dstBI[3] = alphaBI * bi3;
-            }
-        }
+        store_anal_panel_row_avx2_fma<Accumulate, NB>(outAR + off, alphaAR, ar0, ar1, ar2, ar3);
+        store_anal_panel_row_avx2_fma<Accumulate, NB>(outAI + off, alphaAI, ai0, ai1, ai2, ai3);
+        store_anal_panel_row_avx2_fma<Accumulate, NB>(outBR + off, alphaBR, br0, br1, br2, br3);
+        store_anal_panel_row_avx2_fma<Accumulate, NB>(outBI + off, alphaBI, bi0, bi1, bi2, bi3);
     }
 }
 #endif

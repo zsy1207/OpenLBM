@@ -118,6 +118,48 @@ def test_all_workflows_yaml_and_release_gate():
     matrix = jobs["verify-wheel-runtimes"]["strategy"]["matrix"]
     assert matrix["os"] == ["ubuntu-latest", "windows-latest"]
     assert matrix["python-version"] == ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+
+    ci_jobs = docs["ci.yml"]["jobs"]
+    ci_verify = ci_jobs["verify-wheel-runtimes"]
+    assert ci_verify["needs"] == ["build-wheels"]
+    assert ci_verify["timeout-minutes"] == "15"
+    assert ci_verify["strategy"]["fail-fast"] == "false"
+    ci_matrix = ci_verify["strategy"]["matrix"]
+    assert ci_matrix["os"] == matrix["os"]
+    assert ci_matrix["python-version"] == matrix["python-version"]
+
+    ci_uploads = {
+        step["with"]["name"]: step
+        for step in ci_jobs["build-wheels"]["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    }
+    ci_downloads = {
+        step["with"]["name"]: step
+        for step in ci_verify["steps"]
+        if step.get("uses", "").startswith("actions/download-artifact@")
+    }
+    assert set(ci_downloads) == set(ci_uploads)
+    wheel_upload = next(
+        step for step in ci_uploads.values() if step["with"].get("path") == "wheelhouse/*.whl"
+    )
+    proof_upload = next(
+        step
+        for step in ci_uploads.values()
+        if step["with"].get("path") == "windows-repair-proof.json"
+    )
+    assert wheel_upload["with"].get("if-no-files-found") == "error"
+    assert proof_upload.get("if") == "runner.os == 'Windows'"
+    assert proof_upload["with"].get("if-no-files-found") == "error"
+    assert proof_upload["with"].get("retention-days") == "7"
+    assert proof_upload["with"].get("overwrite") == "true"
+    wheel_download = ci_downloads[wheel_upload["with"]["name"]]
+    assert wheel_download["with"]["path"] == "wheelhouse"
+    assert "run-id" not in wheel_download["with"]
+    proof_download = ci_downloads[proof_upload["with"]["name"]]
+    assert proof_download.get("if") == "runner.os == 'Windows'"
+    assert proof_download["with"]["path"] == "windows-proof"
+    assert "run-id" not in proof_download["with"]
+
     for name, job in jobs.items():
         if name not in {"publish-release", "publish-pypi"}:
             assert job.get("permissions", {}).get("id-token") != "write"
@@ -125,14 +167,19 @@ def test_all_workflows_yaml_and_release_gate():
             assert job.get("permissions", {}).get("contents") != "write"
 
 
-def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
+def _assert_workflow_upload_artifacts(
+    workflow_name: str,
+    expected_upload_steps: int,
+    *,
+    max_retention_days: int = 7,
+) -> list[str]:
     yaml = pytest.importorskip("yaml")
-    release_path = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
-    release = yaml.safe_load(release_path.read_text(encoding="utf-8"))
+    workflow_path = Path(__file__).resolve().parents[1] / ".github/workflows" / workflow_name
+    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
 
     upload_steps = []
     expanded_names = []
-    for job_name, job in release["jobs"].items():
+    for job_name, job in workflow["jobs"].items():
         matrix = job.get("strategy", {}).get("matrix", {})
         matrix_os_values = matrix.get("os")
         legs = (
@@ -147,10 +194,20 @@ def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
             upload_steps.append((job_name, step))
             step_with = step.get("with", {})
             assert step_with.get("overwrite") is True, (
-                f"{job_name} / {step.get('name')} must set overwrite: true"
+                f"{workflow_name}: {job_name} / {step.get('name')} must set overwrite: true"
             )
             assert step_with.get("if-no-files-found") == "error", (
-                f"{job_name} / {step.get('name')} must set if-no-files-found: error"
+                f"{workflow_name}: {job_name} / {step.get('name')} must set "
+                "if-no-files-found: error"
+            )
+            retention_days = step_with.get("retention-days")
+            assert (
+                isinstance(retention_days, int)
+                and not isinstance(retention_days, bool)
+                and 1 <= retention_days <= max_retention_days
+            ), (
+                f"{workflow_name}: {job_name} / {step.get('name')} must set integer "
+                f"retention-days in 1..{max_retention_days}, got {retention_days!r}"
             )
             artifact_name = step_with.get("name")
             assert isinstance(artifact_name, str) and artifact_name.strip()
@@ -165,10 +222,53 @@ def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
                 resolved_name = artifact_name.replace("${{ matrix.os }}", os_name)
                 expanded_names.append(resolved_name)
 
-    assert len(upload_steps) == 6
+    assert len(upload_steps) == expected_upload_steps
     assert len(expanded_names) == len(set(expanded_names)), (
-        f"Duplicate release artifact names across jobs/matrix legs: {expanded_names}"
+        f"Duplicate artifact names in {workflow_name} across jobs/matrix legs: {expanded_names}"
     )
+    return expanded_names
+
+
+def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
+    _assert_workflow_upload_artifacts("release.yml", expected_upload_steps=6)
+
+
+def test_ci_upload_artifacts_enable_overwrite_and_distinct_names():
+    yaml = pytest.importorskip("yaml")
+    expanded_names = _assert_workflow_upload_artifacts("ci.yml", expected_upload_steps=2)
+    assert expanded_names == [
+        "wheels-ubuntu-latest",
+        "wheels-windows-latest",
+        "windows-repair-proof",
+    ]
+
+    ci_path = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+    ci = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+    verify_job = ci["jobs"]["verify-wheel-runtimes"]
+    assert verify_job["needs"] == ["build-wheels"]
+    timeout = verify_job.get("timeout-minutes")
+    assert type(timeout) is int and 1 <= timeout <= 30
+
+    verify_os_values = verify_job["strategy"]["matrix"]["os"]
+    expanded_downloads = []
+    for step in verify_job.get("steps", []):
+        if not step.get("uses", "").startswith("actions/download-artifact@"):
+            continue
+        step_with = step.get("with", {})
+        assert "run-id" not in step_with, (
+            f"ci.yml: verify-wheel-runtimes / {step.get('name')} must download from the same run"
+        )
+        artifact_name = step_with.get("name")
+        assert isinstance(artifact_name, str) and artifact_name.strip()
+        step_if = step.get("if", "")
+        for os_name in verify_os_values:
+            if "runner.os == 'Linux'" in step_if and not os_name.startswith("ubuntu"):
+                continue
+            if "runner.os == 'Windows'" in step_if and not os_name.startswith("windows"):
+                continue
+            expanded_downloads.append(artifact_name.replace("${{ matrix.os }}", os_name))
+
+    assert expanded_downloads == expanded_names
 
 
 def _makefile_recipe(makefile: str, target: str) -> str:
@@ -190,18 +290,33 @@ def test_agents_and_makefile_ci_parity():
     pytest_step = next(
         s for s in ci_doc["jobs"]["build-and-test"]["steps"] if s.get("name") == "Run test suite"
     )
-    ctest_step = next(
+    cpp_steps = ci_doc["jobs"]["cpp-tests"]["steps"]
+    cpp_linux_build_step = next(
         s
-        for s in ci_doc["jobs"]["cpp-tests"]["steps"]
-        if s.get("name") == "Run C++ unit and API tests with CTest"
+        for s in cpp_steps
+        if s.get("name") == "Configure and build C++ libraries and tests with CMake (Linux)"
+    )
+    cpp_windows_build_step = next(
+        s
+        for s in cpp_steps
+        if s.get("name") == "Configure and build C++ libraries and tests with CMake (Windows)"
+    )
+    ctest_step = next(
+        s for s in cpp_steps if s.get("name") == "Run C++ unit and API tests with CTest"
     )
 
     pytest_warning_flag = "-W error::pytest.PytestUnknownMarkWarning"
     assert pytest_step["env"]["OPENLBM_REQUIRE_ECCODES"] == "1"
     assert pytest_warning_flag in pytest_step["run"]
-    assert "ctest --test-dir build -C Release --output-on-failure" in ctest_step["run"]
+    assert "-DBUILD_TESTING=ON" in cpp_linux_build_step["run"]
+    assert "-DBUILD_TESTING=ON" in cpp_windows_build_step["run"]
+    assert (
+        "ctest --test-dir build -C Release --output-on-failure --no-tests=error"
+        in ctest_step["run"]
+    )
 
     assert "cpp-tests" in agents_md
+    assert "verify-wheel-runtimes" in agents_md
     assert "-DBUILD_TESTING=ON" in agents_md
     assert "-DOPENLBM_WERROR=ON" in agents_md
     assert "cmake -E chdir build ctest -C Release --output-on-failure --no-tests=error" in agents_md
@@ -281,6 +396,7 @@ def test_linux_ccache_ci_contract():
         assert install_run.index(path_snippet) > apt_idx
 
     build_steps = build_job["steps"]
+    wheels_job = ci_doc["jobs"]["build-wheels"]
     linux_cache = next(
         s for s in build_steps if s.get("name") == "Cache ccache compiler objects (Linux)"
     )
@@ -290,23 +406,50 @@ def test_linux_ccache_ci_contract():
     cpp_linux_cache = next(
         s for s in cpp_job["steps"] if s.get("name") == "Cache ccache compiler objects (Linux)"
     )
-    expected_hash = (
-        "hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp', 'tests/*.c')"
+    cpp_win_cache = next(
+        s for s in cpp_job["steps"] if s.get("name") == "Cache sccache compiler objects (Windows)"
     )
-    assert (
-        linux_cache["with"]["key"]
-        == f"${{{{ runner.os }}}}-py${{{{ matrix.python-version }}}}-ccache-v2-${{{{ {expected_hash} }}}}"
+    sdist_linux_cache = next(
+        s
+        for s in wheels_job["steps"]
+        if s.get("name") == "Cache sdist ccache compiler objects (Linux)"
     )
-    assert (
-        linux_cache["with"]["restore-keys"].strip()
-        == "${{ runner.os }}-py${{ matrix.python-version }}-ccache-v2-"
+    sdist_win_cache = next(
+        s
+        for s in wheels_job["steps"]
+        if s.get("name") == "Cache sdist sccache compiler objects (Windows)"
     )
-    assert (
-        cpp_linux_cache["with"]["key"]
-        == f"${{{{ runner.os }}}}-cpp-ccache-v2-${{{{ {expected_hash} }}}}"
-    )
-    assert cpp_linux_cache["with"]["restore-keys"].strip() == "${{ runner.os }}-cpp-ccache-v2-"
-    assert expected_hash in win_cache["with"]["key"]
+    expected_hash = "hashFiles('CMakeLists.txt', 'cpp/**', 'tests/*.cpp', 'tests/*.c')"
+    expected_sdist_hash = "hashFiles('CMakeLists.txt', 'cpp/**')"
+    expected_compiler_caches = [
+        (linux_cache, "${{ runner.os }}-build-ccache-v3-", expected_hash),
+        (win_cache, "${{ runner.os }}-build-sccache-v2-", expected_hash),
+        (cpp_linux_cache, "${{ runner.os }}-cpp-${{ matrix.compiler }}-ccache-v2-", expected_hash),
+        (cpp_win_cache, "${{ runner.os }}-cpp-${{ matrix.compiler }}-sccache-", expected_hash),
+        (sdist_linux_cache, "${{ runner.os }}-sdist-ccache-", expected_sdist_hash),
+        (sdist_win_cache, "${{ runner.os }}-sdist-sccache-", expected_sdist_hash),
+    ]
+    for step, prefix, hash_expr in expected_compiler_caches:
+        assert step["with"]["key"] == f"{prefix}${{{{ {hash_expr} }}}}"
+        assert step["with"]["restore-keys"].strip() == prefix
+
+    compiler_cache_steps = [
+        step
+        for job in ci_doc["jobs"].values()
+        for step in job.get("steps", [])
+        if step.get("uses", "").startswith("actions/cache@")
+        and step.get("with", {}).get("path") in {"${{ env.CCACHE_DIR }}", "${{ env.SCCACHE_DIR }}"}
+    ]
+    assert len(compiler_cache_steps) == 6
+    prefixes = [step["with"]["restore-keys"].strip() for step in compiler_cache_steps]
+    assert len(prefixes) == len(set(prefixes))
+    for step in compiler_cache_steps:
+        key = step["with"]["key"]
+        restore_keys = step["with"]["restore-keys"]
+        assert "matrix.python-version" not in key
+        assert "matrix.python-version" not in restore_keys
+        assert "pyproject.toml" not in key
+        assert "pyproject.toml" not in restore_keys
 
     linux_install = next(
         s
@@ -327,17 +470,111 @@ def test_linux_ccache_ci_contract():
     assert stats_step["if"] == "runner.os == 'Linux' && always()"
     assert "ccache -s -v || true" in stats_step["run"]
 
+    cpp_linux_compilers = {
+        entry["compiler"]
+        for entry in cpp_job["strategy"]["matrix"]["include"]
+        if entry["os"] == "ubuntu-latest"
+    }
+    assert cpp_linux_compilers == {"gcc", "clang"}
+
     cpp_build = next(
         s
         for s in cpp_job["steps"]
         if s.get("name") == "Configure and build C++ libraries and tests with CMake (Linux)"
     )
+    assert cpp_build["if"] == "runner.os == 'Linux'"
     assert "-DCMAKE_C_COMPILER_LAUNCHER=ccache" in cpp_build["run"]
     assert "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache" in cpp_build["run"]
 
     assert "CMAKE_C_COMPILER_LAUNCHER=ccache" in agents_md
     assert "CMAKE_CXX_COMPILER_LAUNCHER=ccache" in agents_md
     assert "/usr/lib/ccache" in agents_md
+
+
+def test_cpp_tests_compiler_matrix_ci_contract():
+    yaml = pytest.importorskip("yaml")
+    repo_root = Path(__file__).resolve().parents[1]
+    ci_doc = yaml.load(
+        (repo_root / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    cmake_text = (repo_root / "CMakeLists.txt").read_text(encoding="utf-8")
+
+    cpp_job = ci_doc["jobs"]["cpp-tests"]
+    assert "${{ matrix.compiler }}" in cpp_job["name"]
+
+    matrix = cpp_job["strategy"]["matrix"]
+    assert "os" not in matrix
+    assert matrix["include"] == [
+        {"os": "ubuntu-latest", "compiler": "gcc"},
+        {"os": "ubuntu-latest", "compiler": "clang"},
+        {"os": "windows-latest", "compiler": "msvc"},
+        {"os": "windows-latest", "compiler": "clang-cl"},
+    ]
+
+    steps = cpp_job["steps"]
+    expected_hash = "hashFiles('CMakeLists.txt', 'cpp/**', 'tests/*.cpp', 'tests/*.c')"
+    win_cache = next(
+        s for s in steps if s.get("name") == "Cache sccache compiler objects (Windows)"
+    )
+    assert (
+        win_cache["with"]["key"]
+        == f"${{{{ runner.os }}}}-cpp-${{{{ matrix.compiler }}}}-sccache-${{{{ {expected_hash} }}}}"
+    )
+    assert (
+        win_cache["with"]["restore-keys"].strip()
+        == "${{ runner.os }}-cpp-${{ matrix.compiler }}-sccache-"
+    )
+
+    ubuntu_install = next(
+        s for s in steps if s.get("name") == "Install C++ build dependencies (Ubuntu)"
+    )
+    assert "clang" in ubuntu_install["run"]
+    assert "libomp-dev" in ubuntu_install["run"]
+
+    linux_build = next(
+        s
+        for s in steps
+        if s.get("name") == "Configure and build C++ libraries and tests with CMake (Linux)"
+    )
+    assert "-DOPENLBM_WERROR=ON" in linux_build["run"]
+    assert "-DCMAKE_C_COMPILER=clang" in linux_build["run"]
+    assert "-DCMAKE_CXX_COMPILER=clang++" in linux_build["run"]
+
+    win_build = next(
+        s
+        for s in steps
+        if s.get("name") == "Configure and build C++ libraries and tests with CMake (Windows)"
+    )
+    assert win_build["if"] == "runner.os == 'Windows'"
+    assert "export CC=clang-cl" in win_build["run"]
+    assert "export CXX=clang-cl" in win_build["run"]
+    assert "-DCMAKE_C_COMPILER=clang-cl" in win_build["run"]
+    assert "-DCMAKE_CXX_COMPILER=clang-cl" in win_build["run"]
+    assert "run_with_sccache.sh" in win_build["run"]
+    assert "-G Ninja" in win_build["run"]
+    assert "-DOPENLBM_WERROR=ON" in win_build["run"]
+    assert "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded" in win_build["run"]
+
+    ctest_step = next(s for s in steps if s.get("name") == "Run C++ unit and API tests with CTest")
+    assert "if" not in ctest_step
+    assert (
+        "ctest --test-dir build -C Release --output-on-failure --no-tests=error"
+        in ctest_step["run"]
+    )
+
+    clang_cl_block = re.search(
+        r'if\(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"\)(.*?)elseif\(MSVC\)',
+        cmake_text,
+        re.DOTALL,
+    )
+    assert clang_cl_block is not None
+    block_text = clang_cl_block.group(1)
+    assert (
+        'COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma"'
+        in block_text
+    )
+    assert 'COMPILE_OPTIONS "/arch:AVX2;/clang:-fno-lto"' in block_text
 
 
 @pytest.mark.skipif(
@@ -606,3 +843,138 @@ def test_run_with_sccache_wrapper_behavior(tmp_path):
         check=False,
     )
     assert missing_ver.returncode != 0
+
+
+def test_workflow_and_shell_lint_parity():
+    yaml = pytest.importorskip("yaml")
+    repo_root = Path(__file__).resolve().parents[1]
+
+    lint_doc = yaml.load(
+        (repo_root / ".github/workflows/lint.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    assert lint_doc["permissions"] == {"contents": "read"}
+    lint_steps = lint_doc["jobs"]["lint"]["steps"]
+
+    py_cpp_pip_step = next(
+        s for s in lint_steps if s.get("name") == "Install Ruff, clang-format, and mypy"
+    )
+    for pinned_pkg in ("ruff==0.17.6", "clang-format==18.1.8", "mypy==2.4.1"):
+        assert pinned_pkg in py_cpp_pip_step["run"]
+
+    actionlint_step = next(
+        s for s in lint_steps if s.get("name") == "Install actionlint and ShellCheck"
+    )
+    assert (
+        "python -m pip install --no-cache-dir --only-binary=:all: shellcheck-py==0.12.0.1"
+        in actionlint_step["run"]
+    )
+    assert actionlint_step["env"]["ACTIONLINT_VERSION"] == "1.7.12"
+    assert re.fullmatch(r"[0-9a-f]{64}", actionlint_step["env"]["ACTIONLINT_SHA256"])
+    assert "sha256sum -c -" in actionlint_step["run"]
+    assert 'echo "${install_dir}" >> "$GITHUB_PATH"' in actionlint_step["run"]
+
+    assert any(s.get("run") == "make lint-ci" for s in lint_steps)
+
+    makefile = (repo_root / "Makefile").read_text(encoding="utf-8")
+    lint_ci_recipe = _makefile_recipe(makefile, "lint-ci")
+    assert "git ls-files -z" in lint_ci_recipe
+    assert "$(ACTIONLINT)" in lint_ci_recipe
+    assert "$(SHELLCHECK)" in lint_ci_recipe
+
+    pre_commit_doc = yaml.safe_load(
+        (repo_root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    )
+    repos = {entry["repo"]: entry for entry in pre_commit_doc["repos"]}
+    for repo_url, hook_id in (
+        ("https://github.com/rhysd/actionlint", "actionlint"),
+        ("https://github.com/shellcheck-py/shellcheck-py", "shellcheck"),
+    ):
+        assert repo_url in repos
+        assert re.fullmatch(r"[0-9a-f]{40}", repos[repo_url]["rev"])
+        assert any(h["id"] == hook_id for h in repos[repo_url]["hooks"])
+
+    rpm_script = (repo_root / ".github/scripts/verify_libgomp_source_rpm.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "export GNUPGHOME=$(" not in rpm_script
+    assert "GNUPGHOME=$(mktemp -d)\nexport GNUPGHOME\n" in rpm_script
+
+    agents_md = (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+    assert "make lint-ci" in agents_md
+    assert "actionlint" in agents_md
+    assert "shellcheck" in agents_md
+
+
+MAX_WORKFLOW_JOB_TIMEOUT_MINUTES = 30
+
+
+def _validate_workflow_job_timeouts(
+    doc: object,
+    workflow_name: str,
+    *,
+    max_timeout_minutes: int = MAX_WORKFLOW_JOB_TIMEOUT_MINUTES,
+) -> None:
+    assert isinstance(doc, dict), f"{workflow_name} must parse to a YAML mapping"
+    jobs = doc.get("jobs")
+    assert isinstance(jobs, dict) and jobs, f"{workflow_name} must define at least one job"
+    for job_name, job in jobs.items():
+        assert isinstance(job, dict), f"{workflow_name} job {job_name!r} must be a mapping"
+        assert "timeout-minutes" in job, (
+            f"{workflow_name} job {job_name!r} must declare timeout-minutes"
+        )
+        timeout = job["timeout-minutes"]
+        assert type(timeout) is int, (
+            f"{workflow_name} job {job_name!r} timeout-minutes must be an int, got {timeout!r}"
+        )
+        assert 1 <= timeout <= max_timeout_minutes, (
+            f"{workflow_name} job {job_name!r} timeout-minutes must be between 1 and "
+            f"{max_timeout_minutes}, got {timeout!r}"
+        )
+
+
+def test_all_workflow_jobs_declare_bounded_timeouts():
+    yaml = pytest.importorskip("yaml")
+    workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+    workflow_paths = sorted(workflows.glob("*.yml"))
+    assert {"ci.yml", "lint.yml", "release.yml"} <= {p.name for p in workflow_paths}
+
+    for path in workflow_paths:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        _validate_workflow_job_timeouts(doc, path.name)
+
+
+@pytest.mark.parametrize(
+    "job_config",
+    [
+        {"runs-on": "ubuntu-latest"},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": None},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": True},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": False},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": "10"},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": 10.0},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": 10.5},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": 0},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": -5},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": MAX_WORKFLOW_JOB_TIMEOUT_MINUTES + 1},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": 360},
+    ],
+)
+def test_workflow_timeout_validator_rejects_invalid_jobs(job_config):
+    with pytest.raises(AssertionError):
+        _validate_workflow_job_timeouts({"jobs": {"sample": job_config}}, "sample.yml")
+
+
+def test_workflow_timeout_validator_accepts_boundary_values():
+    _validate_workflow_job_timeouts(
+        {
+            "jobs": {
+                "min-job": {"runs-on": "ubuntu-latest", "timeout-minutes": 1},
+                "max-job": {
+                    "runs-on": "ubuntu-latest",
+                    "timeout-minutes": MAX_WORKFLOW_JOB_TIMEOUT_MINUTES,
+                },
+            }
+        },
+        "sample.yml",
+    )

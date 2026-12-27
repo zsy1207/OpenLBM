@@ -255,6 +255,7 @@ def test_fake_pe_rejected_by_real_parser_when_available(tmp_path: Path):
 EXPECTED_C_EXPORTS = frozenset(
     """openlbm_apply_operator
 openlbm_avx2_analysis_panels_enabled
+openlbm_commit_prepared_basic_state
 openlbm_compute_residual_diagnostics
 openlbm_create
 openlbm_create_v2
@@ -263,6 +264,7 @@ openlbm_default_config
 openlbm_default_config_v2
 openlbm_destroy
 openlbm_experimental_weak_ft_damping_profiles
+openlbm_free_prepared_basic_state
 openlbm_get_basic_state_grid
 openlbm_get_damping_profiles
 openlbm_get_grid
@@ -286,6 +288,7 @@ openlbm_integrate_spec_ex
 openlbm_is_grid_quadratic
 openlbm_last_error
 openlbm_memory_bytes
+openlbm_prepare_basic_state_grid_checked
 openlbm_set_basic_state_grid
 openlbm_set_basic_state_grid_checked
 openlbm_set_basic_state_grid_ex
@@ -310,7 +313,7 @@ openlbm_vordiv_to_uv""".split()
 
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 53
+    assert len(EXPECTED_C_EXPORTS) == 56
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 
@@ -584,3 +587,50 @@ def test_windows_wheel_scripts_have_no_hardcoded_1444_or_silent_cmd_exits():
         assert idx > 0 and lines[idx - 1].startswith(">&2 echo ERROR:"), (
             f"Silent exit /b 1 at line {idx + 1} in {BUILD_CMD.name}"
         )
+
+
+def test_repair_windows_wheel_reuses_shared_verifier_helpers(monkeypatch):
+    import sys
+
+    repair_module = _load_repair(monkeypatch, lambda **_: None)
+    verify_module = sys.modules["verify_windows_wheel_runtime"]
+
+    for name in ("NATIVE", "RUNTIMES", "require", "sha", "verify_record"):
+        assert getattr(repair_module, name) is getattr(verify_module, name)
+
+    assert not hasattr(repair_module, "ALLOWED")
+    assert not hasattr(repair_module, "inspect_record")
+
+
+@pytest.mark.parametrize(
+    "record_text,expected",
+    [
+        (
+            "openlbm/openlbm.dll,sha256=abc\nopenlbm-0.1.0.dist-info/RECORD,,\n",
+            "malformed RECORD row",
+        ),
+        (
+            "openlbm/openlbm.dll,sha256=abc,6,extra\nopenlbm-0.1.0.dist-info/RECORD,,\n",
+            "malformed RECORD row",
+        ),
+        (
+            f"{NATIVE},sha256="
+            + base64.urlsafe_b64encode(hashlib.sha256(b"native").digest()).decode().rstrip("=")
+            + ",06\nopenlbm-0.1.0.dist-info/RECORD,,\n",
+            f"bad RECORD hash: {NATIVE}",
+        ),
+    ],
+)
+def test_repair_windows_wheel_rejects_malformed_record_rows(
+    tmp_path: Path, monkeypatch, record_text: str, expected: str
+):
+    repair_module = _load_repair(monkeypatch, lambda **_: None)
+    monkeypatch.setattr(repair_module.sys, "platform", "win32")
+
+    wheel = tmp_path / "openlbm-0.1.0-py3-none-win_amd64.whl"
+    with zipfile.ZipFile(wheel, "w") as z:
+        z.writestr(NATIVE, b"native")
+        z.writestr("openlbm-0.1.0.dist-info/RECORD", record_text.encode("utf-8"))
+
+    with pytest.raises(RuntimeError, match=expected):
+        repair_module.repair(wheel, tmp_path / "repaired")
