@@ -1625,16 +1625,59 @@ def _validate_1d_coord(arr: Any, name: str) -> np.ndarray:
     return a
 
 
-def _validate_time_coord(time: Any) -> np.ndarray:
-    """Validate a 1D CF-1.8 elapsed time coordinate in seconds (finite, non-negative, non-empty)."""
+def _validate_time_coord(time: Any, *, allow_negative: bool = False) -> np.ndarray:
+    """Validate a 1D CF-1.8 time coordinate (finite, non-empty, optionally non-negative)."""
     t = _validate_1d_coord(time, "time")
     if t.shape[0] <= 0:
         raise ValueError(f"Coordinate 'time' must be non-empty, got length {t.shape[0]}")
     if not np.all(np.isfinite(t)):
         raise ValueError("Coordinate 'time' must contain only finite values")
-    if np.any(t < 0.0):
+    if not allow_negative and np.any(t < 0.0):
         raise ValueError("Coordinate 'time' must contain only non-negative values")
     return t
+
+
+def _normalize_cf_time_for_write(
+    time: np.ndarray | None,
+    time_attrs: Mapping[str, Any] | None = None,
+) -> tuple[np.ndarray | None, str | None, str]:
+    """Normalize a CF time coordinate to seconds plus optional ``(time_origin, calendar)``.
+
+    Preserves CF-1.8 reference-date semantics (``"<unit> since <origin>"``) and
+    calendar metadata (defaulting omitted CF calendars to ``"standard"`` per
+    CF-1.8 §4.4.1) while scaling supported time units to seconds for
+    :func:`write_netcdf`.
+    """
+    if time is None:
+        return None, None, "proleptic_gregorian"
+    t_arr = _unmask_float64(time)
+    attrs = time_attrs or {}
+    units = (_decode_str_attr(attrs.get("units")) or "").strip()
+    if not units:
+        return t_arr, None, "proleptic_gregorian"
+
+    lower_units = units.lower()
+    since_idx = lower_units.find(" since ")
+    if since_idx != -1:
+        unit_part = units[:since_idx].strip()
+        origin_part = units[since_idx + len(" since ") :].strip()
+        scale = _DURATION_UNIT_SECONDS.get(_normalize_unit(unit_part))
+        if scale is None:
+            raise ValueError(
+                f"Unsupported CF time units {units!r}: cannot convert {unit_part!r} to seconds"
+            )
+        if not origin_part:
+            raise ValueError(
+                f"Invalid CF time units {units!r}: missing reference date after 'since'"
+            )
+        cal_raw = _decode_str_attr(attrs.get("calendar"))
+        calendar = _normalize_cf_calendar(cal_raw)
+        return t_arr * scale, origin_part, calendar
+
+    scale = _DURATION_UNIT_SECONDS.get(_normalize_unit(units))
+    if scale is None:
+        raise ValueError(f"Unsupported CF time duration units {units!r}")
+    return t_arr * scale, None, "proleptic_gregorian"
 
 
 def _resolve_time_meta(
@@ -1675,6 +1718,54 @@ def _resolve_time_meta(
     }
 
 
+_VALID_OUTPUT_DIMS: dict[int, tuple[tuple[str, ...], ...]] = {
+    2: (("lat", "lon"),),
+    3: (("sigma", "lat", "lon"), ("time", "lat", "lon")),
+    4: (("time", "sigma", "lat", "lon"),),
+}
+
+
+def _resolve_output_field_dims(
+    name: str,
+    ndim: int,
+    *,
+    has_time: bool,
+    var_dims: Mapping[str, Sequence[str]] | None = None,
+) -> tuple[str, ...]:
+    """Return canonical CF-1.8 output dimensions for a field without guessing by axis length."""
+    if var_dims is not None and name in var_dims:
+        dims = tuple(str(d) for d in var_dims[name])
+        if len(dims) != ndim:
+            raise ValueError(f"var_dims['{name}']={dims} does not match array ndim={ndim}")
+        allowed = _VALID_OUTPUT_DIMS.get(ndim, ())
+        if dims not in allowed:
+            raise ValueError(
+                f"var_dims['{name}']={dims} is not a supported CF-1.8 dimension tuple "
+                f"(expected one of {allowed})"
+            )
+        if "time" in dims and not has_time:
+            raise ValueError(
+                f"var_dims['{name}']={dims} requires a 'time' coordinate, but time=None"
+            )
+        return dims
+    if has_time:
+        if ndim == 4:
+            return ("time", "sigma", "lat", "lon")
+        if ndim == 3:
+            return ("time", "lat", "lon")
+        if ndim == 2:
+            return ("lat", "lon")
+        raise ValueError(
+            f"Field '{name}' must be 2D, 3D (time, lat, lon), or 4D "
+            f"(time, sigma, lat, lon) when time is provided, got {ndim}D"
+        )
+    if ndim == 3:
+        return ("sigma", "lat", "lon")
+    if ndim == 2:
+        return ("lat", "lon")
+    raise ValueError(f"Field '{name}' must be 2D or 3D, got {ndim}D")
+
+
 def _validate_and_infer_dims(
     fields: Mapping[str, np.ndarray],
     sigma: np.ndarray | None,
@@ -1682,11 +1773,14 @@ def _validate_and_infer_dims(
     lon: np.ndarray | None,
     sigma_half: np.ndarray | None = None,
     time: np.ndarray | None = None,
+    *,
+    allow_negative_time: bool = False,
+    var_dims: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[int | None, int, int]:
     """Infer and cross-check (nlev, nlat, nlon) across coords and field arrays."""
     ntime: int | None = None
     if time is not None:
-        time_arr = _validate_time_coord(time)
+        time_arr = _validate_time_coord(time, allow_negative=allow_negative_time)
         ntime = int(time_arr.shape[0])
 
     nlev: int | None = None
@@ -1715,37 +1809,37 @@ def _validate_and_infer_dims(
 
     for name, arr in fields.items():
         a = _unmask_float64(arr)
-        if ntime is not None:
-            if a.ndim == 4:
-                t, k, j, i = a.shape
-                if t != ntime:
-                    raise ValueError(f"Field '{name}' has ntime={t}, expected {ntime}")
-                if nlev is None:
-                    nlev = k
-                elif k != nlev:
-                    raise ValueError(f"Field '{name}' has nlev={k}, expected {nlev}")
-            elif a.ndim == 3:
-                t, j, i = a.shape
-                if t != ntime:
-                    raise ValueError(f"Field '{name}' has ntime={t}, expected {ntime}")
-            elif a.ndim == 2:
-                j, i = a.shape
-            else:
+        if var_dims is None or name not in var_dims:
+            if ntime is not None and a.ndim not in (2, 3, 4):
                 raise ValueError(
                     f"Field '{name}' must be 2D, 3D (time, lat, lon), or 4D "
                     f"(time, sigma, lat, lon) when time is provided, got shape {a.shape}"
                 )
-        else:
-            if a.ndim == 3:
-                k, j, i = a.shape
-                if nlev is None:
-                    nlev = k
-                elif k != nlev:
-                    raise ValueError(f"Field '{name}' has nlev={k}, expected {nlev}")
-            elif a.ndim == 2:
-                j, i = a.shape
-            else:
+            if ntime is None and a.ndim not in (2, 3):
                 raise ValueError(f"Field '{name}' must be 2D or 3D, got shape {a.shape}")
+        dims = _resolve_output_field_dims(
+            name, a.ndim, has_time=ntime is not None, var_dims=var_dims
+        )
+        if dims == ("time", "sigma", "lat", "lon"):
+            t, k, j, i = a.shape
+            if t != ntime:
+                raise ValueError(f"Field '{name}' has ntime={t}, expected {ntime}")
+            if nlev is None:
+                nlev = k
+            elif k != nlev:
+                raise ValueError(f"Field '{name}' has nlev={k}, expected {nlev}")
+        elif dims == ("time", "lat", "lon"):
+            t, j, i = a.shape
+            if t != ntime:
+                raise ValueError(f"Field '{name}' has ntime={t}, expected {ntime}")
+        elif dims == ("sigma", "lat", "lon"):
+            k, j, i = a.shape
+            if nlev is None:
+                nlev = k
+            elif k != nlev:
+                raise ValueError(f"Field '{name}' has nlev={k}, expected {nlev}")
+        else:
+            j, i = a.shape
 
         if nlat is None:
             nlat = j
@@ -1806,20 +1900,15 @@ def _field_dims_and_attrs(
     ndim: int,
     *,
     has_time: bool = False,
+    dims: tuple[str, ...] | None = None,
 ) -> tuple[tuple[str, ...], dict[str, Any]]:
     """Return CF-1.8 dimension tuple and variable attributes for a 2D/3D/4D field."""
-    if has_time:
-        if ndim == 4:
-            dims: tuple[str, ...] = ("time", "sigma", "lat", "lon")
-        elif ndim == 3:
-            dims = ("time", "lat", "lon")
-        else:
-            dims = ("lat", "lon")
-    else:
-        dims = ("sigma", "lat", "lon") if ndim == 3 else ("lat", "lon")
+    resolved_dims = (
+        dims if dims is not None else _resolve_output_field_dims(name, ndim, has_time=has_time)
+    )
     meta = FIELD_META.get(name, {})
     vattrs = {k: meta[k] for k in _CF_FIELD_ATTR_KEYS if k in meta}
-    return dims, vattrs
+    return resolved_dims, vattrs
 
 
 def _resolve_field_var_attrs(
@@ -1828,10 +1917,11 @@ def _resolve_field_var_attrs(
     var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
     *,
     has_time: bool = False,
+    dims: tuple[str, ...] | None = None,
     sanitize_nc: bool = False,
 ) -> tuple[tuple[str, ...], dict[str, Any]]:
     """Return CF-1.8 dims and merged per-variable attributes for a 2D/3D/4D field."""
-    dims, vattrs = _field_dims_and_attrs(name, ndim, has_time=has_time)
+    resolved_dims, vattrs = _field_dims_and_attrs(name, ndim, has_time=has_time, dims=dims)
     if var_attrs is not None and name in var_attrs:
         given = var_attrs[name]
         units = _decode_str_attr(given.get("units"))
@@ -1842,7 +1932,7 @@ def _resolve_field_var_attrs(
         for k in (*_CF_FIELD_ATTR_KEYS, "cell_methods", "units_metadata"):
             if given.get(k) not in (None, ""):
                 vattrs[k] = _sanitize_nc_attr(given[k]) if sanitize_nc else given[k]
-    return dims, vattrs
+    return resolved_dims, vattrs
 
 
 def _unmask_float64(raw: Any) -> np.ndarray:
@@ -2550,14 +2640,26 @@ def _prepare_dataset_write(
     time_origin: str | None,
     calendar: str,
     damping_profiles: Mapping[str, np.ndarray] | None,
+    *,
+    var_dims: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[list[tuple[str, np.ndarray, dict[str, Any]]], dict[str, np.ndarray], bool]:
     """Validate dataset write inputs and assemble ordered coordinates and damping arrays."""
+    allow_negative_time = time_origin is not None
     nlev, nlat, nlon = _validate_and_infer_dims(
-        fields, sigma, lat, lon, sigma_half=sigma_half, time=time
+        fields,
+        sigma,
+        lat,
+        lon,
+        sigma_half=sigma_half,
+        time=time,
+        allow_negative_time=allow_negative_time,
+        var_dims=var_dims,
     )
     sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
     sh_arr = _unmask_float64(sigma_half) if sigma_half is not None else None
-    time_arr = _validate_time_coord(time) if time is not None else None
+    time_arr = (
+        _validate_time_coord(time, allow_negative=allow_negative_time) if time is not None else None
+    )
     time_meta = (
         _resolve_time_meta(time_origin, calendar)
         if (time_arr is not None or time_origin is not None)
@@ -2597,6 +2699,7 @@ def write_netcdf(
     calendar: str = "proleptic_gregorian",
     attrs: Mapping[str, Any] | None = None,
     var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    var_dims: Mapping[str, Sequence[str]] | None = None,
     damping_profiles: Mapping[str, np.ndarray] | None = None,
 ) -> Path:
     """Write dry-LBM fields and coordinates to a NetCDF4 file.
@@ -2622,8 +2725,7 @@ def write_netcdf(
     lon : np.ndarray, optional
         1D longitude coordinates in degrees of shape ``(nlon,)``.
     time : np.ndarray, optional
-        1D non-negative finite elapsed time coordinate in seconds of shape
-        ``(ntime,)``.
+        1D finite elapsed time coordinate in seconds of shape ``(ntime,)``.
     attrs : Mapping[str, Any], optional
         Global attributes to attach to the NetCDF dataset.
     var_attrs : Mapping[str, Mapping[str, Any]], optional
@@ -2631,6 +2733,10 @@ def write_netcdf(
         :func:`read_netcdf`. The defaults of :data:`FIELD_META` fill in what is missing,
         except for variables whose attributes given here describe another quantity or
         unit. Values are not converted.
+    var_dims : Mapping[str, Sequence[str]], optional
+        Explicit canonical CF-1.8 dimension tuples per variable (for example
+        ``("sigma", "lat", "lon")`` for a static 3D field alongside time-varying
+        fields in the same dataset).
     """
     if netCDF4 is None:
         raise ImportError("netCDF4 is required for NetCDF I/O")
@@ -2639,7 +2745,16 @@ def write_netcdf(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     coord_entries, dp_arrays, has_time = _prepare_dataset_write(
-        fields, sigma, sigma_half, lat, lon, time, time_origin, calendar, damping_profiles
+        fields,
+        sigma,
+        sigma_half,
+        lat,
+        lon,
+        time,
+        time_origin,
+        calendar,
+        damping_profiles,
+        var_dims=var_dims,
     )
 
     with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
@@ -2660,8 +2775,11 @@ def write_netcdf(
 
             for name, arr in fields.items():
                 a = _unmask_float64(arr)
+                field_dims = _resolve_output_field_dims(
+                    name, a.ndim, has_time=has_time, var_dims=var_dims
+                )
                 dims, vattrs = _resolve_field_var_attrs(
-                    name, a.ndim, var_attrs, has_time=has_time, sanitize_nc=True
+                    name, a.ndim, var_attrs, has_time=has_time, dims=field_dims, sanitize_nc=True
                 )
                 var = ds.createVariable(name, "f8", dims, zlib=True, complevel=4)
                 for attr_k, attr_v in vattrs.items():
@@ -3321,6 +3439,21 @@ def _read_netcdf_dataset(
         physical_coords=coord_info["physical_coords"],
     )
 
+    if time_var is None and not resolved_time_slices and time_info["var_time_dims"]:
+        tdim_names = {tdim for tdim, _ in time_info["var_time_dims"].values()}
+        if len(tdim_names) == 1:
+            only_tdim = next(iter(tdim_names))
+            cand = ds.variables.get(only_tdim)
+            if (
+                cand is not None
+                and tuple(getattr(cand, "dimensions", ())) == (only_tdim,)
+                and _has_numeric_dtype(cand)
+            ):
+                if only_tdim not in charged:
+                    budget.charge(only_tdim, cand)
+                    charged.add(only_tdim)
+                time_var = cand
+
     distinct_time_keys = time_info["distinct_time_keys"]
     time_coord_expected_dims = time_info["time_coord_expected_dims"]
     extra_time_coord_vars: dict[str, Any] = {}
@@ -3357,6 +3490,7 @@ def _read_netcdf_dataset(
         get_dims=lambda v: v.dimensions,
     )
     time = _unmask_float64(time_var[:]) if time_var is not None else None
+    time_attrs = _nc_attrs(time_var) if time_var is not None else {}
 
     var_dims: dict[str, tuple[str, ...]] = {}
     var_vertical_coord_types: dict[str, str] = {}
@@ -3424,7 +3558,7 @@ def _read_netcdf_dataset(
         get_attrs=_nc_attrs,
         get_dims=lambda c: c.dimensions,
         time_3d_var_names=time_3d_var_names,
-        extra={"time": time},
+        extra={"time": time, "time_attrs": time_attrs},
     )
 
 
@@ -3473,6 +3607,7 @@ def to_xarray(
     calendar: str = "proleptic_gregorian",
     attrs: Mapping[str, Any] | None = None,
     var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+    var_dims: Mapping[str, Sequence[str]] | None = None,
     damping_profiles: Mapping[str, np.ndarray] | None = None,
 ):
     """Convert dry-LBM fields into a CF-1.8 ``xarray.Dataset``.
@@ -3490,8 +3625,7 @@ def to_xarray(
     lon : np.ndarray, optional
         1D longitude coordinates in degrees of shape ``(nlon,)``.
     time : np.ndarray, optional
-        1D non-negative finite elapsed time coordinate in seconds of shape
-        ``(ntime,)``.
+        1D finite elapsed time coordinate in seconds of shape ``(ntime,)``.
     time_origin : str, optional
         Optional CF-1.8 reference epoch string (e.g. ``"2000-01-01 00:00:00"``).
         When provided, emits ``units="seconds since <time_origin>"``,
@@ -3505,12 +3639,23 @@ def to_xarray(
         :func:`read_netcdf` or :func:`from_xarray`. The defaults of :data:`FIELD_META`
         fill in what is missing, except for variables whose attributes given here
         describe another quantity or unit. Values are not converted.
+    var_dims : Mapping[str, Sequence[str]], optional
+        Explicit canonical CF-1.8 dimension tuples per variable.
     """
     if xr is None:
         raise ImportError("xarray is required for to_xarray()")
 
     coord_entries, dp_arrays, has_time = _prepare_dataset_write(
-        fields, sigma, sigma_half, lat, lon, time, time_origin, calendar, damping_profiles
+        fields,
+        sigma,
+        sigma_half,
+        lat,
+        lon,
+        time,
+        time_origin,
+        calendar,
+        damping_profiles,
+        var_dims=var_dims,
     )
 
     coords: dict[str, Any] = {cname: (cname, cvals, cmeta) for cname, cvals, cmeta in coord_entries}
@@ -3518,7 +3663,10 @@ def to_xarray(
     data_vars: dict[str, Any] = {}
     for name, arr in fields.items():
         a = _unmask_float64(arr)
-        dims, vattrs = _resolve_field_var_attrs(name, a.ndim, var_attrs, has_time=has_time)
+        field_dims = _resolve_output_field_dims(name, a.ndim, has_time=has_time, var_dims=var_dims)
+        dims, vattrs = _resolve_field_var_attrs(
+            name, a.ndim, var_attrs, has_time=has_time, dims=field_dims
+        )
         data_vars[name] = (dims, a, vattrs)
     for pname, parr in dp_arrays.items():
         data_vars[pname] = (("sigma",), parr, dict(_DAMPING_PROFILE_META[pname]))

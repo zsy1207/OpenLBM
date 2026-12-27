@@ -20,6 +20,7 @@ from .io import (
     _is_si_unit,
     _is_time_dim,
     _known_role,
+    _normalize_cf_time_for_write,
     _validate_damping_profile_metadata,
     _validate_io_field_axes,
     convert_fields_to_si,
@@ -267,18 +268,17 @@ def _write_any(path: Path, data, *, time_index: int | None = None):
         if time_bearing and ntime is not None:
             idx = -1 if time_index is None else time_index
             resolved_idx = idx + ntime if idx < 0 else idx
-            time_arr = data.get("time")
-            has_time_val = time_arr is not None and len(time_arr) == ntime
+            time_arr, _, _ = _normalize_cf_time_for_write(data.get("time"), data.get("time_attrs"))
             if time_index is None:
                 snap_desc = (
                     f"final snapshot (t={float(time_arr[resolved_idx]):g}s)"
-                    if has_time_val
+                    if time_arr is not None and len(time_arr) == ntime
                     else f"final snapshot (index {resolved_idx})"
                 )
             else:
                 snap_desc = (
                     f"snapshot {time_index} (t={float(time_arr[resolved_idx]):g}s)"
-                    if has_time_val
+                    if time_arr is not None and len(time_arr) == ntime
                     else f"snapshot {time_index}"
                 )
             warnings.warn(
@@ -294,6 +294,9 @@ def _write_any(path: Path, data, *, time_index: int | None = None):
             }
         write_grib(path, out_fields, sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
     else:
+        nc_time_origin: str | None = None
+        nc_calendar = "proleptic_gregorian"
+        nc_var_dims: dict[str, tuple[str, ...]] | None = None
         if time_bearing and ntime is not None and time_index is not None:
             resolved_idx = time_index + ntime if time_index < 0 else time_index
             nc_fields: Mapping[str, np.ndarray] = {
@@ -303,7 +306,20 @@ def _write_any(path: Path, data, *, time_index: int | None = None):
             nc_time = None
         else:
             nc_fields = fields
-            nc_time = data.get("time") if time_bearing else None
+            if time_bearing:
+                nc_time, nc_time_origin, nc_calendar = _normalize_cf_time_for_write(
+                    data.get("time"), data.get("time_attrs")
+                )
+                nc_var_dims = {
+                    name: (
+                        ("time", "sigma", "lat", "lon") if arr.ndim == 4 else ("time", "lat", "lon")
+                    )
+                    if name in time_bearing
+                    else (("sigma", "lat", "lon") if arr.ndim == 3 else ("lat", "lon"))
+                    for name, arr in nc_fields.items()
+                }
+            else:
+                nc_time = None
         write_netcdf(
             path,
             nc_fields,
@@ -312,8 +328,11 @@ def _write_any(path: Path, data, *, time_index: int | None = None):
             lat=data["lat"],
             lon=data["lon"],
             time=nc_time,
+            time_origin=nc_time_origin,
+            calendar=nc_calendar,
             attrs=data.get("attrs"),
             var_attrs=data.get("var_attrs"),
+            var_dims=nc_var_dims,
             damping_profiles=data.get("damping_profiles"),
         )
 
