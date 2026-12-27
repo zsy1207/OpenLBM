@@ -178,9 +178,14 @@ std::size_t ZonalPreconditioner::table_bytes(const Grid& grid, int schur_cutoff,
 
 int ZonalPreconditioner::cutoff_for_budget(const Grid& grid, int max_cutoff,
                                            std::size_t max_bytes) noexcept {
+    return cutoff_for_budget(grid, max_cutoff, max_bytes, use_fp16_schur_precision());
+}
+
+int ZonalPreconditioner::cutoff_for_budget(const Grid& grid, int max_cutoff, std::size_t max_bytes,
+                                           bool use_fp16) noexcept {
     // The size is not monotonic for small cutoffs, where the dense block only replaces tail groups
     int cutoff = std::min(max_cutoff, grid.T);
-    while (cutoff >= 0 && table_bytes(grid, cutoff) > max_bytes)
+    while (cutoff >= 0 && table_bytes(grid, cutoff, use_fp16) > max_bytes)
         --cutoff;
     return cutoff;
 }
@@ -274,8 +279,13 @@ ZonalPreconditioner::ZonalPreconditioner(CutoffStageTag, const Grid& grid,
 ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec,
                                          const Config& cfg, const BasicStateView& bs,
                                          const Couplings& op, int schur_cutoff)
+    : ZonalPreconditioner(grid, spec, cfg, bs, op, schur_cutoff, use_fp16_schur_precision()) {}
+
+ZonalPreconditioner::ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec,
+                                         const Config& cfg, const BasicStateView& bs,
+                                         const Couplings& op, int schur_cutoff, bool use_fp16_schur)
     : grid_(grid), K_(grid.nlev), B_(grid.nlev + 1), T_(grid.T),
-      n_schur_(std::clamp(schur_cutoff, 0, grid.T)), use_fp16_schur_(use_fp16_schur_precision()) {
+      n_schur_(std::clamp(schur_cutoff, 0, grid.T)), use_fp16_schur_(use_fp16_schur) {
     BuildInput in{spec, cfg, bs, op, {}, {}, {}, {}};
     build_zonal_profiles(spec, in);
 

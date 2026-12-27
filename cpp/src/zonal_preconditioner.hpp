@@ -55,6 +55,9 @@ public:
 
     ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec, const Config& cfg,
                         const BasicStateView& bs, const Couplings& op, int schur_cutoff);
+    ZonalPreconditioner(const Grid& grid, const SpectralTransform& spec, const Config& cfg,
+                        const BasicStateView& bs, const Couplings& op, int schur_cutoff,
+                        bool use_fp16_schur);
 
     /**
      * Phase 1 (fallible staging) of a cutoff-only budget switch for the same basic state:
@@ -85,6 +88,8 @@ public:
 
     /** Largest cutoff in 0..max_cutoff whose tables fit into max_bytes, -1 if none does. */
     static int cutoff_for_budget(const Grid& grid, int max_cutoff, std::size_t max_bytes) noexcept;
+    static int cutoff_for_budget(const Grid& grid, int max_cutoff, std::size_t max_bytes,
+                                 bool use_fp16) noexcept;
 
     /** Number of floats of the scratch buffer passed to apply() for a given cutoff. */
     static std::size_t scratch_size_for(const Grid& grid, int schur_cutoff) noexcept;

@@ -459,7 +459,7 @@ private:
     void build_coriolis_preconditioner_for(
         const BasicState& bs, const PaddedBasicStateCache& bs_cache,
         const std::vector<double>& C_gw, std::size_t precond_max_bytes, int schur_cutoff,
-        std::shared_ptr<const detail::ZonalPreconditioner>& out_zonal_precond,
+        bool use_fp16_schur, std::shared_ptr<const detail::ZonalPreconditioner>& out_zonal_precond,
         std::shared_ptr<const BtdTable>& out_btd,
         std::vector<std::unique_ptr<PrecondWorkspace>>& out_ws_pool) const;
     std::shared_ptr<const BtdTable>

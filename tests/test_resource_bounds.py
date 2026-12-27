@@ -1550,6 +1550,103 @@ def test_schur_fp16_memory_reduction_t42_to_t85() -> None:
         )
 
 
+def test_precond_budget_rebind_respects_handle_precision_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changing OPENLBM_SCHUR_PRECISION after creating a handle must not break budget enforcement.
+
+    A warm handle estimates and enforces set_precond_max_bytes() using its actual
+    ZonalPreconditioner precision snapshot (matching a fresh handle at that precision), while
+    cold handles and BTD-only -> zonal transitions consistently capture the live precision for
+    both cutoff estimation and storage allocation.
+    """
+    budget_64 = 64 * 1024 * 1024
+    budget_48 = 48 * 1024 * 1024
+
+    def _make_and_warm(budget: int | None = None) -> tuple[DryLBM, np.ndarray]:
+        kwargs: dict[str, int] = {"truncation": 42, "nlev": 20, "num_threads": 2}
+        if budget is not None:
+            kwargs["precond_max_bytes"] = budget
+        model = DryLBM(**kwargs)
+        lat = np.deg2rad(model.lat)
+        u2d = 15.0 * (np.cos(lat) ** 2)[:, None] * np.ones((1, model.nlon))
+        u = np.broadcast_to(u2d, (model.nlev, model.nlat, model.nlon)).copy()
+        model.set_basic_state(u=u, spectral_truncate=True)
+        f = np.zeros(model.state_size, dtype=np.float64)
+        f[2 * model.nlev * model.nmodes + 5] = 1e-6
+        model.solve_steady_spec(f, max_iter=1)
+        return model, f
+
+    # Baseline fresh handles at 64 MiB (FP32 and FP16) and 48 MiB (FP16)
+    monkeypatch.setenv("OPENLBM_SCHUR_PRECISION", "fp32")
+    with _make_and_warm(budget_64)[0] as fresh_fp32_64:
+        mem_fresh_fp32_64 = fresh_fp32_64.memory_bytes
+
+    monkeypatch.setenv("OPENLBM_SCHUR_PRECISION", "fp16")
+    with _make_and_warm(budget_64)[0] as fresh_fp16_64:
+        mem_fresh_fp16_64 = fresh_fp16_64.memory_bytes
+    with _make_and_warm(budget_48)[0] as fresh_fp16_48:
+        mem_fresh_fp16_48 = fresh_fp16_48.memory_bytes
+
+    assert mem_fresh_fp16_48 < mem_fresh_fp16_64 < mem_fresh_fp32_64
+
+    # 1. FP32 warm handle -> process flips to FP16 -> rebind 64 MiB must shrink FP32 Schur
+    #    storage to fit 64 MiB (matching fresh FP32 64 MiB), not retain 86.59 MiB FP32 full.
+    monkeypatch.setenv("OPENLBM_SCHUR_PRECISION", "fp32")
+    model, f = _make_and_warm()
+    with model:
+        mem_fp32_full = model.memory_bytes
+        assert mem_fp32_full > mem_fresh_fp32_64 + (25 << 20)
+
+        monkeypatch.setenv("OPENLBM_SCHUR_PRECISION", "fp16")
+        assert model._core.set_precond_max_bytes(model._handle, budget_64) == 0
+        # Reused PrecondWorkspace retains its slightly larger apply scratch (< 64 KiB);
+        # the persistent ZonalPreconditioner tables match the fresh FP32 64 MiB handle.
+        assert abs(model.memory_bytes - mem_fresh_fp32_64) < (64 << 10)
+        assert model.memory_bytes < mem_fp32_full - (25 << 20)
+
+        _, info = model.solve_steady_spec(f, tol=1e-6, max_iter=150)
+        assert info.converged
+
+        # Dropping to BTD-only (no zonal tables) and re-enabling 64 MiB adopts live FP16 cleanly
+        # for both cutoff estimation and storage allocation.
+        assert model._core.set_precond_max_bytes(model._handle, 1024) == 0
+        assert model.memory_bytes < mem_fresh_fp16_48
+        assert model._core.set_precond_max_bytes(model._handle, budget_64) == 0
+        assert model.memory_bytes == mem_fresh_fp16_64
+
+    # 2. Reverse direction: FP16 warm handle -> process flips to FP32 -> rebind 64 MiB keeps
+    #    full FP16 cutoff (already <= 64 MiB), and 48 MiB shrinks accurately to fresh FP16 48 MiB.
+    monkeypatch.setenv("OPENLBM_SCHUR_PRECISION", "fp16")
+    model_fp16, _ = _make_and_warm()
+    with model_fp16:
+        mem_fp16_full = model_fp16.memory_bytes
+        assert mem_fp16_full == mem_fresh_fp16_64
+
+        monkeypatch.setenv("OPENLBM_SCHUR_PRECISION", "fp32")
+        assert model_fp16._core.set_precond_max_bytes(model_fp16._handle, budget_64) == 0
+        assert model_fp16.memory_bytes == mem_fresh_fp16_64
+
+        assert model_fp16._core.set_precond_max_bytes(model_fp16._handle, budget_48) == 0
+        assert abs(model_fp16.memory_bytes - mem_fresh_fp16_48) < (64 << 10)
+
+    # 3. Cold handle created under FP32 -> process flips to FP16 -> rebind 64 MiB before warming
+    #    -> first lazy build consistently uses live FP16 for both cutoff and storage.
+    monkeypatch.setenv("OPENLBM_SCHUR_PRECISION", "fp32")
+    with DryLBM(truncation=42, nlev=20, num_threads=2) as cold_model:
+        lat = np.deg2rad(cold_model.lat)
+        u2d = 15.0 * (np.cos(lat) ** 2)[:, None] * np.ones((1, cold_model.nlon))
+        u = np.broadcast_to(u2d, (cold_model.nlev, cold_model.nlat, cold_model.nlon)).copy()
+        cold_model.set_basic_state(u=u, spectral_truncate=True)
+
+        monkeypatch.setenv("OPENLBM_SCHUR_PRECISION", "fp16")
+        assert cold_model._core.set_precond_max_bytes(cold_model._handle, budget_64) == 0
+        f_cold = np.zeros(cold_model.state_size, dtype=np.float64)
+        f_cold[2 * cold_model.nlev * cold_model.nmodes + 5] = 1e-6
+        cold_model.solve_steady_spec(f_cold, max_iter=1)
+        assert cold_model.memory_bytes == mem_fresh_fp16_64
+
+
 def test_omp_regions_bounded_for_auto_num_threads_and_cross_thread_caller() -> None:
     """Every C++ OpenMP parallel region must use a bounded num_threads(...) team cap,
     including num_threads=0 (caller ICV) and cross-thread callers on resting operator + GMRES.

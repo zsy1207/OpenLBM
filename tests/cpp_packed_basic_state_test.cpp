@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <vector>
@@ -334,7 +335,18 @@ void verify_sigma_order_invariance(int T, int nlat, int nlon, int nlev,
     const double rel_z = max_rel_diff(z_std.data, z_rev_unflipped.data);
     // Compact FP16 off-diagonal Schur tables have ~1e-3 quantization noise across permuted sigma
     // orderings; legacy FP32 Schur tables agree within 1e-5.
-    const char* schur_prec = std::getenv("OPENLBM_SCHUR_PRECISION");
+    const char* schur_prec = nullptr;
+#if defined(_MSC_VER)
+    char schur_prec_buf[64] = {};
+    std::size_t schur_prec_len = 0;
+    if (getenv_s(&schur_prec_len, schur_prec_buf, sizeof(schur_prec_buf),
+                 "OPENLBM_SCHUR_PRECISION") == 0 &&
+        schur_prec_len > 1) {
+        schur_prec = schur_prec_buf;
+    }
+#else
+    schur_prec = std::getenv("OPENLBM_SCHUR_PRECISION");
+#endif
     const bool fp32_schur = schur_prec != nullptr && (std::strcmp(schur_prec, "fp32") == 0 ||
                                                       std::strcmp(schur_prec, "FP32") == 0);
     CHECK(rel_z < (fp32_schur ? 1e-5 : 1e-2));

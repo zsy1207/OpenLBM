@@ -1415,9 +1415,10 @@ print(
 )
 """
 
-    def _measure(simd: str, num_threads: int) -> dict[str, float]:
+    def _measure(simd: str, num_threads: int, schur_precision: str) -> dict[str, float]:
         env = os.environ.copy()
         env["OPENLBM_SIMD"] = simd
+        env["OPENLBM_SCHUR_PRECISION"] = schur_precision
         env.pop("OPENLBM_SCHUR_CUTOFF", None)
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{_PYTHON_DIR}{os.pathsep}{existing}" if existing else _PYTHON_DIR
@@ -1430,25 +1431,29 @@ print(
         )
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
-    for simd in ("auto", "sse2"):
-        m1 = _measure(simd, 1)
-        m2 = _measure(simd, 2)
-        m4 = _measure(simd, 4)
+    mem_by_precision: dict[str, float] = {}
+    for simd, schur_precision in (("auto", "fp16"), ("sse2", "fp16"), ("auto", "fp32")):
+        m1 = _measure(simd, 1, schur_precision)
+        m2 = _measure(simd, 2, schur_precision)
+        m4 = _measure(simd, 4, schur_precision)
+        if simd == "auto":
+            mem_by_precision[schur_precision] = m4["mem_delta_mib"]
 
         # Retained native memory must match across thread counts (only small worker scratch differs).
         assert abs(m4["mem_delta_mib"] - m1["mem_delta_mib"]) < 1.0, (
-            f"simd={simd}: retained memory_bytes delta drifted between 1t and 4t: "
-            f"1t={m1['mem_delta_mib']:.2f} MiB, 4t={m4['mem_delta_mib']:.2f} MiB"
+            f"simd={simd} precision={schur_precision}: retained memory_bytes delta drifted "
+            f"between 1t and 4t: 1t={m1['mem_delta_mib']:.2f} MiB, 4t={m4['mem_delta_mib']:.2f} MiB"
         )
         assert abs(m4["mem_delta_mib"] - m2["mem_delta_mib"]) < 1.0, (
-            f"simd={simd}: retained memory_bytes delta drifted between 2t and 4t: "
-            f"2t={m2['mem_delta_mib']:.2f} MiB, 4t={m4['mem_delta_mib']:.2f} MiB"
+            f"simd={simd} precision={schur_precision}: retained memory_bytes delta drifted "
+            f"between 2t and 4t: 2t={m2['mem_delta_mib']:.2f} MiB, 4t={m4['mem_delta_mib']:.2f} MiB"
         )
 
         # 4t vs 2t must NOT add per-thread FP64 dense buffers (~4.2 MiB actual vs ~28 MiB unpooled).
         delta_4_vs_2 = m4["hwm_delta_mib"] - m2["hwm_delta_mib"]
         assert delta_4_vs_2 < 14.0, (
-            f"simd={simd}: 4t vs 2t isolated VmHWM delta={delta_4_vs_2:.2f} MiB >= 14.0 MiB "
+            f"simd={simd} precision={schur_precision}: 4t vs 2t isolated VmHWM delta="
+            f"{delta_4_vs_2:.2f} MiB >= 14.0 MiB "
             f"(2t={m2['hwm_delta_mib']:.2f}, 4t={m4['hwm_delta_mib']:.2f})"
         )
 
@@ -1456,6 +1461,14 @@ print(
         # (~18 MiB actual vs ~42 MiB unpooled).
         delta_4_vs_1 = m4["hwm_delta_mib"] - m1["hwm_delta_mib"]
         assert delta_4_vs_1 < 28.0, (
-            f"simd={simd}: 4t vs 1t isolated VmHWM delta={delta_4_vs_1:.2f} MiB >= 28.0 MiB "
+            f"simd={simd} precision={schur_precision}: 4t vs 1t isolated VmHWM delta="
+            f"{delta_4_vs_1:.2f} MiB >= 28.0 MiB "
             f"(1t={m1['hwm_delta_mib']:.2f}, 4t={m4['hwm_delta_mib']:.2f})"
         )
+
+    # Compact FP16 Schur storage must save > 35 MiB of retained native memory at T42L20 vs FP32
+    # while keeping the same bounded 2-slot DenseScratchPool transient peak.
+    assert mem_by_precision["fp32"] - mem_by_precision["fp16"] > 35.0, (
+        f"Expected > 35 MiB retained native memory reduction from FP16 Schur at T42L20: "
+        f"fp32={mem_by_precision['fp32']:.2f} MiB, fp16={mem_by_precision['fp16']:.2f} MiB"
+    )

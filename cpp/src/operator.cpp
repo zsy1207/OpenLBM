@@ -667,10 +667,12 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
         old_cutoff = current_zonal ? current_zonal->schur_cutoff() : -1;
     }
 
+    const bool use_fp16 = current_zonal ? current_zonal->uses_fp16_schur()
+                                        : detail::ZonalPreconditioner::use_fp16_schur_precision();
     const int T = grid_.T;
-    const int new_cutoff =
-        (T >= 1) ? detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff_, resolved)
-                 : -1;
+    const int new_cutoff = (T >= 1) ? detail::ZonalPreconditioner::cutoff_for_budget(
+                                          grid_, schur_cutoff_, resolved, use_fp16)
+                                    : -1;
     if (new_cutoff == old_cutoff) {
         std::lock_guard<std::mutex> lock(btd_mutex_);
         cfg_.precond_max_bytes = resolved;
@@ -741,7 +743,7 @@ void LinearOperator::set_precond_max_bytes(std::size_t max_bytes) {
     std::shared_ptr<const detail::ZonalPreconditioner> next_zonal_precond;
     std::shared_ptr<const BtdTable> next_btd_table;
     std::vector<std::unique_ptr<PrecondWorkspace>> next_precond_ws_pool;
-    build_coriolis_preconditioner_for(*bs_, bs_cache_, C_gw_, resolved, schur_cutoff_,
+    build_coriolis_preconditioner_for(*bs_, bs_cache_, C_gw_, resolved, schur_cutoff_, use_fp16,
                                       next_zonal_precond, next_btd_table, next_precond_ws_pool);
 
     {
@@ -1269,7 +1271,7 @@ void LinearOperator::apply_linear_gw(const double* x, double* y) const {
 
 void LinearOperator::build_coriolis_preconditioner_for(
     const BasicState& bs, const PaddedBasicStateCache& bs_cache, const std::vector<double>& C_gw,
-    std::size_t precond_max_bytes, int schur_cutoff,
+    std::size_t precond_max_bytes, int schur_cutoff, bool use_fp16_schur,
     std::shared_ptr<const detail::ZonalPreconditioner>& out_zonal_precond,
     std::shared_ptr<const BtdTable>& out_btd,
     std::vector<std::unique_ptr<PrecondWorkspace>>& out_ws_pool) const {
@@ -1283,7 +1285,8 @@ void LinearOperator::build_coriolis_preconditioner_for(
     if (!bs.is_rest && T >= 1) {
         const std::size_t budget =
             (precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes : precond_max_bytes;
-        cutoff = detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff, budget);
+        cutoff = detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff, budget,
+                                                                use_fp16_schur);
     }
 
     // Stage long-lived PrecondWorkspace before ZonalPreconditioner so transient BuildScratch sits
@@ -1305,7 +1308,7 @@ void LinearOperator::build_coriolis_preconditioner_for(
             grid_, spec_, cfg_, bs_view,
             detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw, cor_minus_,
                                                    cor_plus_, cor_beta_},
-            cutoff);
+            cutoff, use_fp16_schur);
     }
 
     out_btd = build_btd_table_for(bs, C_gw, out_zonal_precond.get());
@@ -1514,10 +1517,11 @@ std::shared_ptr<const LinearOperator::BtdTable> LinearOperator::ensure_btd_table
     }
     std::shared_ptr<const detail::ZonalPreconditioner> next_zonal;
     if (!bs_->is_rest && grid_.T >= 1) {
+        const bool use_fp16 = detail::ZonalPreconditioner::use_fp16_schur_precision();
         const std::size_t budget = (cfg_.precond_max_bytes == 0) ? Config::kDefaultPrecondMaxBytes
                                                                  : cfg_.precond_max_bytes;
         const int cutoff =
-            detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff_, budget);
+            detail::ZonalPreconditioner::cutoff_for_budget(grid_, schur_cutoff_, budget, use_fp16);
         if (cutoff >= 0) {
             next_zonal = std::make_shared<const detail::ZonalPreconditioner>(
                 grid_, spec_, cfg_,
@@ -1526,7 +1530,7 @@ std::shared_ptr<const LinearOperator::BtdTable> LinearOperator::ensure_btd_table
                     static_cast<std::size_t>(kApplyTile), bs_->T0},
                 detail::ZonalPreconditioner::Couplings{hdiff_rate_, hdiff_rate_mom_, C_gw_,
                                                        cor_minus_, cor_plus_, cor_beta_},
-                cutoff);
+                cutoff, use_fp16);
         }
     }
     auto next_btd = build_btd_table_for(*bs_, C_gw_, next_zonal.get());
