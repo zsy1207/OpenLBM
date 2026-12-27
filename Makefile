@@ -11,7 +11,7 @@ OPENLBM_TEST_WERROR     ?= ON
 OPENLBM_REQUIRE_ECCODES ?= 1
 CMAKE_ARGS              ?=
 
-.PHONY: all clean rebuild ctest test lint typecheck format format-check
+.PHONY: all clean rebuild ctest test lint lint-ci typecheck format format-check
 
 all:
 	$(CMAKE) -S . -B $(BUILD_DIR) \
@@ -43,10 +43,16 @@ test: ctest
 RUFF         ?= ruff
 CLANG_FORMAT ?= clang-format
 MYPY         ?= mypy
+ACTIONLINT   ?= actionlint
+SHELLCHECK   ?= shellcheck
 CPP_PATHS    := 'cpp/*.c' 'cpp/*.cc' 'cpp/*.cpp' 'cpp/*.cxx' 'cpp/*.h' 'cpp/*.hh' 'cpp/*.hpp' 'cpp/*.hxx' 'tests/*.c' 'tests/*.cc' 'tests/*.cpp' 'tests/*.cxx' 'tests/*.h' 'tests/*.hh' 'tests/*.hpp' 'tests/*.hxx'
 
 lint:
 	git ls-files -z -- '*.py' | xargs -0 -r $(RUFF) check
+
+lint-ci:
+	git ls-files -z -- '.github/workflows/*.yml' '.github/workflows/*.yaml' | xargs -0 -r $(ACTIONLINT)
+	git ls-files -z -- '*.sh' | xargs -0 -r $(SHELLCHECK)
 
 typecheck:
 	$(MYPY) python/openlbm .github/scripts
