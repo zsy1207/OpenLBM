@@ -1180,3 +1180,311 @@ def test_prepare_basic_state_unsupported_points_error_omits_cli_flag() -> None:
     msg = str(exc_info.value)
     assert "use_surface_anchors=True" in msg
     assert "--use-surface-anchors" not in msg
+
+
+def test_prepare_basic_state_cf_height_disambiguation_and_ordering(tmp_path: Path) -> None:
+    """2 m/10 m CF anchor selection inspects actual height and units independent of variable order."""
+    ds_base = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+    ref = prepare_basic_state(ds_base, truncation=7, nlev=20, use_surface_anchors=True)
+
+    lat_vals = ds_base["latitude"].values
+    lon_vals = ds_base["longitude"].values
+    t2m_vals = ds_base["t2m"].values
+    t100m_vals = t2m_vals - 20.23
+    u10_vals = ds_base["u10"].values
+    u100_vals = u10_vals + 12.0
+    v10_vals = ds_base["v10"].values
+    v100_vals = v10_vals - 9.0
+
+    def _build_cf_ds(wrong_first: bool, *, use_alt_units: bool = False) -> xr.Dataset:
+        h2_val, h2_unit = (200.0, "cm") if use_alt_units else (2.0, "m")
+        h10_val, h10_unit = (0.01, "km") if use_alt_units else (10.0, "m")
+        h100_val, h100_unit = (0.1, "km") if use_alt_units else (100.0, "m")
+
+        data_vars: dict[str, tuple[tuple[str, ...], np.ndarray, dict[str, object]]] = {
+            "u": (
+                ds_base["u"].dims,
+                ds_base["u"].values,
+                {"units": "m s-1", "standard_name": "eastward_wind"},
+            ),
+            "v": (
+                ds_base["v"].dims,
+                ds_base["v"].values,
+                {"units": "m s-1", "standard_name": "northward_wind"},
+            ),
+            "t": (
+                ds_base["t"].dims,
+                ds_base["t"].values,
+                {"units": "K", "standard_name": "air_temperature"},
+            ),
+            "sp": (
+                ds_base["sp"].dims,
+                ds_base["sp"].values,
+                {"units": "Pa", "standard_name": "surface_air_pressure"},
+            ),
+        }
+        wrong_vars = {
+            "temp_high": (
+                ("latitude", "longitude"),
+                t100m_vals,
+                {
+                    "units": "K",
+                    "standard_name": "air_temperature",
+                    "coordinates": "height_100m",
+                },
+            ),
+            "u_high": (
+                ("latitude", "longitude"),
+                u100_vals,
+                {
+                    "units": "m s-1",
+                    "standard_name": "eastward_wind",
+                    "coordinates": "height_100m",
+                },
+            ),
+            "v_high": (
+                ("latitude", "longitude"),
+                v100_vals,
+                {
+                    "units": "m s-1",
+                    "standard_name": "northward_wind",
+                    "coordinates": "height_100m",
+                },
+            ),
+        }
+        right_vars = {
+            "temp_near": (
+                ("latitude", "longitude"),
+                t2m_vals,
+                {
+                    "units": "K",
+                    "standard_name": "air_temperature",
+                    "coordinates": "height_2m",
+                },
+            ),
+            "u_near": (
+                ("latitude", "longitude"),
+                u10_vals,
+                {
+                    "units": "m s-1",
+                    "standard_name": "eastward_wind",
+                    "coordinates": "height_10m",
+                },
+            ),
+            "v_near": (
+                ("latitude", "longitude"),
+                v10_vals,
+                {
+                    "units": "m s-1",
+                    "standard_name": "northward_wind",
+                    "coordinates": "height_10m",
+                },
+            ),
+        }
+        if wrong_first:
+            data_vars.update(wrong_vars)
+            data_vars.update(right_vars)
+        else:
+            data_vars.update(right_vars)
+            data_vars.update(wrong_vars)
+
+        return xr.Dataset(
+            data_vars=data_vars,
+            coords={
+                "level": ds_base["level"],
+                "latitude": lat_vals,
+                "longitude": lon_vals,
+                "height_2m": (
+                    (),
+                    h2_val,
+                    {"units": h2_unit, "standard_name": "height", "positive": "up"},
+                ),
+                "height_10m": (
+                    (),
+                    h10_val,
+                    {"units": h10_unit, "standard_name": "height", "positive": "up"},
+                ),
+                "height_100m": (
+                    (),
+                    h100_val,
+                    {"units": h100_unit, "standard_name": "height", "positive": "up"},
+                ),
+            },
+        )
+
+    # 1. Both variable orderings (2m/10m first vs 100m first) and alternative length units (cm/km)
+    #    produce identical basic states matching the true 2 m / 10 m reference.
+    for wrong_first in (False, True):
+        for use_alt_units in (False, True):
+            ds_cf = _build_cf_ds(wrong_first=wrong_first, use_alt_units=use_alt_units)
+            out = prepare_basic_state(ds_cf, truncation=7, nlev=20, use_surface_anchors=True)
+            for var in ("u", "v", "T", "ps"):
+                np.testing.assert_allclose(out[var].values, ref[var].values, rtol=1e-14, atol=1e-14)
+
+    # 2. NetCDF4 round-trip where xarray moves `coordinates` into `encoding["coordinates"]`
+    ds_nc_in = _build_cf_ds(wrong_first=True)
+    for vname in ("temp_high", "u_high", "v_high", "temp_near", "u_near", "v_near"):
+        coord_ref = ds_nc_in[vname].attrs.pop("coordinates")
+        ds_nc_in[vname].encoding["coordinates"] = coord_ref
+    nc_path = tmp_path / "cf_heights_reversed.nc"
+    ds_nc_in.to_netcdf(nc_path)
+    out_nc = prepare_basic_state(nc_path, truncation=7, nlev=20, use_surface_anchors=True)
+    for var in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(out_nc[var].values, ref[var].values, rtol=1e-14, atol=1e-14)
+
+    # 3. Singleton CF height dimensions work in both variable orderings.
+    for wrong_first in (False, True):
+        ds_sdim = ds_base.drop_vars(["t2m", "u10", "v10"]).copy(deep=True)
+        ds_sdim["t"].attrs["standard_name"] = "air_temperature"
+        ds_sdim["u"].attrs["standard_name"] = "eastward_wind"
+        ds_sdim["v"].attrs["standard_name"] = "northward_wind"
+        ds_sdim = ds_sdim.assign_coords(
+            height_2m=("height_2m", [2.0], {"units": "m", "standard_name": "height"}),
+            height_10m=("height_10m", [10.0], {"units": "m", "standard_name": "height"}),
+            height_100m=("height_100m", [100.0], {"units": "m", "standard_name": "height"}),
+        )
+        t_high = (
+            ("height_100m", "latitude", "longitude"),
+            t100m_vals[None, :, :],
+            {"units": "K", "standard_name": "air_temperature"},
+        )
+        t_low = (
+            ("height_2m", "latitude", "longitude"),
+            t2m_vals[None, :, :],
+            {"units": "K", "standard_name": "air_temperature"},
+        )
+        if wrong_first:
+            ds_sdim["temp_a"] = t_high
+            ds_sdim["temp_b"] = t_low
+        else:
+            ds_sdim["temp_a"] = t_low
+            ds_sdim["temp_b"] = t_high
+        ds_sdim["wind_u"] = (
+            ("height_10m", "latitude", "longitude"),
+            u10_vals[None, :, :],
+            {"units": "m s-1", "standard_name": "eastward_wind"},
+        )
+        ds_sdim["wind_v"] = (
+            ("height_10m", "latitude", "longitude"),
+            v10_vals[None, :, :],
+            {"units": "m s-1", "standard_name": "northward_wind"},
+        )
+        out_sdim = prepare_basic_state(ds_sdim, truncation=7, nlev=20, use_surface_anchors=True)
+        for var in ("u", "v", "T", "ps"):
+            np.testing.assert_allclose(
+                out_sdim[var].values, ref[var].values, rtol=1e-14, atol=1e-14
+            )
+
+
+def test_prepare_basic_state_cf_height_rejects_wrong_heights_and_ambiguity() -> None:
+    """Wrong-height fields, bad height units/metadata, and unresolved ambiguity raise ValueError."""
+    ds_base = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+    ds_cf = ds_base.drop_vars(["t2m", "u10", "v10"]).copy(deep=True)
+    ds_cf["t"].attrs["standard_name"] = "air_temperature"
+    ds_cf["u"].attrs["standard_name"] = "eastward_wind"
+    ds_cf["v"].attrs["standard_name"] = "northward_wind"
+    ds_cf["u10"] = ds_base["u10"].copy()
+    ds_cf["v10"] = ds_base["v10"].copy()
+
+    # 1. Only wrong-height (100 m) temperature variable present -> rejected.
+    ds_only_100m = ds_cf.assign_coords(
+        height_100m=((), 100.0, {"units": "m", "standard_name": "height", "positive": "up"})
+    )
+    ds_only_100m["temp_100m"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values - 20.23,
+        {"units": "K", "standard_name": "air_temperature", "coordinates": "height_100m"},
+    )
+    with pytest.raises(ValueError, match=r"No valid 2 m temperature.*temp_100m.*100 m"):
+        prepare_basic_state(ds_only_100m, truncation=7, nlev=5, use_surface_anchors=True)
+
+    # 2. Explicit t2m_var pointing to a 100 m variable -> rejected.
+    with pytest.raises(ValueError, match=r"Requested 2 m temperature.*temp_100m.*100 m"):
+        prepare_basic_state(
+            ds_only_100m,
+            truncation=7,
+            nlev=5,
+            use_surface_anchors=True,
+            t2m_var="temp_100m",
+        )
+
+    # 3. Only wrong-height (100 m) wind variable present -> rejected.
+    ds_only_100m_wind = ds_cf.drop_vars(["u10"]).assign_coords(
+        height_100m=((), 100.0, {"units": "m", "standard_name": "height"})
+    )
+    ds_only_100m_wind["t2m"] = ds_base["t2m"].copy()
+    ds_only_100m_wind["wind_u_100m"] = (
+        ("latitude", "longitude"),
+        ds_base["u10"].values + 10.0,
+        {"units": "m s-1", "standard_name": "eastward_wind", "coordinates": "height_100m"},
+    )
+    with pytest.raises(ValueError, match=r"No valid 10 m zonal wind.*wind_u_100m.*100 m"):
+        prepare_basic_state(ds_only_100m_wind, truncation=7, nlev=5, use_surface_anchors=True)
+
+    # 4. positive="down" (depth, -2 m) -> rejected.
+    ds_down = ds_cf.assign_coords(
+        height_down=((), 2.0, {"units": "m", "standard_name": "height", "positive": "down"})
+    )
+    ds_down["temp_depth"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values,
+        {"units": "K", "standard_name": "air_temperature", "coordinates": "height_down"},
+    )
+    with pytest.raises(ValueError, match=r"No valid 2 m temperature.*-2 m"):
+        prepare_basic_state(ds_down, truncation=7, nlev=5, use_surface_anchors=True)
+
+    # 5. Missing height units -> rejected (never silently assumed meters).
+    ds_unitless_h = ds_cf.assign_coords(
+        height_no_unit=((), 2.0, {"standard_name": "height", "positive": "up"})
+    )
+    ds_unitless_h["temp_no_unit"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values,
+        {"units": "K", "standard_name": "air_temperature", "coordinates": "height_no_unit"},
+    )
+    with pytest.raises(ValueError, match=r"missing length units"):
+        prepare_basic_state(ds_unitless_h, truncation=7, nlev=5, use_surface_anchors=True)
+
+    # 6. Non-height vertical coordinate (pressure slice / altitude) -> rejected.
+    ds_alt = ds_cf.assign_coords(
+        alt=((), 2.0, {"units": "m", "standard_name": "altitude", "positive": "up"})
+    )
+    ds_alt["temp_alt"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values,
+        {"units": "K", "standard_name": "air_temperature", "coordinates": "alt"},
+    )
+    with pytest.raises(ValueError, match=r"not a height-above-surface coordinate"):
+        prepare_basic_state(ds_alt, truncation=7, nlev=5, use_surface_anchors=True)
+
+    # 7. Unresolved ambiguity: two 2D air_temperature variables without height metadata.
+    ds_ambig_unspec = ds_cf.copy(deep=True)
+    ds_ambig_unspec["temp_a"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values,
+        {"units": "K", "standard_name": "air_temperature"},
+    )
+    ds_ambig_unspec["temp_b"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values - 5.0,
+        {"units": "K", "standard_name": "air_temperature"},
+    )
+    with pytest.raises(ValueError, match=r"Ambiguous 2 m temperature candidates"):
+        prepare_basic_state(ds_ambig_unspec, truncation=7, nlev=5, use_surface_anchors=True)
+
+    # 8. Unresolved ambiguity: two 2D air_temperature variables both at 2 m.
+    ds_ambig_2m = ds_cf.assign_coords(
+        height_2m=((), 2.0, {"units": "m", "standard_name": "height"})
+    )
+    ds_ambig_2m["temp_2m_a"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values,
+        {"units": "K", "standard_name": "air_temperature", "coordinates": "height_2m"},
+    )
+    ds_ambig_2m["temp_2m_b"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values + 1.0,
+        {"units": "K", "standard_name": "air_temperature", "coordinates": "height_2m"},
+    )
+    with pytest.raises(ValueError, match=r"Ambiguous 2 m temperature candidates.*at 2 m"):
+        prepare_basic_state(ds_ambig_2m, truncation=7, nlev=5, use_surface_anchors=True)

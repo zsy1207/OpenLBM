@@ -87,6 +87,61 @@ _MSLP_STANDARD_NAMES: frozenset[str] = frozenset(
 _DIMENSIONLESS_STRINGS: frozenset[str] = frozenset(
     {"", "1", "-", "~", "none", "dimensionless", "unitless", "numeric"}
 )
+_LENGTH_UNIT_FACTORS_M: dict[str, float] = {
+    "m": 1.0,
+    "meter": 1.0,
+    "meters": 1.0,
+    "metre": 1.0,
+    "metres": 1.0,
+    "km": 1000.0,
+    "kilometer": 1000.0,
+    "kilometers": 1000.0,
+    "kilometre": 1000.0,
+    "kilometres": 1000.0,
+    "hm": 100.0,
+    "hectometer": 100.0,
+    "hectometers": 100.0,
+    "hectometre": 100.0,
+    "hectometres": 100.0,
+    "dam": 10.0,
+    "decameter": 10.0,
+    "decameters": 10.0,
+    "decametre": 10.0,
+    "decametres": 10.0,
+    "dm": 0.1,
+    "decimeter": 0.1,
+    "decimeters": 0.1,
+    "decimetre": 0.1,
+    "decimetres": 0.1,
+    "cm": 0.01,
+    "centimeter": 0.01,
+    "centimeters": 0.01,
+    "centimetre": 0.01,
+    "centimetres": 0.01,
+    "mm": 0.001,
+    "millimeter": 0.001,
+    "millimeters": 0.001,
+    "millimetre": 0.001,
+    "millimetres": 0.001,
+    "ft": 0.3048,
+    "foot": 0.3048,
+    "feet": 0.3048,
+}
+_NON_HEIGHT_VERTICAL_STANDARD_NAMES: frozenset[str] = frozenset(
+    {
+        "altitude",
+        "height_above_mean_sea_level",
+        "height_above_geopotential_datum",
+        "height_above_reference_ellipsoid",
+        "geopotential_height",
+        "depth",
+        "air_pressure",
+        "atmosphere_sigma_coordinate",
+        "atmosphere_hybrid_sigma_pressure_coordinate",
+        "atmosphere_hybrid_height_coordinate",
+    }
+)
+_HEIGHT_COORD_NAME_RE = re.compile(r"^height(?:[_\-\s].*|\d.*|aboveground.*)?$")
 
 __all__ = [
     "GRAVITY",
@@ -173,6 +228,339 @@ def _convert_wind_to_ms(values: np.ndarray, units: object | None, label: str) ->
         _, factor, offset = parsed
         return values.astype(np.float64, copy=True) * factor + offset
     raise ValueError(f"Unsupported wind units {units!r} for {label}")
+
+
+def _convert_height_to_m(value: float, units: object | None, label: str) -> float:
+    u = _normalize_unit_str(units)
+    if u == "":
+        raise ValueError(f"{label} is missing length units (e.g. 'm')")
+    factor = _LENGTH_UNIT_FACTORS_M.get(u)
+    if factor is not None:
+        return float(value) * factor
+    parsed = _parse_unit(str(units))
+    if parsed is not None and parsed[0] == "m":
+        _, parsed_factor, offset = parsed
+        return float(value) * parsed_factor + offset
+    raise ValueError(f"Unsupported height units {units!r} for {label}")
+
+
+def _classify_vertical_coord(
+    name: str, coord: xr.DataArray
+) -> Literal["height", "non_height_vertical", "other"]:
+    name_l = name.strip().lower()
+    std_l = str(coord.attrs.get("standard_name", "")).strip().lower()
+    long_l = str(coord.attrs.get("long_name", "")).strip().lower()
+    axis_u = str(coord.attrs.get("axis", "")).strip().upper()
+    pos_l = str(coord.attrs.get("positive", "")).strip().lower()
+    units_raw = coord.attrs.get("units")
+    units_l = _normalize_unit_str(units_raw)
+
+    if std_l in _NON_HEIGHT_VERTICAL_STANDARD_NAMES:
+        return "non_height_vertical"
+    if std_l == "height":
+        return "height"
+    if name_l in _PLEV_COORD_ALIASES:
+        return "non_height_vertical"
+    if units_l != "":
+        parsed = _parse_unit(str(units_raw))
+        if parsed is not None and parsed[0] == "Pa":
+            return "non_height_vertical"
+    if axis_u == "Z" or pos_l in {"up", "down"}:
+        return "height"
+    if _HEIGHT_COORD_NAME_RE.match(name_l):
+        return "height"
+    if "height" in long_l and "geopotential" not in long_l and "sea level" not in long_l:
+        return "height"
+    return "other"
+
+
+def _find_singleton_height_dim(ds: xr.Dataset, da: xr.DataArray) -> str | None:
+    lat_aliases = {a.lower() for a in _LAT_COORD_ALIASES}
+    lon_aliases = {a.lower() for a in _LON_COORD_ALIASES}
+    time_aliases = {a.lower() for a in _TIME_COORD_ALIASES}
+    non_time_dims = [str(dim) for dim in da.dims if str(dim).lower() not in time_aliases]
+    if len(non_time_dims) != 3:
+        return None
+    has_lat = any(dim.lower() in lat_aliases for dim in non_time_dims)
+    has_lon = any(dim.lower() in lon_aliases for dim in non_time_dims)
+    if not (has_lat and has_lon):
+        return None
+    extra_dims = [
+        dim
+        for dim in non_time_dims
+        if dim.lower() not in lat_aliases and dim.lower() not in lon_aliases
+    ]
+    if len(extra_dims) != 1:
+        return None
+    zdim = extra_dims[0]
+    if int(da.sizes[zdim]) != 1:
+        return None
+    coord = da.coords.get(zdim)
+    if coord is None:
+        coord = ds.coords.get(zdim)
+    if coord is None:
+        return None
+    if _classify_vertical_coord(zdim, coord) != "height":
+        return None
+    return zdim
+
+
+def _is_surface_anchor_candidate_shape(ds: xr.Dataset, da: xr.DataArray) -> bool:
+    time_aliases = {a.lower() for a in _TIME_COORD_ALIASES}
+    non_time_dims = [str(dim) for dim in da.dims if str(dim).lower() not in time_aliases]
+    if len(non_time_dims) == 2:
+        return True
+    return _find_singleton_height_dim(ds, da) is not None
+
+
+def _inspect_surface_anchor_height(
+    ds: xr.Dataset, da: xr.DataArray
+) -> tuple[Literal["height", "none", "invalid"], float | None, str]:
+    lat_aliases = {a.lower() for a in _LAT_COORD_ALIASES}
+    lon_aliases = {a.lower() for a in _LON_COORD_ALIASES}
+    time_aliases = {a.lower() for a in _TIME_COORD_ALIASES}
+    skip_names = lat_aliases | lon_aliases | time_aliases | {str(d).lower() for d in da.dims}
+
+    bound_coords: list[tuple[str, xr.DataArray]] = []
+    seen_names: set[str] = set()
+
+    # 1. Singleton height dimension on the variable itself.
+    zdim = _find_singleton_height_dim(ds, da)
+    if zdim is not None:
+        zcoord = da.coords.get(zdim)
+        if zcoord is None:
+            zcoord = ds.coords.get(zdim)
+        if zcoord is not None:
+            bound_coords.append((zdim, zcoord))
+            seen_names.add(zdim)
+
+    # 2. Explicit CF `coordinates` attribute or NetCDF encoding on the variable.
+    raw_coord_specs: list[str] = []
+    for raw_spec in (da.attrs.get("coordinates"), da.encoding.get("coordinates")):
+        if raw_spec is not None:
+            raw_coord_specs.extend(str(raw_spec).split())
+    for cname in raw_coord_specs:
+        if cname in seen_names or cname.lower() in skip_names:
+            continue
+        coord: xr.DataArray | None = None
+        if cname in da.coords:
+            coord = da.coords[cname]
+        elif cname in ds.coords:
+            coord = ds.coords[cname]
+        elif cname in ds.data_vars:
+            coord = ds.data_vars[cname]
+        if coord is None:
+            continue
+        if _classify_vertical_coord(cname, coord) != "other":
+            bound_coords.append((cname, coord))
+            seen_names.add(cname)
+
+    # 3. Unambiguous single 0D scalar vertical coordinate in da.coords (when none bound above),
+    #    ignoring scalar coordinates explicitly claimed by other variables' `coordinates` attrs.
+    if not bound_coords:
+        claimed_by_others: set[str] = set()
+        for other_name, other_da in ds.data_vars.items():
+            if other_name == da.name:
+                continue
+            for raw_spec in (
+                other_da.attrs.get("coordinates"),
+                other_da.encoding.get("coordinates"),
+            ):
+                if raw_spec is not None:
+                    claimed_by_others.update(str(raw_spec).split())
+        scalar_vertical: list[tuple[str, xr.DataArray]] = []
+        for cname_obj, coord in da.coords.items():
+            cname = str(cname_obj)
+            if (
+                cname in seen_names
+                or cname in claimed_by_others
+                or cname.lower() in skip_names
+                or coord.ndim != 0
+            ):
+                continue
+            if _classify_vertical_coord(cname, coord) != "other":
+                scalar_vertical.append((cname, coord))
+        if len(scalar_vertical) == 1:
+            bound_coords.append(scalar_vertical[0])
+
+    if not bound_coords:
+        return "none", None, ""
+
+    resolved_heights: list[tuple[str, float, str]] = []
+    for cname, coord in bound_coords:
+        kind = _classify_vertical_coord(cname, coord)
+        if kind != "height":
+            std_name = coord.attrs.get("standard_name")
+            units = coord.attrs.get("units")
+            return (
+                "invalid",
+                None,
+                f"vertical coordinate '{cname}' (standard_name={std_name!r}, units={units!r}) "
+                "is not a height-above-surface coordinate",
+            )
+        arr = np.asarray(coord.values)
+        if arr.size != 1 or not np.issubdtype(arr.dtype, np.number):
+            return (
+                "invalid",
+                None,
+                f"height coordinate '{cname}' must be a single numeric value",
+            )
+        raw_val = float(arr.reshape(()).item())
+        if not np.isfinite(raw_val):
+            return (
+                "invalid",
+                None,
+                f"height coordinate '{cname}' is non-finite ({raw_val!r})",
+            )
+        units = coord.attrs.get("units")
+        try:
+            height_m = _convert_height_to_m(raw_val, units, f"height coordinate '{cname}'")
+        except ValueError as exc:
+            return "invalid", None, str(exc)
+        pos_l = str(coord.attrs.get("positive", "")).strip().lower()
+        if pos_l == "down":
+            height_m = -height_m
+        elif pos_l not in {"", "up"}:
+            return (
+                "invalid",
+                None,
+                f"height coordinate '{cname}' has unsupported "
+                f"positive={coord.attrs.get('positive')!r}",
+            )
+        pos_suffix = ", positive='down'" if pos_l == "down" else ""
+        desc = f"{cname}={raw_val:g} {units} ({height_m:g} m{pos_suffix})"
+        resolved_heights.append((cname, height_m, desc))
+
+    ref_height = resolved_heights[0][1]
+    if any(not np.isclose(h, ref_height, rtol=1e-4, atol=1e-4) for _, h, _ in resolved_heights[1:]):
+        details = ", ".join(desc for _, _, desc in resolved_heights)
+        return "invalid", None, f"conflicting height coordinates: {details}"
+
+    return "height", ref_height, resolved_heights[0][2]
+
+
+def _height_matches(height_m: float, expected_height_m: float) -> bool:
+    return bool(np.isclose(height_m, expected_height_m, rtol=1e-4, atol=1e-4))
+
+
+def _resolve_surface_anchor_var(
+    ds: xr.Dataset,
+    explicit: str | None,
+    aliases: tuple[str, ...],
+    standard_names: tuple[str, ...],
+    role: str,
+    *,
+    expected_height_m: float,
+    excluded_names: set[str],
+) -> str | None:
+    if explicit is not None:
+        if explicit not in ds.data_vars:
+            raise ValueError(
+                f"Requested {role} variable {explicit!r} not found; "
+                f"available variables: {list(ds.data_vars)}"
+            )
+        status, height_m, detail = _inspect_surface_anchor_height(ds, ds[explicit])
+        if status == "invalid":
+            raise ValueError(
+                f"Requested {role} variable {explicit!r} has invalid CF height metadata: {detail}"
+            )
+        if (
+            status == "height"
+            and height_m is not None
+            and not _height_matches(height_m, expected_height_m)
+        ):
+            raise ValueError(
+                f"Requested {role} variable {explicit!r} has CF height {height_m:g} m "
+                f"({detail}), expected {expected_height_m:g} m"
+            )
+        return explicit
+
+    rejected_reasons: list[str] = []
+    rejected_names: set[str] = set()
+
+    # 1. Check alias candidates in fixed priority order (independent of dataset iteration order).
+    lower_vars = {str(k).lower(): str(k) for k in ds.data_vars}
+    alias_candidates: list[str] = []
+    seen_alias_vars: set[str] = set()
+    for alias in aliases:
+        matched = alias if alias in ds.data_vars else lower_vars.get(alias.lower())
+        if matched is None or matched in seen_alias_vars:
+            continue
+        seen_alias_vars.add(matched)
+        if matched in excluded_names or not _is_surface_anchor_candidate_shape(ds, ds[matched]):
+            continue
+        alias_candidates.append(matched)
+
+    for cand in alias_candidates:
+        status, height_m, detail = _inspect_surface_anchor_height(ds, ds[cand])
+        if status == "height":
+            if height_m is not None and _height_matches(height_m, expected_height_m):
+                return cand
+            rejected_reasons.append(f"'{cand}' ({detail}, expected {expected_height_m:g} m)")
+            rejected_names.add(cand)
+        elif status == "invalid":
+            rejected_reasons.append(f"'{cand}' ({detail})")
+            rejected_names.add(cand)
+        else:
+            return cand
+
+    # 2. Check all CF standard_name candidates and resolve deterministically without order bias.
+    exact_height_matches: list[str] = []
+    unspecified_height_matches: list[str] = []
+    for name_obj, da in ds.data_vars.items():
+        name = str(name_obj)
+        if name in excluded_names or name in rejected_names:
+            continue
+        if not _is_surface_anchor_candidate_shape(ds, da):
+            continue
+        std = str(da.attrs.get("standard_name", "")).strip().lower()
+        if std not in standard_names:
+            continue
+        status, height_m, detail = _inspect_surface_anchor_height(ds, da)
+        if status == "height":
+            if height_m is not None and _height_matches(height_m, expected_height_m):
+                exact_height_matches.append(name)
+            else:
+                rejected_reasons.append(f"'{name}' ({detail}, expected {expected_height_m:g} m)")
+        elif status == "invalid":
+            rejected_reasons.append(f"'{name}' ({detail})")
+        else:
+            unspecified_height_matches.append(name)
+
+    if len(exact_height_matches) == 1:
+        return exact_height_matches[0]
+    if len(exact_height_matches) > 1:
+        names_str = ", ".join(repr(n) for n in sorted(exact_height_matches))
+        raise ValueError(
+            f"Ambiguous {role} candidates matching standard_name {standard_names} "
+            f"at {expected_height_m:g} m: {names_str}; "
+            "pass explicit t2m_var/u10_var/v10_var to disambiguate."
+        )
+    if len(unspecified_height_matches) > 1:
+        names_str = ", ".join(repr(n) for n in sorted(unspecified_height_matches))
+        raise ValueError(
+            f"Ambiguous {role} candidates matching standard_name {standard_names} "
+            f"without CF height metadata to identify {expected_height_m:g} m: {names_str}; "
+            "add CF height coordinates with length units or pass explicit "
+            "t2m_var/u10_var/v10_var."
+        )
+    if len(unspecified_height_matches) == 1:
+        if rejected_reasons:
+            raise ValueError(
+                f"Ambiguous {role} candidate {unspecified_height_matches[0]!r} lacks CF height "
+                f"metadata while other candidate(s) were rejected ({'; '.join(rejected_reasons)}); "
+                f"add CF height coordinates with length units confirming {expected_height_m:g} m "
+                "or pass explicit t2m_var/u10_var/v10_var."
+            )
+        return unspecified_height_matches[0]
+    if rejected_reasons:
+        raise ValueError(
+            f"No valid {role} ({expected_height_m:g} m) variable found; "
+            f"rejected candidate(s): {'; '.join(rejected_reasons)}. "
+            "Supply a valid 2 m T / 10 m u,v surface_source or explicit "
+            "t2m_var/u10_var/v10_var."
+        )
+    return None
 
 
 def _find_dim_name(da: xr.DataArray, candidates: tuple[str, ...], role: str) -> str:
@@ -917,6 +1305,9 @@ def _extract_2d_field(
     unit_converter: Callable[[np.ndarray, object | None, str], np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, object | None]:
     da, timestamp = _select_time_slice(ds[var_name], time_index)
+    zdim = _find_singleton_height_dim(ds, da)
+    if zdim is not None:
+        da = da.isel({zdim: 0}, drop=True)
     latdim = _find_dim_name(da, _LAT_COORD_ALIASES, "latitude")
     londim = _find_dim_name(da, _LON_COORD_ALIASES, "longitude")
     if da.ndim != 2:
@@ -1913,35 +2304,32 @@ def _prepare_basic_state_with_diagnostics(
             if sfc_ds is ds_t:
                 resolved_3d_on_sfc.add(resolved_t)
 
-            def _exclude_non_2d_surface_anchor(name: str, da: xr.DataArray) -> bool:
-                if name in resolved_3d_on_sfc:
-                    return True
-                non_time_dims = [dim for dim in da.dims if dim not in _TIME_COORD_ALIASES]
-                return len(non_time_dims) != 2
-
-            resolved_t2m = _find_var_name(
+            resolved_t2m = _resolve_surface_anchor_var(
                 sfc_ds,
                 t2m_var,
                 _T2M_ALIASES,
                 ("air_temperature",),
                 "2 m temperature",
-                exclude_predicate=_exclude_non_2d_surface_anchor,
+                expected_height_m=2.0,
+                excluded_names=resolved_3d_on_sfc,
             )
-            resolved_u10 = _find_var_name(
+            resolved_u10 = _resolve_surface_anchor_var(
                 sfc_ds,
                 u10_var,
                 _U10_ALIASES,
                 ("eastward_wind",),
                 "10 m zonal wind",
-                exclude_predicate=_exclude_non_2d_surface_anchor,
+                expected_height_m=10.0,
+                excluded_names=resolved_3d_on_sfc,
             )
-            resolved_v10 = _find_var_name(
+            resolved_v10 = _resolve_surface_anchor_var(
                 sfc_ds,
                 v10_var,
                 _V10_ALIASES,
                 ("northward_wind",),
                 "10 m meridional wind",
-                exclude_predicate=_exclude_non_2d_surface_anchor,
+                expected_height_m=10.0,
+                excluded_names=resolved_3d_on_sfc,
             )
             if resolved_t2m is None or resolved_u10 is None or resolved_v10 is None:
                 missing_sfc = [
