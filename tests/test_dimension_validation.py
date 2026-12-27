@@ -90,6 +90,20 @@ def test_five_smooth_explicit_nlon_accepted() -> None:
     for nlon in (15, 18, 24, 30, 48, 60, 96):
         with DryLBM(truncation=5, nlev=2, nlat=8, nlon=nlon) as m:
             assert m.nlon == nlon
+        for mode in ("smooth", "legacy_pow2"):
+            with DryLBM(truncation=5, nlev=2, nlat=0, nlon=nlon, grid_sizing=mode) as m_auto:
+                assert m_auto.nlon == nlon
+                assert m_auto.nlat % 2 == 0
+                assert m_auto.nlat >= m_auto.truncation + 1
+    with DryLBM(truncation=5, nlev=2, nlon=18, grid_sizing="legacy_pow2") as m18:
+        assert (m18.nlat, m18.nlon) == (10, 18)
+    with DryLBM(truncation=5, nlev=2, nlon=15, grid_sizing="legacy_pow2") as m15:
+        assert (m15.nlat, m15.nlon) == (8, 15)
+    # Explicit old-checkpoint power-of-two compatibility path remains unchanged
+    with DryLBM(truncation=31, nlev=2, nlon=128, grid_sizing="legacy_pow2") as m_old_t31:
+        assert (m_old_t31.nlat, m_old_t31.nlon) == (64, 128)
+    with DryLBM(truncation=63, nlev=2, nlon=256, grid_sizing="legacy_pow2") as m_old_t63:
+        assert (m_old_t63.nlat, m_old_t63.nlon) == (128, 256)
     with pytest.warns(UserWarning, match="quadratic"):
         with DryLBM(truncation=21, nlev=2, nlat=32, nlon=60) as m:
             assert m.nlon == 60

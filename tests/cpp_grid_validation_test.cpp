@@ -102,7 +102,39 @@ void test_valid_scientific_configs() {
     for (int nlon : smooth_nlons_t5) {
         const auto dims = openlbm::validate_grid_dimensions(5, 8, nlon, 2);
         check(dims.nlon == nlon, "5-smooth nlon=" + std::to_string(nlon) + " accepted for T5");
+        // Automatic nlat=0 must always produce an even nlat >= T + 1 in both sizing modes
+        for (const auto mode :
+             {openlbm::GridSizingMode::Smooth, openlbm::GridSizingMode::LegacyPow2}) {
+            const auto auto_dims = openlbm::validate_grid_dimensions(5, 0, nlon, 2, mode);
+            check(auto_dims.nlon == nlon,
+                  "auto-nlat preserves explicit nlon=" + std::to_string(nlon));
+            check((auto_dims.nlat % 2) == 0 && auto_dims.nlat >= 6,
+                  "auto-nlat is even and >= T+1 for T5 nlon=" + std::to_string(nlon));
+        }
     }
+    // Regression: explicit nlon=18 / 15 / 30 with LegacyPow2 must round odd nlon/2 up to even
+    check(
+        openlbm::validate_grid_dimensions(5, 0, 18, 2, openlbm::GridSizingMode::LegacyPow2).nlat ==
+            10,
+        "T5 explicit nlon=18 LegacyPow2 auto nlat == 10 (even)");
+    check(
+        openlbm::validate_grid_dimensions(5, 0, 15, 2, openlbm::GridSizingMode::LegacyPow2).nlat ==
+            8,
+        "T5 explicit nlon=15 LegacyPow2 auto nlat == 8 (even)");
+    check(
+        openlbm::validate_grid_dimensions(7, 0, 30, 2, openlbm::GridSizingMode::LegacyPow2).nlat ==
+            16,
+        "T7 explicit nlon=30 LegacyPow2 auto nlat == 16 (even)");
+    // Explicit old-checkpoint power-of-two nlon compatibility path remains unchanged
+    check(openlbm::validate_grid_dimensions(21, 0, 64, 20, openlbm::GridSizingMode::LegacyPow2)
+                  .nlat == 32,
+          "T21 explicit nlon=64 LegacyPow2 auto nlat == 32");
+    check(openlbm::validate_grid_dimensions(31, 0, 128, 20, openlbm::GridSizingMode::LegacyPow2)
+                  .nlat == 64,
+          "T31 explicit nlon=128 LegacyPow2 auto nlat == 64");
+    check(openlbm::validate_grid_dimensions(63, 0, 256, 20, openlbm::GridSizingMode::LegacyPow2)
+                  .nlat == 128,
+          "T63 explicit nlon=256 LegacyPow2 auto nlat == 128");
     const auto dims_t21_60 = openlbm::validate_grid_dimensions(21, 32, 60, 5);
     check(dims_t21_60.nlon == 60, "5-smooth nlon=60 accepted for T21");
 
@@ -227,6 +259,19 @@ void test_c_api() {
         check(openlbm_get_nmodes(h) == 121, "T10 nmodes == 121");
         check(openlbm_get_state_size(h) == 16 * 121, "T10L5 state_size == 16*121");
         openlbm_destroy(h);
+    }
+
+    // Legacy v0.1 C ABI with explicit legal nlon=18 and auto nlat=0 must produce even nlat=10
+    OpenLBMConfig nlon18_cfg;
+    openlbm_default_config(&nlon18_cfg, 5, 2);
+    nlon18_cfg.nlat = 0;
+    nlon18_cfg.nlon = 18;
+    OpenLBMHandle* h18 = openlbm_create(&nlon18_cfg);
+    check(h18 != nullptr, "openlbm_create T5 explicit nlon=18 succeeds");
+    if (h18) {
+        check(openlbm_get_nlat(h18) == 10, "openlbm_create T5 nlon=18 auto nlat == 10 (even)");
+        check(openlbm_get_nlon(h18) == 18, "openlbm_create T5 nlon=18 preserves nlon == 18");
+        openlbm_destroy(h18);
     }
 }
 

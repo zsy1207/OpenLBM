@@ -208,6 +208,9 @@ ValidatedGridDimensions validate_grid_dimensions(int truncation, int nlat_in, in
             if (static_cast<std::uint64_t>(nlat) < T64 + 2ULL) {
                 nlat = static_cast<int>(((T64 + 3ULL) / 2ULL) * 2ULL);
             }
+            if ((nlat % 2) != 0) {
+                ++nlat;
+            }
         } else {
             std::uint64_t min_nlat = (3ULL * T64 + 2ULL) / 2ULL; // ceil((3*T + 1) / 2)
             if ((min_nlat & 1ULL) != 0ULL) {

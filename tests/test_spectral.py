@@ -1625,3 +1625,59 @@ def test_smooth_grid_operator_matches_legacy_pow2_reference(truncation: int) -> 
         assert rel_diff < 1e-12, (
             f"T{truncation} smooth vs legacy_pow2 apply rel_diff={rel_diff:.3e}"
         )
+
+
+@pytest.mark.parametrize(
+    ("truncation", "nlon", "grid_sizing", "expected_nlat"),
+    [
+        # Regression: explicit nlon with odd nlon//2 under legacy_pow2 must round nlat up to even
+        (5, 18, "legacy_pow2", 10),
+        (5, 15, "legacy_pow2", 8),
+        (7, 30, "legacy_pow2", 16),
+        (1, 6, "legacy_pow2", 4),
+        # Smooth sizing with explicit nlon and auto nlat
+        (5, 18, "smooth", 8),
+        (5, 15, "smooth", 8),
+        # Explicit old-checkpoint power-of-two compatibility path
+        (21, 64, "legacy_pow2", 32),
+        (31, 128, "legacy_pow2", 64),
+    ],
+)
+def test_constant_field_round_trip_with_explicit_nlon_and_auto_nlat(
+    truncation: int,
+    nlon: int,
+    grid_sizing: str,
+    expected_nlat: int,
+) -> None:
+    """Constant-field grid/spectral round trip must be exact when nlon is explicit and nlat is auto."""
+    nlev = 3
+    with DryLBM(
+        truncation=truncation,
+        nlev=nlev,
+        nlat=0,
+        nlon=nlon,
+        grid_sizing=grid_sizing,
+        num_threads=1,
+    ) as model:
+        assert model.nlat == expected_nlat
+        assert model.nlat % 2 == 0
+        assert model.nlon == nlon
+
+        const_2d = np.full((model.nlat, model.nlon), 1.0, dtype=np.float64)
+        rt_2d = model.spec_to_grid_2d(model.grid_to_spec_2d(const_2d))
+        err_2d = float(np.max(np.abs(rt_2d - const_2d)))
+        assert err_2d < 1e-13, (
+            f"T{truncation} nlon={nlon} {grid_sizing} ({model.nlat}x{model.nlon}) "
+            f"2D constant round-trip max err={err_2d:.3e}"
+        )
+
+        const_3d = np.broadcast_to(
+            np.array([1.0, -2.5, 273.15], dtype=np.float64)[:, None, None],
+            (nlev, model.nlat, model.nlon),
+        ).copy()
+        rt_3d = model.spec_to_grid_3d(model.grid_to_spec_3d(const_3d))
+        rel_err_3d = float(np.max(np.abs(rt_3d - const_3d)) / np.max(np.abs(const_3d)))
+        assert rel_err_3d < 1e-12, (
+            f"T{truncation} nlon={nlon} {grid_sizing} ({model.nlat}x{model.nlon}) "
+            f"3D constant round-trip rel err={rel_err_3d:.3e}"
+        )

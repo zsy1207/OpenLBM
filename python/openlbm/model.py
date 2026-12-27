@@ -484,6 +484,8 @@ def _validate_dimensions(
             eff_nlat = eff_nlon // 2
             if eff_nlat < t_val + 2:
                 eff_nlat = ((t_val + 3) // 2) * 2
+            if (eff_nlat % 2) != 0:
+                eff_nlat += 1
         else:
             min_nlat = (3 * t_val + 2) // 2
             eff_nlat = min_nlat + (min_nlat & 1)
