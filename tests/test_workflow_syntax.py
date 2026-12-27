@@ -573,10 +573,11 @@ def test_cpp_tests_compiler_matrix_ci_contract():
     assert clang_cl_block is not None
     block_text = clang_cl_block.group(1)
     assert (
-        'COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma"'
+        'COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma;/clang:-mno-f16c"'
         in block_text
     )
-    assert 'COMPILE_OPTIONS "/arch:AVX2;/clang:-fno-lto"' in block_text
+    assert 'COMPILE_OPTIONS "/arch:AVX2;/clang:-mno-f16c;/clang:-fno-lto"' in block_text
+    assert 'COMPILE_OPTIONS "/clang:-mf16c"' in block_text
 
 
 @pytest.mark.skipif(
