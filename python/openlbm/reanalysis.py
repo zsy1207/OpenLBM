@@ -23,15 +23,15 @@ import os
 import re
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, Union
 
 import numpy as np
-import xarray as xr
 
 from .core import HdiffMomentumMode, VerticalScheme
 from .io import (
     _GRID_RELATIVE_WIND_STANDARD_NAMES,
     _grid_relative_wind_reason,
+    _import_xarray,
     _parse_unit,
     to_xarray,
     write_netcdf,
@@ -41,8 +41,31 @@ from .model import DryLBM
 GRAVITY: float = 9.80665
 RD_DRY: float = 287.05
 
-DatasetOrPath: TypeAlias = xr.Dataset | str | os.PathLike[str]
 
+def _require_xarray() -> Any:
+    """Import and return ``xarray`` on demand with actionable install guidance."""
+    return _import_xarray("reanalysis dataset operations")
+
+
+if TYPE_CHECKING:
+    import xarray as xr
+
+    DatasetOrPath: TypeAlias = xr.Dataset | str | os.PathLike[str]
+    _SurfacePressureRecord: TypeAlias = tuple[
+        str, xr.Dataset, str, np.ndarray, np.ndarray, np.ndarray, object | None
+    ]
+else:
+
+    class _LazyXarray:
+        """Resolve ``xr.<attr>`` lazily so runtime type hints work without eager imports."""
+
+        def __getattr__(self, name: str) -> Any:
+            if name.startswith("__") and name.endswith("__"):
+                raise AttributeError(name)
+            return getattr(_require_xarray(), name)
+
+    xr = _LazyXarray()
+    DatasetOrPath: TypeAlias = Union["xr.Dataset", str, os.PathLike[str]]
 _PLEV_COORD_ALIASES: tuple[str, ...] = (
     "level",
     "plev",
@@ -1129,11 +1152,6 @@ def _extract_formula_terms_ps(
     return terms.get("ps")
 
 
-_SurfacePressureRecord: TypeAlias = tuple[
-    str, xr.Dataset, str, np.ndarray, np.ndarray, np.ndarray, object | None
-]
-
-
 def _extract_validated_surface_pressure(
     ds: xr.Dataset,
     var_name: str,
@@ -1245,6 +1263,7 @@ def make_synthetic_reanalysis_dataset(
     n_lon: int = 180,
 ) -> xr.Dataset:
     """Synthesize a regular-grid pressure-level reanalysis ``xarray.Dataset`` in memory."""
+    xr_mod = _require_xarray()
     plev_hpa = np.array(
         [
             1.0,
@@ -1321,7 +1340,7 @@ def make_synthetic_reanalysis_dataset(
     u10 = vert_sfc * u_horiz
     v10 = vert_sfc * v_wave
 
-    return xr.Dataset(
+    return xr_mod.Dataset(
         data_vars={
             "u": (
                 ("level", "latitude", "longitude"),
@@ -1374,6 +1393,7 @@ def make_synthetic_hybrid_dataset(
     use_a_p0: bool = False,
 ) -> xr.Dataset:
     """Synthesize a regular-grid hybrid-sigma-pressure ``xarray.Dataset`` in memory."""
+    xr_mod = _require_xarray()
     # Hybrid levels spanning from ~1 hPa aloft down to sigma=0.998 near the surface.
     eta = np.array(
         [
@@ -1453,7 +1473,7 @@ def make_synthetic_hybrid_dataset(
         )
         formula = "ap: ap b: b ps: ps"
 
-    return xr.Dataset(
+    return xr_mod.Dataset(
         data_vars=data_vars,
         coords={
             "lev": (
@@ -1473,17 +1493,18 @@ def make_synthetic_hybrid_dataset(
 def _open_sources(
     sources: dict[str, DatasetOrPath | None],
 ) -> tuple[dict[str, xr.Dataset | None], list[xr.Dataset]]:
+    xr_mod = _require_xarray()
     opened_by_path: dict[Path, xr.Dataset] = {}
     resolved: dict[str, xr.Dataset | None] = {}
     for key, src in sources.items():
         if src is None:
             resolved[key] = None
-        elif isinstance(src, xr.Dataset):
+        elif isinstance(src, xr_mod.Dataset):
             resolved[key] = src
         else:
             p = Path(src).resolve()
             if p not in opened_by_path:
-                opened_by_path[p] = xr.open_dataset(p)
+                opened_by_path[p] = xr_mod.open_dataset(p)
             resolved[key] = opened_by_path[p]
     return resolved, list(opened_by_path.values())
 

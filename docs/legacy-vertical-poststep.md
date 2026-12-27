@@ -66,7 +66,7 @@ with DryLBM(truncation=7, nlev=5, num_threads=1) as model:
     f = model.state_grid_to_spec(T=heating)
     mixing = LegacyVerticalDiffusion.from_model(
         model,
-        delta=1200.0,
+        dt=1200.0,
         vor_tau_days=1000.0,
         div_tau_days=1000.0,
         temperature_tau_days=1000.0,
@@ -77,11 +77,15 @@ with DryLBM(truncation=7, nlev=5, num_threads=1) as model:
     split = mixing.step(model, x0_spec=state, f_spec=f)
 ```
 
+*(Post-`0.2.0`, `main`)*: `dt` and `x_spec` (on `mixing.apply(x_spec=...)`) are the
+canonical parameter names; `delta` and `state_spec` remain accepted as
+backward-compatible aliases emitting `DeprecationWarning`.
+
 The result's `modern_step_info` describes the native modern
 semi-implicit step **before** the optional post-step. Its residual must not
 be attributed to the returned mixed state, the historical equations, or a
 steady solution. To use a standalone state produced elsewhere on the same
-grid, call `mixing.apply(state_spec)`. The class caches small tridiagonal
+grid, call `mixing.apply(x_spec)` (or deprecated alias `state_spec=`). The class caches small tridiagonal
 factors by field, uses a stable positive-gap elimination, and solves
 contiguous mode groups in linear work with a single independent output
 state. The explicit modern step retains its existing native scratch/cache
