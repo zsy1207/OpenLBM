@@ -591,3 +591,134 @@ with DryLBM(
 
     assert _avx2_analysis_panels_enabled(_OldModel()) is False
     assert _avx2_analysis_packed_enabled(_OldModel()) is False
+
+
+def test_config_actionable_errors_for_all_five_checks_and_no_as_acronym(native, monkeypatch):
+    import ast
+    from pathlib import Path
+
+    from openlbm.legacy_tintgr import _config
+
+    # 1. hdiff_order < 0
+    bad_cfg = dict(native.get_physical_config())
+    bad_cfg["hdiff_order"] = -2
+    with monkeypatch.context() as ctx:
+        ctx.setattr(native, "get_physical_config", lambda: bad_cfg)
+        with pytest.raises(ValueError) as exc:
+            _config(native)
+    msg = str(exc.value)
+    assert "hdiff_order" in msg and "-2" in msg and "nonnegative" in msg
+    assert " AS " not in msg and "AS," not in msg
+
+    # 2. vertical_scheme != VerticalScheme.ARAKAWA_SUAREZ
+    with DryLBM(
+        truncation=3,
+        nlev=3,
+        num_threads=1,
+        vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE,
+        hdiff_momentum_mode=HdiffMomentumMode.HISTORICAL_SHIFTED,
+        pi_damping=0.0,
+        transient_only=True,
+    ) as sb_model:
+        with pytest.raises(ValueError) as exc:
+            _config(sb_model)
+    msg = str(exc.value)
+    assert "vertical_scheme" in msg
+    assert "VerticalScheme.ARAKAWA_SUAREZ" in msg
+    assert "SIMMONS_BURRIDGE" in msg
+    assert " AS " not in msg and "AS," not in msg
+
+    # 3. hdiff_momentum_mode != HdiffMomentumMode.HISTORICAL_SHIFTED
+    with DryLBM(
+        truncation=3,
+        nlev=3,
+        num_threads=1,
+        vertical_scheme=VerticalScheme.ARAKAWA_SUAREZ,
+        hdiff_momentum_mode=HdiffMomentumMode.SHIFTED,
+        pi_damping=0.0,
+        transient_only=True,
+    ) as shifted_model:
+        with pytest.raises(ValueError) as exc:
+            _config(shifted_model)
+    msg = str(exc.value)
+    assert "hdiff_momentum_mode" in msg
+    assert "HISTORICAL_SHIFTED" in msg
+    assert "historical_shifted" in msg
+    assert "SHIFTED" in msg
+
+    # 4. pi_damping != 0.0
+    with DryLBM(
+        truncation=3,
+        nlev=3,
+        num_threads=1,
+        vertical_scheme=VerticalScheme.ARAKAWA_SUAREZ,
+        hdiff_momentum_mode=HdiffMomentumMode.HISTORICAL_SHIFTED,
+        pi_damping=1e-6,
+        transient_only=True,
+    ) as damped_model:
+        with pytest.raises(ValueError) as exc:
+            _config(damped_model)
+    msg = str(exc.value)
+    assert "pi_damping" in msg and "1e-06" in msg and "pi_damping=0.0" in msg
+
+    # 5. non-quadratic grid
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with DryLBM(
+            truncation=3,
+            nlev=3,
+            nlat=4,
+            nlon=8,
+            num_threads=1,
+            vertical_scheme=VerticalScheme.ARAKAWA_SUAREZ,
+            hdiff_momentum_mode=HdiffMomentumMode.HISTORICAL_SHIFTED,
+            pi_damping=0.0,
+            transient_only=True,
+        ) as nonquad_model:
+            with pytest.raises(ValueError) as exc:
+                _config(nonquad_model)
+    msg = str(exc.value)
+    assert "is_quadratic_grid" in msg and "False" in msg
+    assert "nlat=4" in msg and "nlon=8" in msg and "quadratic Gaussian grid" in msg
+
+    # Static check: no ValueError raised in legacy_tintgr.py uses the unexplained "AS" acronym.
+    src = Path(__file__).resolve().parent.parent / "python" / "openlbm" / "legacy_tintgr.py"
+    tree = ast.parse(src.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+            if isinstance(node.exc.func, ast.Name) and node.exc.func.id == "ValueError":
+                for sub in ast.walk(node.exc):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        assert " AS " not in sub.value and "AS," not in sub.value
+
+
+@pytest.mark.parametrize(
+    "args,param,expected_substr",
+    [
+        ((True, 2, 86400.0), "truncation", "True"),
+        ((np.bool_(True), 2, 86400.0), "truncation", "bool"),
+        ((3.5, 2, 86400.0), "truncation", "3.5"),
+        ((0, 2, 86400.0), "truncation", "0"),
+        ((999999, 2, 86400.0), "truncation", "999999"),
+        ((3, False, 86400.0), "order", "False"),
+        ((3, np.bool_(False), 86400.0), "order", "bool"),
+        ((3, 2.5, 86400.0), "order", "2.5"),
+        ((3, -1, 86400.0), "order", "-1"),
+        ((3, 1 << 31, 86400.0), "order", str(1 << 31)),
+        ((3, 2, True), "efold_seconds", "True"),
+        ((3, 2, "86400"), "efold_seconds", "'86400'"),
+        ((3, 2, 1 + 2j), "efold_seconds", "(1+2j)"),
+        ((3, 2, np.nan), "efold_seconds", "nan"),
+        ((3, 2, np.inf), "efold_seconds", "inf"),
+        ((3, 2, 10**400), "efold_seconds", "float64"),
+    ],
+)
+def test_historical_dry_rates_actionable_errors(args, param, expected_substr):
+    with pytest.raises(ValueError) as exc:
+        historical_dry_rates(*args)
+    msg = str(exc.value)
+    assert param in msg
+    assert expected_substr in msg
+    assert "pass " in msg

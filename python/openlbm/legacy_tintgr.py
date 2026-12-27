@@ -113,26 +113,47 @@ def historical_dry_rates(
     This independently mirrors the historical normalization, never applies
     an additional correction to native strict dry momentum tendency.
     """
-    if (
-        isinstance(truncation, (bool, np.bool_))
-        or not isinstance(truncation, Integral)
-        or not 1 <= truncation <= MAX_TRUNCATION
-        or isinstance(order, (bool, np.bool_))
-        or not isinstance(order, Integral)
-        or not 0 <= order <= (1 << 31) - 1
-        or isinstance(efold_seconds, (bool, np.bool_))
-        or not isinstance(efold_seconds, Real)
-    ):
-        raise ValueError("invalid historical horizontal diffusion configuration")
+    if isinstance(truncation, (bool, np.bool_)) or not isinstance(truncation, Integral):
+        raise ValueError(
+            f"truncation must be an integer (not bool), got {truncation!r} "
+            f"({type(truncation).__name__}); pass an integer in [1, {MAX_TRUNCATION}]"
+        )
+    if not 1 <= truncation <= MAX_TRUNCATION:
+        raise ValueError(
+            f"truncation must be in [1, {MAX_TRUNCATION}], got {truncation!r}; "
+            f"pass an integer truncation between 1 and {MAX_TRUNCATION}"
+        )
+    max_order = (1 << 31) - 1
+    if isinstance(order, (bool, np.bool_)) or not isinstance(order, Integral):
+        raise ValueError(
+            f"order must be an integer (not bool), got {order!r} "
+            f"({type(order).__name__}); pass an integer in [0, {max_order}]"
+        )
+    if not 0 <= order <= max_order:
+        raise ValueError(
+            f"order must be in [0, {max_order}], got {order!r}; "
+            "pass a nonnegative 32-bit integer order"
+        )
+    if isinstance(efold_seconds, (bool, np.bool_)) or not isinstance(efold_seconds, Real):
+        raise ValueError(
+            f"efold_seconds must be a finite real number (not bool), got {efold_seconds!r} "
+            f"({type(efold_seconds).__name__}); pass a finite real value in seconds"
+        )
     # Native configuration uses C int/double. Normalize NumPy scalars before
     # multiplication: int8/int16 arithmetic can otherwise overflow silently.
     truncation, order = int(truncation), int(order)
     try:
         efold_seconds = float(efold_seconds)
     except OverflowError as exc:
-        raise ValueError("historical e-folding time is not representable") from exc
+        raise ValueError(
+            f"efold_seconds must be representable as float64, got {efold_seconds!r}; "
+            "pass a finite float64-representable value in seconds"
+        ) from exc
     if not math.isfinite(efold_seconds):
-        raise ValueError("historical e-folding time must be finite")
+        raise ValueError(
+            f"efold_seconds must be finite, got {efold_seconds!r}; "
+            "pass a finite real value in seconds"
+        )
     scalar = np.zeros(truncation + 1)
     historical = np.zeros_like(scalar)
     if order and efold_seconds > 0:
@@ -344,9 +365,11 @@ class LegacyTintgrDry:
             ds,
             self._geometry,
             r_gas=self._config["r_gas"],
-            hydro_message="historical AS H coefficients disagree with actual model",
+            hydro_message="historical Arakawa-Suarez H coefficients disagree with actual model",
             thickness_message="historical thickness disagrees with actual model",
-            adjoint_message="historical AS adjoint coefficients disagree with actual model",
+            adjoint_message=(
+                "historical Arakawa-Suarez adjoint coefficients disagree with actual model"
+            ),
         )
         self._tbar = _readonly(tb.copy())
         scalar, historic = historical_dry_rates(

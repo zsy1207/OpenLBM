@@ -58,16 +58,46 @@ def _config(model: object) -> dict[str, int | float | bool]:
             values[key] = float(val)
     if any(values[k] <= 0.0 for k in ("radius", "gravity", "r_gas", "cp", "p_ref")):
         raise ValueError("physical configuration must be positive")
-    if (
-        values["hdiff_order"] < 0
-        or values["vertical_scheme"] != VerticalScheme.ARAKAWA_SUAREZ
-        or values["hdiff_momentum_mode"] != HdiffMomentumMode.HISTORICAL_SHIFTED
-        or values["pi_damping"] != 0.0
-        or not getattr(model, "is_quadratic_grid", False)
-    ):
+    if values["hdiff_order"] < 0:
         raise ValueError(
-            "historical dry configuration requires AS, historical_shifted momentum, "
-            "zero pi damping, and quadratic grid"
+            f"hdiff_order must be >= 0, got {values['hdiff_order']!r}; "
+            "construct DryLBM with a nonnegative integer hdiff_order"
+        )
+    if values["vertical_scheme"] != VerticalScheme.ARAKAWA_SUAREZ:
+        actual_scheme = int(values["vertical_scheme"])
+        try:
+            scheme_desc = f"VerticalScheme.{VerticalScheme(actual_scheme).name} ({actual_scheme})"
+        except ValueError:
+            scheme_desc = repr(actual_scheme)
+        raise ValueError(
+            f"vertical_scheme must be VerticalScheme.ARAKAWA_SUAREZ, got {scheme_desc}; "
+            "construct DryLBM with vertical_scheme=VerticalScheme.ARAKAWA_SUAREZ"
+        )
+    if values["hdiff_momentum_mode"] != HdiffMomentumMode.HISTORICAL_SHIFTED:
+        actual_mode = int(values["hdiff_momentum_mode"])
+        try:
+            mode_desc = f"HdiffMomentumMode.{HdiffMomentumMode(actual_mode).name} ({actual_mode})"
+        except ValueError:
+            mode_desc = repr(actual_mode)
+        raise ValueError(
+            f"hdiff_momentum_mode must be HdiffMomentumMode.HISTORICAL_SHIFTED "
+            f"('historical_shifted'), got {mode_desc}; "
+            "construct DryLBM with hdiff_momentum_mode='historical_shifted'"
+        )
+    if values["pi_damping"] != 0.0:
+        raise ValueError(
+            f"pi_damping must be 0.0, got {values['pi_damping']!r}; "
+            "construct DryLBM with pi_damping=0.0"
+        )
+    if not getattr(model, "is_quadratic_grid", False):
+        nlat = getattr(model, "nlat", None)
+        nlon = getattr(model, "nlon", None)
+        trunc = getattr(model, "truncation", None)
+        raise ValueError(
+            f"is_quadratic_grid must be True, got False "
+            f"(truncation={trunc!r}, nlat={nlat!r}, nlon={nlon!r}); "
+            "construct DryLBM with a quadratic Gaussian grid "
+            "(2*nlat >= 3*truncation+1 and nlon >= 3*truncation+1, or omit nlat/nlon)"
         )
     return values
 
