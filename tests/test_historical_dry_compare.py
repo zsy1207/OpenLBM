@@ -2,6 +2,7 @@
 
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -386,6 +387,45 @@ def test_native_input_rejects_synthetic_defects(driver, defect):
             d["rayleigh_vor_total_per_s"] = d["rayleigh_vor_total_per_s"] * 1.1
         with pytest.raises(ValueError):
             driver.install_historical_input(model, c, d)
+
+
+@pytest.mark.parametrize("selector", [None, "auto"])
+def test_registered_default_simd_receipt(driver, monkeypatch, selector):
+    if selector is None:
+        monkeypatch.delenv("OPENLBM_SIMD", raising=False)
+    else:
+        monkeypatch.setenv("OPENLBM_SIMD", selector)
+    recorded = driver.default_simd_request()
+    core = SimpleNamespace(
+        has_avx2_analysis_panels_enabled=True, avx2_analysis_panels_enabled=lambda: False
+    )
+    model = SimpleNamespace(_core=core)
+    assert driver.default_simd_receipt(model, recorded) == {
+        "OPENLBM_SIMD": selector,
+        "avx2_analysis_panels_enabled": False,
+    }
+    # A cached/externally enabled panel is not made default by the environment.
+    core.avx2_analysis_panels_enabled = lambda: True
+    with pytest.raises(ValueError, match="opt-in native analysis panels active"):
+        driver.default_simd_receipt(model, recorded)
+    # The general loader's legacy fallback False is not an observation.
+    core.has_avx2_analysis_panels_enabled = False
+    core.avx2_analysis_panels_enabled = lambda: False
+    with pytest.raises(ValueError, match="actual native panel status query required"):
+        driver.default_simd_receipt(model, recorded)
+    if selector is None:
+        monkeypatch.setenv("OPENLBM_SIMD", "auto")
+    else:
+        monkeypatch.delenv("OPENLBM_SIMD")
+    with pytest.raises(ValueError, match="OPENLBM_SIMD changed"):
+        driver.default_simd_receipt(model, recorded)
+
+
+@pytest.mark.parametrize("setting", ["", "AUTO", "sse2", "avx2-fma-panels", "typo"])
+def test_formal_run_rejects_nondefault_simd_before_import(driver, monkeypatch, setting):
+    monkeypatch.setenv("OPENLBM_SIMD", setting)
+    with pytest.raises(ValueError, match="unset or auto"):
+        driver.default_simd_request()
 
 
 def test_actual_loaded_native_version_gate(driver):

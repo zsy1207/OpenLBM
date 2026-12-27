@@ -217,6 +217,22 @@ def project_version(checkout):
     return version
 
 
+def default_simd_request():
+    """Require the formal comparison's default dispatch policy before OpenLBM import."""
+    request = os.environ.get("OPENLBM_SIMD")
+    require(request in (None, "auto"), "formal dry comparison requires OPENLBM_SIMD unset or auto")
+    return request
+
+
+def default_simd_receipt(model, request):
+    """Read the loaded native policy marker, not just its cached process environment."""
+    require(default_simd_request() == request, "OPENLBM_SIMD changed after execution preflight")
+    core = model._core
+    require(core.has_avx2_analysis_panels_enabled, "actual native panel status query required")
+    require(not core.avx2_analysis_panels_enabled(), "opt-in native analysis panels active")
+    return {"OPENLBM_SIMD": request, "avx2_analysis_panels_enabled": False}
+
+
 def require_native_version(model, expected):
     actual = model.version
     require(
@@ -547,6 +563,8 @@ def main():
     p.add_argument("--execute", action="store_true")
     p.add_argument("--output", type=Path)
     args = p.parse_args()
+    # No native execution or selector requirement for the reference-only preflight.
+    simd_request = default_simd_request() if args.execute else None
     m = load_json(args.manifest)
     manifest_sha = digest(args.manifest)
     c = case_manifest(m)
@@ -697,14 +715,17 @@ def main():
             model._core.has_get_num_threads and model.num_threads == m["native"]["num_threads"],
             "actual native thread count differs from registered allocation",
         )
+        simd = default_simd_receipt(model, simd_request)
         actual_native_version = require_native_version(model, expected_version)
         runtime = verify_wsl_runtime(m["native"]) if args.execution_mode == "wsl" else {}
         new, forcing, stats = integrate_history(model, c, d)
+        default_simd_receipt(model, simd_request)
         require_native_version(model, expected_version)
         report.update(
             native_version=actual_native_version,
             actual_python_package_version=openlbm.__version__,
             actual_native_num_threads=model.num_threads,
+            historical_simd_runtime=simd,
             stats=stats,
             imported_openlbm_sources=loaded_package_lock(checkout, python_hashes),
         )
