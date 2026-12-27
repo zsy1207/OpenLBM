@@ -21,7 +21,10 @@ from .io import (
     _contradicts_field,
     _decode_str_attr,
     _is_si_unit,
+    _is_time_dim,
     _known_role,
+    _normalize_cf_time_for_write,
+    _resolve_selected_time_coord,
     _validate_damping_profile_metadata,
     _validate_io_field_axes,
     convert_fields_to_si,
@@ -165,6 +168,23 @@ def _read_any(path: Path):
     return read_grib(path) if is_grib_path(path) else read_netcdf(path)
 
 
+def _has_leading_time_axis(name: str, arr: np.ndarray, data: Mapping[str, Any]) -> bool:
+    """Return True if ``arr`` carries a leading time dimension in ``data``."""
+    if arr.ndim not in (3, 4):
+        return False
+    var_dims = data.get("var_dims") or {}
+    time_dims = data.get("time_dims")
+    var_time_dims = data.get("var_time_dims") or {}
+    dims = var_dims.get(name)
+    if dims is not None and len(dims) == arr.ndim:
+        if _is_time_dim(dims[0], time_dims):
+            return True
+        tinfo = var_time_dims.get(name)
+        return tinfo is not None and dims[0] == tinfo[0]
+    tinfo = var_time_dims.get(name)
+    return tinfo is not None and int(tinfo[1]) == arr.shape[0] and arr.shape[0] > 1
+
+
 def _select_sigma_fields(
     data: Mapping[str, Any], fields: Mapping[str, np.ndarray], var_attrs: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -184,12 +204,24 @@ def _select_sigma_fields(
             attrs_vertical_coord_type_derived=bool(data.get("vertical_coord_type_derived")),
         )
 
-    names_3d = [name for name, arr in fields.items() if arr.ndim == 3]
+    has_time = {name: _has_leading_time_axis(name, arr, data) for name, arr in fields.items()}
+    spatial_ndim = {name: arr.ndim - (1 if has_time[name] else 0) for name, arr in fields.items()}
+    names_3d = [name for name in fields if spatial_ndim[name] == 3]
     model_3d = [name for name in names_3d if _known_role(name, var_attrs.get(name, {}))]
     sigma = data.get("sigma")
     if model_3d:
         validate_level_types(model_3d)
-        sigma = _resolve_selected_sigma(sigma, {n: fields[n] for n in model_3d}, var_sigma)
+        selected_3d = {
+            n: (
+                fields[n][0]
+                if fields[n].shape[0] > 0
+                else np.empty(fields[n].shape[1:], dtype=fields[n].dtype)
+            )
+            if has_time[n]
+            else fields[n]
+            for n in model_3d
+        }
+        sigma = _resolve_selected_sigma(sigma, selected_3d, var_sigma)
         if sigma is None:
             raise ValueError(f"Cannot convert 3D variable(s) {model_3d}: no sigma levels found")
     if sigma is not None:
@@ -203,13 +235,14 @@ def _select_sigma_fields(
             sigma = None
 
     def fits(name: str) -> bool:
-        if fields[name].ndim != 3 or name in model_3d:
-            return fields[name].ndim >= 2
+        if spatial_ndim[name] != 3 or name in model_3d:
+            return spatial_ndim[name] >= 2
         own = np.asarray(var_sigma.get(name, sigma), dtype=np.float64)
+        vshape = fields[name].shape[1:2] if has_time[name] else fields[name].shape[:1]
         return (
             sigma is not None
             and str(level_types.get(name) or "sigma").strip().lower() == "sigma"
-            and own.shape == sigma.shape == fields[name].shape[:1]
+            and own.shape == sigma.shape == vshape
             and np.allclose(own, sigma, rtol=0.0, atol=1e-12)
         )
 
@@ -228,7 +261,7 @@ def _select_sigma_fields(
     attrs = dict(data.get("attrs") or {})
     sigma_half = data.get("sigma_half")
     damping_profiles = data.get("damping_profiles")
-    has_3d = any(arr.ndim == 3 for arr in kept.values())
+    has_3d = any(spatial_ndim[name] == 3 for name in kept)
     if data.get("vertical_coord_type_derived"):
         # Derived from all variables of the input, including those left out.
         level_type = attrs.pop("vertical_coord_type", "sigma")
@@ -277,13 +310,41 @@ def _prepare_conversion(data: Mapping[str, Any], to_grib: bool) -> dict[str, Any
     return {**data, **output, "var_attrs": var_attrs}
 
 
-def _write_any(path: Path, data, *, dropped_attrs: list[str] | None = None) -> bool:
-    _validate_io_field_axes(data, tuple(data["fields"]))
+def _write_any(
+    path: Path,
+    data,
+    *,
+    time_index: int | None = None,
+    dropped_attrs: list[str] | None = None,
+) -> bool:
+    _validate_io_field_axes(data, tuple(data["fields"]), allow_time_axis=True)
     damping_profiles = data.get("damping_profiles") or {}
     _validate_damping_profile_metadata(
         data,
         tuple(pname for pname, val in damping_profiles.items() if val is not None),
     )
+    fields: Mapping[str, np.ndarray] = data["fields"]
+    time_bearing = {name for name, arr in fields.items() if _has_leading_time_axis(name, arr, data)}
+    if time_index is not None and not time_bearing:
+        raise ValueError(
+            f"--time-index={time_index} cannot be applied to non-trajectory input "
+            "without a time dimension"
+        )
+
+    ntime: int | None = None
+    if time_bearing:
+        ntimes = {int(fields[name].shape[0]) for name in time_bearing}
+        if len(ntimes) > 1:
+            raise ValueError(
+                f"Time-varying fields have inconsistent time lengths: {sorted(ntimes)}"
+            )
+        ntime = next(iter(ntimes))
+        if time_index is not None and (time_index < -ntime or time_index >= ntime):
+            raise ValueError(
+                f"--time-index={time_index} is out of bounds for trajectory with "
+                f"{ntime} time step(s) (valid range: {-ntime} to {ntime - 1})"
+            )
+
     if is_grib_path(path):
         attrs = data.get("attrs") or {}
         flags = _check_grib_nonroundtrippable_config(
@@ -315,17 +376,77 @@ def _write_any(path: Path, data, *, dropped_attrs: list[str] | None = None) -> b
                 )
             warnings.warn(msg, UserWarning, stacklevel=2)
             warned = True
-        write_grib(path, data["fields"], sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
+        out_fields: Mapping[str, np.ndarray] = fields
+        if time_bearing and ntime is not None:
+            idx = -1 if time_index is None else time_index
+            resolved_idx = idx + ntime if idx < 0 else idx
+            raw_time, raw_time_attrs = _resolve_selected_time_coord(
+                data, time_bearing, allow_missing=True
+            )
+            time_arr, _, _ = _normalize_cf_time_for_write(raw_time, raw_time_attrs)
+            if time_index is None:
+                snap_desc = (
+                    f"final snapshot (t={float(time_arr[resolved_idx]):g}s)"
+                    if time_arr is not None and len(time_arr) == ntime
+                    else f"final snapshot (index {resolved_idx})"
+                )
+            else:
+                snap_desc = (
+                    f"snapshot {time_index} (t={float(time_arr[resolved_idx]):g}s)"
+                    if time_arr is not None and len(time_arr) == ntime
+                    else f"snapshot {time_index}"
+                )
+            warnings.warn(
+                f"GRIB2 output does not support multi-step trajectories ({ntime} time steps); "
+                f"writing only the {snap_desc}. "
+                "Use NetCDF4 output to preserve the full trajectory and time coordinate.",
+                UserWarning,
+                stacklevel=2,
+            )
+            out_fields = {
+                name: np.ascontiguousarray(arr[resolved_idx]) if name in time_bearing else arr
+                for name, arr in fields.items()
+            }
+        write_grib(path, out_fields, sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
         return warned
+    nc_time_origin: str | None = None
+    nc_calendar = "proleptic_gregorian"
+    nc_var_dims: dict[str, tuple[str, ...]] | None = None
+    if time_bearing and ntime is not None and time_index is not None:
+        resolved_idx = time_index + ntime if time_index < 0 else time_index
+        nc_fields: Mapping[str, np.ndarray] = {
+            name: np.ascontiguousarray(arr[resolved_idx]) if name in time_bearing else arr
+            for name, arr in fields.items()
+        }
+        nc_time = None
+    else:
+        nc_fields = fields
+        if time_bearing:
+            raw_time, raw_time_attrs = _resolve_selected_time_coord(data, time_bearing)
+            nc_time, nc_time_origin, nc_calendar = _normalize_cf_time_for_write(
+                raw_time, raw_time_attrs
+            )
+            nc_var_dims = {
+                name: (("time", "sigma", "lat", "lon") if arr.ndim == 4 else ("time", "lat", "lon"))
+                if name in time_bearing
+                else (("sigma", "lat", "lon") if arr.ndim == 3 else ("lat", "lon"))
+                for name, arr in nc_fields.items()
+            }
+        else:
+            nc_time = None
     write_netcdf(
         path,
-        data["fields"],
+        nc_fields,
         sigma=data["sigma"],
         sigma_half=data.get("sigma_half"),
         lat=data["lat"],
         lon=data["lon"],
+        time=nc_time,
+        time_origin=nc_time_origin,
+        calendar=nc_calendar,
         attrs=data.get("attrs"),
         var_attrs=data.get("var_attrs"),
+        var_dims=nc_var_dims,
         damping_profiles=data.get("damping_profiles"),
     )
     return False
@@ -551,7 +672,12 @@ def _run_command(args: argparse.Namespace) -> int:
             if not is_grib_path(args.input) and to_grib
             else None
         )
-        warned = _write_any(args.output, data, dropped_attrs=dropped_attrs)
+        warned = _write_any(
+            args.output,
+            data,
+            time_index=args.time_index,
+            dropped_attrs=dropped_attrs,
+        )
         if not warned and dropped_attrs:
             print(
                 f"openlbm: warning: GRIB2 format drops custom global attributes: "
@@ -789,6 +915,15 @@ def main(argv: list[str] | None = None) -> int:
     p_conv = sub.add_parser("convert", help="Convert between NetCDF4 and GRIB2")
     p_conv.add_argument("input", type=Path)
     p_conv.add_argument("output", type=Path)
+    p_conv.add_argument(
+        "--time-index",
+        type=int,
+        default=None,
+        help=(
+            "Time index to extract from a multi-step trajectory "
+            "(default: preserve all steps for NetCDF4, final snapshot for GRIB2)"
+        ),
+    )
 
     args = parser.parse_args(argv)
 
