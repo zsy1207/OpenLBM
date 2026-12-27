@@ -1779,6 +1779,50 @@ class DryLBM:
         if warn_subtruncation and (
             u_a is not None or v_a is not None or t_a is not None or ps_a is not None
         ):
+            if self._core.has_staged_basic_state_grid_checked:
+                residuals_arr = (ctypes.c_double * 4)()
+                exceeded = ctypes.c_int(0)
+                staged = ctypes.c_void_p()
+                try:
+                    self._check(
+                        self._lib.openlbm_prepare_basic_state_grid_checked(
+                            h,
+                            u_p,
+                            v_p,
+                            t_p,
+                            ps_p,
+                            1e-6,
+                            residuals_arr,
+                            ctypes.byref(exceeded),
+                            ctypes.byref(staged),
+                        )
+                    )
+                    if exceeded.value != 0:
+                        residuals: list[str] = []
+                        if u_a is not None:
+                            residuals.append(f"u={float(residuals_arr[0]):.3e}")
+                        if v_a is not None:
+                            residuals.append(f"v={float(residuals_arr[1]):.3e}")
+                        if t_a is not None:
+                            residuals.append(f"T={float(residuals_arr[2]):.3e}")
+                        if ps_a is not None:
+                            residuals.append(f"ps={float(residuals_arr[3]):.3e}")
+                        warnings.warn(
+                            f"Basic state contains significant sub-truncation power beyond T{self.truncation} "  # noqa: E501
+                            f"(relative L2 difference: {', '.join(residuals)}). "
+                            f"Pass spectral_truncate=True to set_basic_state() or call truncate_basic_state() "  # noqa: E501
+                            f"to project the basic state onto truncation T{self.truncation}.",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                        self._check(self._lib.openlbm_commit_prepared_basic_state(h, staged))
+                finally:
+                    if staged.value:
+                        self._lib.openlbm_free_prepared_basic_state(staged)
+                self.spectral_truncate = False
+                self._basic_state_revision += 1
+                return
+
             if self._core.has_set_basic_state_grid_checked:
                 residuals_arr = (ctypes.c_double * 4)()
                 exceeded = ctypes.c_int(0)
@@ -1796,7 +1840,7 @@ class DryLBM:
                     )
                 )
                 if exceeded.value != 0:
-                    residuals: list[str] = []
+                    residuals = []
                     if u_a is not None:
                         residuals.append(f"u={float(residuals_arr[0]):.3e}")
                     if v_a is not None:

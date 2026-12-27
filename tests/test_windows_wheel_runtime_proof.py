@@ -255,6 +255,7 @@ def test_fake_pe_rejected_by_real_parser_when_available(tmp_path: Path):
 EXPECTED_C_EXPORTS = frozenset(
     """openlbm_apply_operator
 openlbm_avx2_analysis_panels_enabled
+openlbm_commit_prepared_basic_state
 openlbm_compute_residual_diagnostics
 openlbm_create
 openlbm_create_v2
@@ -263,6 +264,7 @@ openlbm_default_config
 openlbm_default_config_v2
 openlbm_destroy
 openlbm_experimental_weak_ft_damping_profiles
+openlbm_free_prepared_basic_state
 openlbm_get_basic_state_grid
 openlbm_get_damping_profiles
 openlbm_get_grid
@@ -286,6 +288,7 @@ openlbm_integrate_spec_ex
 openlbm_is_grid_quadratic
 openlbm_last_error
 openlbm_memory_bytes
+openlbm_prepare_basic_state_grid_checked
 openlbm_set_basic_state_grid
 openlbm_set_basic_state_grid_checked
 openlbm_set_basic_state_grid_ex
@@ -310,7 +313,7 @@ openlbm_vordiv_to_uv""".split()
 
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 53
+    assert len(EXPECTED_C_EXPORTS) == 56
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 

@@ -19,6 +19,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -76,6 +77,14 @@ struct OpenLBMHandle {
     std::unique_ptr<openlbm::BasicState> bs;
     std::unique_ptr<openlbm::LinearOperator> op;
     bool transient_only = false;
+};
+
+struct OpenLBMPreparedBasicState {
+    const OpenLBMHandle* owner = nullptr;
+    std::unique_ptr<openlbm::BasicState> bs;
+    std::vector<double> vor_s;
+    std::vector<double> div_s;
+    bool consumed = false;
 };
 
 namespace {
@@ -512,23 +521,20 @@ SubtruncationCheckResult compute_subtruncation_residuals(const openlbm::Grid& g,
     return res;
 }
 
-void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::SpectralTransform& spec,
-                                     openlbm::BasicState& bs, bool truncate_spectral = false,
-                                     const SubtruncationCheckConfig* subtrunc_cfg = nullptr,
-                                     SubtruncationCheckResult* subtrunc_out = nullptr) {
-    if (bs.is_rest) {
-        if (!std::isfinite(bs.ps0) || bs.ps0 <= 0.0) {
-            throw std::invalid_argument(
-                "set_basic_state_rest: derived ps0 must be finite and strictly positive");
-        }
-        return;
-    }
+struct PreparedBasicStateDiagnostics {
+    std::vector<double> vor_s;
+    std::vector<double> div_s;
+    SubtruncationCheckResult subtrunc_res{};
+};
 
+PreparedBasicStateDiagnostics
+prepare_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::SpectralTransform& spec,
+                                openlbm::BasicState& bs, bool truncate_spectral,
+                                const SubtruncationCheckConfig* subtrunc_cfg = nullptr) {
     const int K = g.nlev;
     const int nlat = g.nlat;
     const int nlon = g.nlon;
     const std::size_t n2d = static_cast<std::size_t>(nlat) * nlon;
-    const std::size_t n3d = static_cast<std::size_t>(K) * n2d;
 
     // Initialize pi from grid-space surface pressure.
     // Opt-in spectral projection uses log(ps) - log(p_ref) so valid positive
@@ -559,21 +565,29 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
         }
     }
 
-    // Spectral vorticity, divergence, and pi
-    std::vector<double> vor_s(static_cast<std::size_t>(K) * g.nmodes);
-    std::vector<double> div_s(static_cast<std::size_t>(K) * g.nmodes);
-    spec.uv_to_vordiv_3d(bs.u.data(), bs.v.data(), vor_s.data(), div_s.data());
+    // Spectral vorticity and divergence
+    PreparedBasicStateDiagnostics prep;
+    prep.vor_s.resize(static_cast<std::size_t>(K) * g.nmodes);
+    prep.div_s.resize(static_cast<std::size_t>(K) * g.nmodes);
+    spec.uv_to_vordiv_3d(bs.u.data(), bs.v.data(), prep.vor_s.data(), prep.div_s.data());
 
     if (subtrunc_cfg != nullptr && !truncate_spectral) {
-        const SubtruncationCheckResult res =
-            compute_subtruncation_residuals(g, spec, bs, vor_s, div_s, *subtrunc_cfg);
-        if (subtrunc_out != nullptr) {
-            *subtrunc_out = res;
-        }
-        if (res.exceeded && subtrunc_cfg->abort_on_exceed) {
-            return;
-        }
+        prep.subtrunc_res =
+            compute_subtruncation_residuals(g, spec, bs, prep.vor_s, prep.div_s, *subtrunc_cfg);
     }
+
+    return prep;
+}
+
+void finish_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::SpectralTransform& spec,
+                                    openlbm::BasicState& bs, const std::vector<double>& vor_s,
+                                    const std::vector<double>& div_s, bool truncate_spectral) {
+    const int K = g.nlev;
+    const int nlat = g.nlat;
+    const int nlon = g.nlon;
+    const std::size_t n2d = static_cast<std::size_t>(nlat) * nlon;
+    const std::size_t n3d = static_cast<std::size_t>(K) * n2d;
+    const double log_p_ref = std::log(g.p_ref);
 
     std::vector<double> pi_s(static_cast<std::size_t>(g.nmodes));
     spec.g2s_2d(bs.pi.data(), pi_s.data());
@@ -687,6 +701,31 @@ void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::Spec
             }
         }
     }
+}
+
+void compute_basic_state_diagnostics(const openlbm::Grid& g, const openlbm::SpectralTransform& spec,
+                                     openlbm::BasicState& bs, bool truncate_spectral = false,
+                                     const SubtruncationCheckConfig* subtrunc_cfg = nullptr,
+                                     SubtruncationCheckResult* subtrunc_out = nullptr) {
+    if (bs.is_rest) {
+        if (!std::isfinite(bs.ps0) || bs.ps0 <= 0.0) {
+            throw std::invalid_argument(
+                "set_basic_state_rest: derived ps0 must be finite and strictly positive");
+        }
+        return;
+    }
+
+    auto prep = prepare_basic_state_diagnostics(g, spec, bs, truncate_spectral, subtrunc_cfg);
+    if (subtrunc_cfg != nullptr && !truncate_spectral) {
+        if (subtrunc_out != nullptr) {
+            *subtrunc_out = prep.subtrunc_res;
+        }
+        if (prep.subtrunc_res.exceeded && subtrunc_cfg->abort_on_exceed) {
+            return;
+        }
+    }
+
+    finish_basic_state_diagnostics(g, spec, bs, prep.vor_s, prep.div_s, truncate_spectral);
 }
 
 void fill_temperature_from_profile(const openlbm::Grid& g, openlbm::BasicState& bs,
@@ -1351,6 +1390,106 @@ int openlbm_set_basic_state_grid_checked(OpenLBMHandle* h, const double* u, cons
         commit_prepared_basic_state(h, std::move(candidate_bs));
         return 0;
     });
+}
+
+int openlbm_prepare_basic_state_grid_checked(OpenLBMHandle* h, const double* u, const double* v,
+                                             const double* T, const double* ps,
+                                             double warn_threshold, double* out_residuals,
+                                             int* out_exceeded,
+                                             OpenLBMPreparedBasicState** out_prepared) {
+    if (out_prepared) {
+        *out_prepared = nullptr;
+    }
+    return guard_call(h, [&]() -> int {
+        if (!out_prepared) {
+            throw std::invalid_argument(
+                "prepare_basic_state_grid_checked: out_prepared must not be NULL");
+        }
+        if (!std::isfinite(warn_threshold) || warn_threshold < 0.0) {
+            throw std::invalid_argument(
+                "prepare_basic_state_grid_checked: warn_threshold must be finite and non-negative");
+        }
+        if (out_residuals) {
+            out_residuals[0] = 0.0;
+            out_residuals[1] = 0.0;
+            out_residuals[2] = 0.0;
+            out_residuals[3] = 0.0;
+        }
+        if (out_exceeded) {
+            *out_exceeded = 0;
+        }
+
+        auto candidate_bs = build_grid_basic_state(h->grid, u, v, T, ps);
+
+        SubtruncationCheckConfig check_cfg{};
+        check_cfg.check_u = (u != nullptr);
+        check_cfg.check_v = (v != nullptr);
+        check_cfg.check_T = (T != nullptr);
+        check_cfg.check_ps = (ps != nullptr);
+        check_cfg.warn_threshold = warn_threshold;
+        check_cfg.abort_on_exceed = true;
+
+        auto prep =
+            prepare_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, false, &check_cfg);
+
+        if (out_residuals) {
+            out_residuals[0] = prep.subtrunc_res.rel_u;
+            out_residuals[1] = prep.subtrunc_res.rel_v;
+            out_residuals[2] = prep.subtrunc_res.rel_T;
+            out_residuals[3] = prep.subtrunc_res.rel_ps;
+        }
+        if (out_exceeded) {
+            *out_exceeded = prep.subtrunc_res.exceeded ? 1 : 0;
+        }
+
+        if (prep.subtrunc_res.exceeded) {
+            auto staged = std::make_unique<OpenLBMPreparedBasicState>();
+            staged->owner = h;
+            staged->bs = std::move(candidate_bs);
+            staged->vor_s = std::move(prep.vor_s);
+            staged->div_s = std::move(prep.div_s);
+            staged->consumed = false;
+            *out_prepared = staged.release();
+            return 0;
+        }
+
+        finish_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, prep.vor_s, prep.div_s,
+                                       false);
+        commit_prepared_basic_state(h, std::move(candidate_bs));
+        return 0;
+    });
+}
+
+int openlbm_commit_prepared_basic_state(OpenLBMHandle* h, OpenLBMPreparedBasicState* prepared) {
+    return guard_call(h, [&]() -> int {
+        if (!prepared) {
+            throw std::invalid_argument(
+                "commit_prepared_basic_state: prepared basic state must not be NULL");
+        }
+        if (prepared->owner != h) {
+            throw std::invalid_argument(
+                "commit_prepared_basic_state: prepared basic state belongs to a different handle");
+        }
+        if (prepared->consumed || !prepared->bs) {
+            throw std::invalid_argument(
+                "commit_prepared_basic_state: prepared basic state has already been committed or "
+                "consumed");
+        }
+
+        static_assert(std::is_nothrow_move_constructible_v<std::vector<double>>,
+                      "std::vector<double> move construction must be noexcept");
+        auto candidate_bs = std::move(prepared->bs);
+        auto vor_s = std::move(prepared->vor_s);
+        auto div_s = std::move(prepared->div_s);
+        prepared->consumed = true;
+        finish_basic_state_diagnostics(h->grid, *h->spec, *candidate_bs, vor_s, div_s, false);
+        commit_prepared_basic_state(h, std::move(candidate_bs));
+        return 0;
+    });
+}
+
+void openlbm_free_prepared_basic_state(OpenLBMPreparedBasicState* prepared) {
+    delete prepared;
 }
 
 int openlbm_set_basic_state_grid(OpenLBMHandle* h, const double* u, const double* v,
