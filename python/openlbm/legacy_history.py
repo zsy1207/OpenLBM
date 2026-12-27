@@ -14,7 +14,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from numbers import Integral, Real
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -31,6 +31,12 @@ if TYPE_CHECKING:
 
 _DAY = 86400
 _BETA = 0.05 / (1.0 - 0.05)
+_MAX_INVERSE_COND = 1e3
+_MAX_INVERSE_RESIDUAL = 1e-12
+
+_InversePlan = tuple[Literal["inv"], np.ndarray]
+_LUPlan = tuple[Literal["lu"], np.ndarray, np.ndarray]
+_StagePlan = _InversePlan | _LUPlan
 
 
 def _copy_f64(value, name, shape=None):
@@ -80,6 +86,15 @@ def _factorize_lu(a):
     return lu, p, piv
 
 
+def _triangular_solve_inplace(lu, x):
+    n = len(x)
+    for row in range(1, n):
+        x[row] -= lu[row, :row] @ x[:row]
+    x[n - 1] /= lu[n - 1, n - 1]
+    for row in range(n - 2, -1, -1):
+        x[row] = (x[row] - lu[row, row + 1 :] @ x[row + 1 :]) / lu[row, row]
+
+
 class _ModeLU:
     """Reusable small dense partial-pivoting factor, not an inverse."""
 
@@ -110,15 +125,6 @@ class _ModeLU:
         )
         return int(self._lu.nbytes + index_bytes)
 
-    def _triangular_solve_inplace(self, x):
-        lu = self._lu
-        n = len(x)
-        for row in range(1, n):
-            x[row] -= lu[row, :row] @ x[:row]
-        x[n - 1] /= lu[n - 1, n - 1]
-        for row in range(n - 2, -1, -1):
-            x[row] = (x[row] - lu[row, row + 1 :] @ x[row + 1 :]) / lu[row, row]
-
     def solve(self, rhs, *, check_finite: bool = True):
         if _scipy_dgetrs is not None and self._piv is not None:
             x, info = _scipy_dgetrs(self._lu, self._piv, rhs, overwrite_b=0)
@@ -136,9 +142,9 @@ class _ModeLU:
             x = np.array(rhs[perm], dtype=np.float64, order="C", copy=True)
             if check_finite:
                 with np.errstate(over="raise", invalid="raise", divide="raise"):
-                    self._triangular_solve_inplace(x)
+                    _triangular_solve_inplace(self._lu, x)
             else:
-                self._triangular_solve_inplace(x)
+                _triangular_solve_inplace(self._lu, x)
         if check_finite and not np.isfinite(x).all():
             raise FloatingPointError("nonfinite historical midpoint solution")
         return x
@@ -209,9 +215,11 @@ class LegacyTwoLevelTime:
     t=0 and the terminal sample. The caller retains states and supplies the
     continuous tendency at each current state. No configured native basic
     state or model default is modified; native scalar transforms may reuse
-    their own scratch. Three small degree-batched LU plans are cached with an explicit
-    retained-factor byte gate. This Python reference-style implementation
-    is not a claim of an optimized native historical integrator.
+    their own scratch. Three small degree-batched midpoint plans (precomputed
+    inverses for well-conditioned stages, falling back to partial-pivoting LU
+    otherwise) are cached with an explicit retained-factor byte gate.
+    This Python reference-style implementation is not a claim of an optimized
+    native historical integrator.
     """
 
     def __init__(
@@ -310,38 +318,92 @@ class LegacyTwoLevelTime:
             self.delta / 2.0,
             float(self.delta),
         )
-        # A matrix and its permutation per degree/stage; count actual
-        # float64/int64 elements. The temporary setup product is O(K²).
+        # Count actual retained bytes across the three stage plans:
+        # (T + 1) * K * K * 8 for an inverse stage, or (T + 1) * (K * K + K) * 8
+        # when a stage falls back to partial-pivoting LU + permutations.
         if (
             isinstance(max_factor_bytes, (bool, np.bool_))
             or not isinstance(max_factor_bytes, Integral)
             or max_factor_bytes < 0
         ):
             raise ValueError("max_factor_bytes must be a nonnegative integer")
-        estimate = len(self._stages) * (self.truncation + 1) * (k * k + k) * 8
-        if estimate > max_factor_bytes:
+        inv_stage_bytes = (self.truncation + 1) * k * k * 8
+        min_bytes = len(self._stages) * inv_stage_bytes
+        if min_bytes > max_factor_bytes:
             raise ValueError(
-                f"historical midpoint factors require {estimate} bytes; cap is {max_factor_bytes}"
+                f"historical midpoint factors require {min_bytes} bytes; cap is {max_factor_bytes}"
             )
-        self._factor_bytes: int = estimate
         hm = self._h @ self._m
-        self._factors = {}
+        eye = np.eye(k, dtype=np.float64)
+        self._plans: dict[float, _StagePlan] = {}
+        retained_bytes = 0
         with np.errstate(over="raise", invalid="raise", divide="raise"):
-            for dt in self._stages:
-                # Same retained LU/permutation bytes as the per-degree factors;
-                # place them contiguously for bounded packed-mode gathers.
-                factors = np.empty((self.truncation + 1, k, k))
+            for stage_idx, dt in enumerate(self._stages):
+                # Factorize each degree block via partial-pivoting LU during
+                # setup. Retain a contiguous inverse array only when every
+                # degree in the stage is well-conditioned and accurately
+                # inverted; otherwise retain the LU factors and permutations.
+                factors = np.empty((self.truncation + 1, k, k), dtype=np.float64)
                 permutations = np.empty((self.truncation + 1, k), dtype=np.int64)
+                inverses = np.empty((self.truncation + 1, k, k), dtype=np.float64)
+                use_inverse = True
                 for j in range(self.truncation + 1):
                     b = 1 + 2 * dt * self._rd[:, j]
                     c = 1 + 2 * dt * self._rt[:, j]
                     a = np.diag(b * c) - (dt * self._lap[j]) * dt * (
                         hm + np.outer(c * self._g, self._s)
                     )
-                    lu, perm, _ = _factorize_lu(a)
+                    lu, perm, piv = _factorize_lu(a)
                     factors[j] = lu
                     permutations[j] = perm
-                self._factors[dt] = (_readonly(factors), _readonly(permutations))
+                    if use_inverse:
+                        try:
+                            if _scipy_dgetrs is not None:
+                                inv_j, info = _scipy_dgetrs(
+                                    np.asfortranarray(lu), piv, eye, overwrite_b=0
+                                )
+                                if info != 0:
+                                    raise FloatingPointError(
+                                        f"historical midpoint solve failed (info={info})"
+                                    )
+                            else:
+                                inv_j = np.array(eye[perm], dtype=np.float64, order="C", copy=True)
+                                _triangular_solve_inplace(lu, inv_j)
+                            if not np.isfinite(inv_j).all():
+                                raise FloatingPointError("nonfinite historical midpoint solution")
+                            cond_inf = float(np.linalg.norm(a, np.inf)) * float(
+                                np.linalg.norm(inv_j, np.inf)
+                            )
+                            if (
+                                not math.isfinite(cond_inf)
+                                or cond_inf > _MAX_INVERSE_COND
+                                or float(np.linalg.norm(a @ inv_j - eye, np.inf))
+                                > _MAX_INVERSE_RESIDUAL
+                                or float(np.linalg.norm(inv_j @ a - eye, np.inf))
+                                > _MAX_INVERSE_RESIDUAL
+                            ):
+                                use_inverse = False
+                            else:
+                                inverses[j] = inv_j
+                        except FloatingPointError:
+                            use_inverse = False
+                plan: _StagePlan
+                if use_inverse:
+                    plan = ("inv", _readonly(inverses))
+                    stage_bytes = inverses.nbytes
+                else:
+                    plan = ("lu", _readonly(factors), _readonly(permutations))
+                    stage_bytes = factors.nbytes + permutations.nbytes
+                remaining_min = (len(self._stages) - 1 - stage_idx) * inv_stage_bytes
+                needed = retained_bytes + stage_bytes + remaining_min
+                if needed > max_factor_bytes:
+                    raise ValueError(
+                        f"historical midpoint factors require {needed} bytes; "
+                        f"cap is {max_factor_bytes}"
+                    )
+                self._plans[dt] = plan
+                retained_bytes += stage_bytes
+        self._factor_bytes: int = retained_bytes
 
     @property
     def truncation(self) -> int:
@@ -365,7 +427,7 @@ class LegacyTwoLevelTime:
 
     @property
     def factor_bytes(self) -> int:
-        """Bytes in the retained dense per-degree LU and permutations."""
+        """Bytes in the retained dense per-degree midpoint plans."""
         return self._factor_bytes
 
     @classmethod
@@ -458,14 +520,20 @@ class LegacyTwoLevelTime:
         now = current.reshape(old.shape)
         physical = tendency.reshape(old.shape)
         out = np.empty_like(old)
-        factors, permutations = self._factors[dt]
-        # Bound temporary column matrices by a moderate packed-mode chunk, at
-        # least one of the original degree-group widths. Contiguous slices
-        # avoid packed-state copies. No K*K*nmodes factor expansion.
-        width = min(
-            self.nmodes,
-            max(2 * self.truncation + 1, min(512, 2 * 1024 * 1024 // (8 * k * 24))),
-        )
+        plan = self._plans[dt]
+        # Bound temporary chunk scratch to ~2 MiB. Gathering K x K degree
+        # inverse blocks scales as width * K^2 (for K > 1), whereas scalar K=1
+        # and LU row solves scale as width * K.
+        if plan[0] == "inv" and k > 1:
+            width = min(
+                self.nmodes,
+                max(1, min(512, 2 * 1024 * 1024 // (8 * (k * k + 24 * k)))),
+            )
+        else:
+            width = min(
+                self.nmodes,
+                max(2 * self.truncation + 1, min(512, 2 * 1024 * 1024 // (8 * k * 24))),
+            )
         for first in range(0, self.nmodes, width):
             m = slice(first, min(first + width, self.nmodes))
             degree = self._degree[m]
@@ -481,21 +549,28 @@ class LegacyTwoLevelTime:
             rhs = c * ((1 + dt * rd) * D + dt * fd) - dt * lap * (
                 self._h @ ((1 + dt * rt) * T + dt * ft) + c * self._g[:, None] * (pi + dt * fp)
             )
-            # Each real packed mode uses the factor for its degree. The
-            # triangular row recurrence is unchanged; gather just one row of
-            # coefficients for a column chunk at a time, not all K*K*modes.
-            # BLAS/einsum contraction order may differ at floating roundoff.
-            center = rhs[permutations[degree].T, np.arange(degree.size)]
-            for row in range(1, k):
-                center[row] -= np.einsum("mr,rm->m", factors[degree, row, :row], center[:row])
-            # The last triangular row has no upper terms (including K=1).
-            # Divide directly instead of invoking an empty einsum reduction.
-            center[k - 1] /= factors[degree, k - 1, k - 1]
-            for row in range(k - 2, -1, -1):
-                center[row] = (
-                    center[row]
-                    - np.einsum("mr,rm->m", factors[degree, row, row + 1 :], center[row + 1 :])
-                ) / factors[degree, row, row]
+            if plan[0] == "inv":
+                invs = plan[1]
+                # Each real packed mode uses the precomputed inverse for its
+                # degree. Keep optimize=False (NumPy default) so small K x K
+                # batches stay in NumPy's single-threaded C loop.
+                if k == 1:
+                    center = (invs[degree, 0, 0] * rhs[0])[None, :]
+                else:
+                    center = np.einsum("mij,jm->im", invs[degree], rhs)
+            else:
+                factors, permutations = plan[1], plan[2]
+                # Stable partial-pivoting triangular solve fallback for
+                # ill-conditioned stages; gathers one row per chunk at a time.
+                center = rhs[permutations[degree].T, np.arange(degree.size)]
+                for row in range(1, k):
+                    center[row] -= np.einsum("mr,rm->m", factors[degree, row, :row], center[:row])
+                center[k - 1] /= factors[degree, k - 1, k - 1]
+                for row in range(k - 2, -1, -1):
+                    center[row] = (
+                        center[row]
+                        - np.einsum("mr,rm->m", factors[degree, row, row + 1 :], center[row + 1 :])
+                    ) / factors[degree, row, row]
             out[:k, m] = (z + 2 * dt * fz) / (1 + 2 * dt * rv)
             out[k : 2 * k, m] = 2 * center - D
             out[2 * k : 3 * k, m] = (T + 2 * dt * (ft - self._m @ center)) / c
