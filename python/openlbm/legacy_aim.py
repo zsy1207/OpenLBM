@@ -207,7 +207,7 @@ class LegacyAIMDry:
             self._m0_mean_weights = _readonly(weights)
         else:
             self._m0_mean_weights = None
-        self._factor_bytes = len(self._groups) * (self._K**2 + self._K) * 8
+        self._factor_bytes = len(self._groups) * _ModeLU.estimated_bytes(self._K)
         if self._factor_bytes > max_factor_bytes:
             raise ValueError("historical AIM factors exceed requested memory budget")
         HM = H @ M
@@ -384,7 +384,7 @@ class LegacyAIMDry:
             C = 1.0 + 2.0 * dt * self._rt_spec
             rhs = C * ((1.0 + dt * self._rd_spec) * D + dt * fd) - dt * self._spectral_lap * (
                 self._H @ ((1.0 + dt * self._rt_spec) * T + dt * ft)
-                + C * self._g[:, None] * (pi + 2.0 * dt * fp)
+                + C * self._g[:, None] * (pi + dt * fp)
             )
             center = np.empty_like(D)
             for n, ix in enumerate(self._groups):

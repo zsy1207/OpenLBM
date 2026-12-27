@@ -467,6 +467,9 @@ def test_packed_midpoint_does_not_contract_empty_triangular_tail(t, k, monkeypat
 def test_mode_lu_solve_scipy_and_numpy_fallback(k, monkeypatch):
     import openlbm.legacy_history as lh
 
+    def retained_array_bytes(obj):
+        return sum(v.nbytes for v in vars(obj).values() if isinstance(v, np.ndarray))
+
     rng = np.random.default_rng(100 + k)
     mat = rng.normal(size=(k, k)) + np.eye(k) * 4.0
     rhs_1d = rng.normal(size=(k,))
@@ -475,6 +478,8 @@ def test_mode_lu_solve_scipy_and_numpy_fallback(k, monkeypatch):
     expected_2d = np.linalg.solve(mat, rhs_2d)
 
     factor_default = lh._ModeLU(mat)
+    assert factor_default.nbytes == lh._ModeLU.estimated_bytes(k)
+    assert retained_array_bytes(factor_default) == factor_default.nbytes
     for rhs, expected in ((rhs_1d, expected_1d), (rhs_2d, expected_2d)):
         rhs_copy = rhs.copy()
         got = factor_default.solve(rhs)
@@ -483,10 +488,22 @@ def test_mode_lu_solve_scipy_and_numpy_fallback(k, monkeypatch):
 
     with monkeypatch.context() as ctx:
         ctx.setattr(lh, "_scipy_dgetrs", None)
+
+        def forbid_linalg_solve(*args, **kwargs):
+            raise AssertionError("no-SciPy _ModeLU.solve must reuse LU factors without refactoring")
+
+        ctx.setattr(np.linalg, "solve", forbid_linalg_solve)
+        factor_numpy = lh._ModeLU(mat)
+        assert factor_numpy.nbytes == lh._ModeLU.estimated_bytes(k) == (k * k + k) * 8
+        assert retained_array_bytes(factor_numpy) == factor_numpy.nbytes
         # Exercise both a factor created without SciPy and one created before disabling SciPy.
-        for factor in (lh._ModeLU(mat), factor_default):
+        for factor in (factor_numpy, factor_default):
             for rhs, expected in ((rhs_1d, expected_1d), (rhs_2d, expected_2d)):
+                rhs_copy = rhs.copy()
                 got = factor.solve(rhs)
+                np.testing.assert_array_equal(rhs, rhs_copy)
                 np.testing.assert_allclose(got, expected, rtol=1e-13, atol=1e-13)
+        with pytest.raises(FloatingPointError):
+            factor_numpy.solve(np.full_like(rhs_2d, np.inf))
         with pytest.raises(FloatingPointError):
             factor_default.solve(np.full_like(rhs_2d, np.inf))

@@ -57,51 +57,88 @@ def _readonly(a):
     return a
 
 
+def _factorize_lu(a):
+    if a.ndim != 2 or a.shape[0] != a.shape[1] or not np.isfinite(a).all():
+        raise ValueError("historical midpoint matrix must be finite and square")
+    lu = a.copy(order="C")
+    p = np.arange(len(lu), dtype=np.int64)
+    piv = np.empty(len(lu), dtype=np.int32)
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        for col in range(len(lu)):
+            row = col + int(np.argmax(np.abs(lu[col:, col])))
+            if lu[row, col] == 0.0:
+                raise ValueError("historical midpoint block is singular")
+            piv[col] = row
+            if row != col:
+                lu[[col, row]] = lu[[row, col]]
+                p[[col, row]] = p[[row, col]]
+            if col + 1 < len(lu):
+                lu[col + 1 :, col] /= lu[col, col]
+                lu[col + 1 :, col + 1 :] -= np.outer(lu[col + 1 :, col], lu[col, col + 1 :])
+    if not np.isfinite(lu).all():
+        raise ValueError("historical midpoint factor is not finite")
+    return lu, p, piv
+
+
 class _ModeLU:
     """Reusable small dense partial-pivoting factor, not an inverse."""
 
+    @staticmethod
+    def estimated_bytes(k: int) -> int:
+        """Retained factor and pivot/permutation bytes for the active backend."""
+        index_itemsize = 4 if _scipy_dgetrs is not None else 8
+        return k * k * 8 + k * index_itemsize
+
     def __init__(self, a):
-        if a.ndim != 2 or a.shape[0] != a.shape[1] or not np.isfinite(a).all():
-            raise ValueError("historical midpoint matrix must be finite and square")
-        lu = a.copy(order="C")
-        p = np.arange(len(lu), dtype=np.int64)
-        piv = np.empty(len(lu), dtype=np.int32)
-        with np.errstate(over="raise", invalid="raise", divide="raise"):
-            for col in range(len(lu)):
-                row = col + int(np.argmax(np.abs(lu[col:, col])))
-                if lu[row, col] == 0.0:
-                    raise ValueError("historical midpoint block is singular")
-                piv[col] = row
-                if row != col:
-                    lu[[col, row]] = lu[[row, col]]
-                    p[[col, row]] = p[[row, col]]
-                if col + 1 < len(lu):
-                    lu[col + 1 :, col] /= lu[col, col]
-                    lu[col + 1 :, col + 1 :] -= np.outer(lu[col + 1 :, col], lu[col, col + 1 :])
-        if not np.isfinite(lu).all():
-            raise ValueError("historical midpoint factor is not finite")
-        # Fortran order avoids per-call transposition copies in LAPACK dgetrs.
-        self._lu = _readonly(np.asfortranarray(lu))
-        self._permutation = _readonly(p)
-        self._piv = _readonly(piv)
-        self._a = None if _scipy_dgetrs is not None else _readonly(a.copy(order="C"))
+        lu, p, piv = _factorize_lu(a)
+        if _scipy_dgetrs is not None:
+            # Fortran order avoids per-call transposition copies in LAPACK dgetrs.
+            self._lu = _readonly(np.asfortranarray(lu))
+            self._piv: np.ndarray | None = _readonly(piv)
+            self._permutation: np.ndarray | None = None
+        else:
+            self._lu = _readonly(lu)
+            self._piv = None
+            self._permutation = _readonly(p)
+
+    @property
+    def nbytes(self) -> int:
+        index_bytes = (
+            self._piv.nbytes
+            if self._piv is not None
+            else (self._permutation.nbytes if self._permutation is not None else 0)
+        )
+        return int(self._lu.nbytes + index_bytes)
+
+    def _triangular_solve_inplace(self, x):
+        lu = self._lu
+        n = len(x)
+        for row in range(1, n):
+            x[row] -= lu[row, :row] @ x[:row]
+        x[n - 1] /= lu[n - 1, n - 1]
+        for row in range(n - 2, -1, -1):
+            x[row] = (x[row] - lu[row, row + 1 :] @ x[row + 1 :]) / lu[row, row]
 
     def solve(self, rhs, *, check_finite: bool = True):
-        if _scipy_dgetrs is not None:
+        if _scipy_dgetrs is not None and self._piv is not None:
             x, info = _scipy_dgetrs(self._lu, self._piv, rhs, overwrite_b=0)
             if info != 0:
                 raise FloatingPointError(f"historical midpoint solve failed (info={info})")
         else:
-            if self._a is None:
-                # Reconstruct A = P^T L U if SciPy was disabled after __init__.
-                n = len(self._lu)
-                lower = np.tril(self._lu, k=-1) + np.eye(n, dtype=np.float64)
-                upper = np.triu(self._lu)
-                mat = np.empty((n, n), dtype=np.float64)
-                mat[self._permutation] = lower @ upper
-                self._a = _readonly(mat)
-            with np.errstate(over="raise", invalid="raise", divide="raise"):
-                x = np.linalg.solve(self._a, rhs)
+            perm = self._permutation
+            if perm is None:
+                if self._piv is None:
+                    raise RuntimeError("missing pivot indices")
+                perm = np.arange(len(self._lu), dtype=np.int64)
+                for col, row in enumerate(self._piv):
+                    if row != col:
+                        perm[col], perm[row] = perm[row], perm[col]
+            x = np.array(rhs[perm], dtype=np.float64, order="C", copy=True)
+            if check_finite:
+                with np.errstate(over="raise", invalid="raise", divide="raise"):
+                    self._triangular_solve_inplace(x)
+            else:
+                self._triangular_solve_inplace(x)
         if check_finite and not np.isfinite(x).all():
             raise FloatingPointError("nonfinite historical midpoint solution")
         return x
@@ -301,9 +338,9 @@ class LegacyTwoLevelTime:
                     a = np.diag(b * c) - (dt * self._lap[j]) * dt * (
                         hm + np.outer(c * self._g, self._s)
                     )
-                    factor = _ModeLU(a)
-                    factors[j] = factor._lu
-                    permutations[j] = factor._permutation
+                    lu, perm, _ = _factorize_lu(a)
+                    factors[j] = lu
+                    permutations[j] = perm
                 self._factors[dt] = (_readonly(factors), _readonly(permutations))
 
     @property

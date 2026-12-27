@@ -4,7 +4,9 @@ import numpy as np
 import pytest
 from openlbm import DryLBM
 from openlbm.legacy_aim import LegacyAIMDry
-from openlbm.legacy_tintgr import historical_dry_gravity_split
+from openlbm.legacy_history import LegacyTwoLevelTime
+from openlbm.legacy_time import LegacyVerticalDiffusion
+from openlbm.legacy_tintgr import historical_dry_gravity_split, historical_dry_rates
 
 
 def _model(
@@ -636,3 +638,267 @@ def test_continuous_same_order_mean_weights_and_zero_wind_ke_skip(monkeypatch, r
                 rtol=1e-13,
                 atol=1e-15,
             )
+
+
+@pytest.mark.parametrize("disable_scipy", [False, True])
+def test_aim_factor_budget_matches_retained_bytes_per_backend(monkeypatch, disable_scipy):
+    import openlbm.legacy_history as lh
+
+    def retained_factor_bytes(aim):
+        return sum(
+            v.nbytes
+            for factor in aim._factors
+            for v in vars(factor).values()
+            if isinstance(v, np.ndarray)
+        )
+
+    with monkeypatch.context() as ctx:
+        if disable_scipy:
+            ctx.setattr(lh, "_scipy_dgetrs", None)
+        with _model() as model:
+            expected = (model.truncation + 1) * lh._ModeLU.estimated_bytes(model.nlev)
+            if disable_scipy:
+                assert expected == 384
+            elif lh._scipy_dgetrs is not None:
+                assert expected == 336
+
+            with pytest.raises(ValueError, match="memory budget"):
+                _aim(model, max_factor_bytes=expected - 1)
+
+            exact = _aim(model, max_factor_bytes=expected)
+            assert exact.factor_bytes == expected
+            assert sum(f.nbytes for f in exact._factors) == expected
+            assert retained_factor_bytes(exact) == expected
+
+            within_384 = _aim(model, max_factor_bytes=384)
+            assert within_384.factor_bytes == expected <= 384
+            assert retained_factor_bytes(within_384) == expected <= 384
+
+
+def _coupled_midpoint_stage_oracle(model, current, previous, dt, *, diffusion=None):
+    """Independent full coupled (D_mid, T_mid, pi_mid) midpoint oracle for _stage."""
+    cfg = model.get_physical_config()
+    K = model.nlev
+    nm = model.nmodes
+    shape = (3 * K + 1, nm)
+    cur = current.reshape(shape)
+    prev = previous.reshape(shape)
+    total = model.apply_operator(current.ravel()).reshape(shape)
+    H, M, g, s, _ = historical_dry_gravity_split(
+        model.sigma,
+        model.sigma_half,
+        model.get_basic_state()["T"],
+        r_gas=cfg["r_gas"],
+        cp=cfg["cp"],
+    )
+    scalar, wind = historical_dry_rates(
+        model.truncation, cfg["hdiff_order"], cfg["hdiff_efold_sec"]
+    )
+    drag = model.get_damping_profiles()
+    rv_all = drag["rayleigh_vor"][:, None] + wind
+    rd_all = drag["rayleigh_div"][:, None] + wind
+    rt_all = drag["newtonian_T"][:, None] + scalar
+    degrees = [
+        n
+        for m in range(model.truncation + 1)
+        for n in range(m, model.truncation + 1)
+        for _ in range(1 if m == 0 else 2)
+    ]
+    pre = np.zeros(shape)
+    fp_all = np.zeros(nm)
+    for j, n in enumerate(degrees):
+        rv, rd, rt = rv_all[:, n], rd_all[:, n], rt_all[:, n]
+        lap = -n * (n + 1) / cfg["radius"] ** 2
+        z, D, T, pi = prev[:K, j], prev[K : 2 * K, j], prev[2 * K : 3 * K, j], prev[-1, j]
+        az, ad, at, ap = cur[:K, j], cur[K : 2 * K, j], cur[2 * K : 3 * K, j], cur[-1, j]
+        fz = total[:K, j] + rv * az
+        fd = total[K : 2 * K, j] + rd * ad + lap * (H @ at + g * ap)
+        ft = total[2 * K : 3 * K, j] + rt * at + M @ ad
+        fp = total[-1, j] + s @ ad
+        fp_all[j] = fp
+        C = 1.0 + 2.0 * dt * rt
+        weighted_H = H * C[None, :] / C[:, None]
+        block = np.block(
+            [
+                [np.diag(1.0 + 2.0 * dt * rd), dt * lap * weighted_H, dt * lap * g[:, None]],
+                [dt * M, np.diag(C), np.zeros((K, 1))],
+                [dt * s[None, :], np.zeros((1, K)), np.ones((1, 1))],
+            ]
+        )
+        rhs = np.r_[(1.0 + dt * rd) * D + dt * fd, (1.0 + dt * rt) * T + dt * ft, pi + dt * fp]
+        vscale = np.r_[np.full(K, 1e-6), np.ones(K), 1e-3]
+        mid = np.linalg.solve(block * vscale[None, :] / vscale[:, None], rhs / vscale) * vscale
+        pre[:K, j] = (z + 2.0 * dt * fz) / (1.0 + 2.0 * dt * rv)
+        pre[K : 2 * K, j] = 2.0 * mid[:K] - D
+        pre[2 * K : 3 * K, j] = 2.0 * mid[K : 2 * K] - T
+        pre[-1, j] = 2.0 * mid[-1] - pi
+    post = diffusion.apply(pre.ravel()).reshape(shape) if diffusion is not None else pre.copy()
+    tendency = (pre - prev) / (2.0 * dt) + (post - pre) / dt
+    return tendency, post, fp_all
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_stage_and_apply_operator_match_coupled_midpoint_oracle(reverse):
+    with _model(reverse=reverse) as model:
+        x, scale = _state(model, np.random.default_rng(2026))
+        shape = (3 * model.nlev + 1, model.nmodes)
+        dt = 2400.0
+        for use_vdiff in (False, True):
+            vdiff_kwargs = (
+                {"vor_tau_days": 1000.0, "div_tau_days": 1000.0, "temperature_tau_days": 1000.0}
+                if use_vdiff
+                else {}
+            )
+            aim = LegacyAIMDry(
+                model,
+                delta=dt,
+                classic_omit_cross_ke=False,
+                subtract_arithmetic_temperature_mean=False,
+                **vdiff_kwargs,
+            )
+            diffusion = (
+                LegacyVerticalDiffusion.from_model(model, delta=dt, **vdiff_kwargs)
+                if use_vdiff
+                else None
+            )
+            # nstp=1 path (current == previous)
+            ref_tend1, ref_post1, fp1 = _coupled_midpoint_stage_oracle(
+                model, x, x, dt, diffusion=diffusion
+            )
+            assert np.linalg.norm(fp1[1:]) > 1e-12
+            got_tend1, got_post1 = aim._stage(x.reshape(shape), x.reshape(shape))
+            np.testing.assert_allclose(
+                got_tend1.ravel() / scale, ref_tend1.ravel() / scale, rtol=1e-12, atol=1e-15
+            )
+            np.testing.assert_allclose(
+                got_post1.ravel() / scale, ref_post1.ravel() / scale, rtol=1e-12, atol=1e-15
+            )
+            ref_op = ref_tend1.copy()
+            ref_op[:, 0] = 0.0
+            np.testing.assert_allclose(
+                aim.apply_operator(x) / scale, ref_op.ravel() / scale, rtol=1e-12, atol=1e-15
+            )
+            # nstp=2 path (current != previous)
+            ref_tend2, ref_post2, fp2 = _coupled_midpoint_stage_oracle(
+                model, got_post1, x, dt, diffusion=diffusion
+            )
+            assert np.linalg.norm(fp2[1:]) > 1e-12
+            got_tend2, got_post2 = aim._stage(got_post1, x.reshape(shape))
+            np.testing.assert_allclose(
+                got_tend2.ravel() / scale, ref_tend2.ravel() / scale, rtol=1e-12, atol=1e-15
+            )
+            np.testing.assert_allclose(
+                got_post2.ravel() / scale, ref_post2.ravel() / scale, rtol=1e-12, atol=1e-15
+            )
+        # Resting basic state has zero explicit pressure tendency (fp == 0)
+        model.set_basic_state_rest()
+        aim_rest = LegacyAIMDry(
+            model,
+            delta=dt,
+            classic_omit_cross_ke=False,
+            subtract_arithmetic_temperature_mean=False,
+        )
+        ref_rest, _, fp_rest = _coupled_midpoint_stage_oracle(model, x, x, dt)
+        assert np.max(np.abs(fp_rest)) < 1e-15
+        ref_rest[:, 0] = 0.0
+        np.testing.assert_allclose(
+            aim_rest.apply_operator(x) / scale, ref_rest.ravel() / scale, rtol=1e-12, atol=1e-15
+        )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_apply_operator_matches_legacy_two_level_time_without_overrides(reverse):
+    with _model(reverse=reverse) as model:
+        dt = 2400
+        x, scale = _state(model, np.random.default_rng(3141))
+        aim = LegacyAIMDry(
+            model,
+            delta=dt,
+            classic_omit_cross_ke=False,
+            subtract_arithmetic_temperature_mean=False,
+        )
+        cfg = model.get_physical_config()
+        basic = model.get_basic_state()
+        H, M, g, s, _ = historical_dry_gravity_split(
+            model.sigma,
+            model.sigma_half,
+            basic["T"],
+            r_gas=cfg["r_gas"],
+            cp=cfg["cp"],
+        )
+        scalar, wind = historical_dry_rates(
+            model.truncation, cfg["hdiff_order"], cfg["hdiff_efold_sec"]
+        )
+        drag = model.get_damping_profiles()
+        stepper = LegacyTwoLevelTime(
+            truncation=model.truncation,
+            delta=dt,
+            radius=cfg["radius"],
+            hydro=H,
+            temperature_divergence=M,
+            pressure_geopotential=g,
+            sigma_thickness=s,
+            rayleigh_vor=drag["rayleigh_vor"][:, None] + wind,
+            rayleigh_div=drag["rayleigh_div"][:, None] + wind,
+            newtonian_T=drag["newtonian_T"][:, None] + scalar,
+            basic_pressure_pa=basic["ps"],
+            synthesize_log_pressure=model.spec_to_grid_2d,
+            analyze_log_pressure=model.grid_to_spec_2d,
+        )
+        continuous = model.apply_operator(x)
+        next_state = stepper._advance_mode_groups(x, x, continuous, dt)
+        expected = aim.project((next_state - x) / (2.0 * dt))
+        actual = aim.apply_operator(x)
+        np.testing.assert_allclose(actual / scale, expected / scale, rtol=1e-13, atol=1e-15)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_zero_damping_steady_state_satisfies_aim_fixed_point(reverse):
+    sigma = np.array([0.86, 0.51, 0.14])
+    half = np.array([1.0, 0.70, 0.30, 0.0])
+    if reverse:
+        sigma, half = sigma[::-1], half[::-1]
+    with DryLBM(
+        truncation=3,
+        nlev=3,
+        sigma=sigma,
+        sigma_half=half,
+        num_threads=1,
+        vertical_scheme="ARAKAWA_SUAREZ",
+        hdiff_order=0,
+        hdiff_efold_sec=0.0,
+        hdiff_momentum_mode="historical_shifted",
+        rayleigh_vor=np.zeros(3),
+        rayleigh_div=np.zeros(3),
+        newtonian_T=np.zeros(3),
+        pi_damping=0.0,
+        transient_only=True,
+    ) as model:
+        lat, lon = np.meshgrid(np.deg2rad(model.lat), np.deg2rad(model.lon), indexing="ij")
+        temp = (
+            220.0
+            + 50.0 * model.sigma[:, None, None]
+            + np.broadcast_to(3.0 * np.sin(lat), (3, model.nlat, model.nlon))
+            + 8.0 * np.cos(lat) * np.cos(lon)
+        )
+        u = np.broadcast_to(
+            (4.0 + model.sigma[:, None, None]) * np.cos(lat), temp.shape
+        ).copy() + 0.4 * np.cos(lat) * np.cos(lon)
+        v = np.broadcast_to(0.3 * np.cos(lat) * np.sin(lon), temp.shape).copy()
+        ps = 100000.0 + 500.0 * np.cos(lat) * np.cos(lon)
+        model.set_basic_state(u=u, v=v, T=temp, ps=ps, warn_subtruncation=False)
+        aim = LegacyAIMDry(
+            model,
+            delta=2400.0,
+            classic_omit_cross_ke=False,
+            subtract_arithmetic_temperature_mean=False,
+            experimental_pressure_forcing=True,
+        )
+        x, scale = _state(model, np.random.default_rng(2718))
+        # Exact continuous steady-state forcing for projected state x: P(L(x) + f) = 0
+        f = -aim.project(model.apply_operator(x))
+        shape = (3 * model.nlev + 1, model.nmodes)
+        fp = (aim._continuous(x.reshape(shape)) - aim._fast(x.reshape(shape)))[-1, 1:]
+        assert np.linalg.norm(fp) > 1e-12
+        residual = aim.apply_operator(x) + aim.modify_forcing(f)
+        np.testing.assert_allclose(residual / scale, np.zeros_like(residual), rtol=0.0, atol=1e-14)
