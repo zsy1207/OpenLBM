@@ -674,3 +674,77 @@ def test_run_with_sccache_wrapper_behavior(tmp_path):
         check=False,
     )
     assert missing_ver.returncode != 0
+
+
+MAX_WORKFLOW_JOB_TIMEOUT_MINUTES = 30
+
+
+def _validate_workflow_job_timeouts(
+    doc: object,
+    workflow_name: str,
+    *,
+    max_timeout_minutes: int = MAX_WORKFLOW_JOB_TIMEOUT_MINUTES,
+) -> None:
+    assert isinstance(doc, dict), f"{workflow_name} must parse to a YAML mapping"
+    jobs = doc.get("jobs")
+    assert isinstance(jobs, dict) and jobs, f"{workflow_name} must define at least one job"
+    for job_name, job in jobs.items():
+        assert isinstance(job, dict), f"{workflow_name} job {job_name!r} must be a mapping"
+        assert "timeout-minutes" in job, (
+            f"{workflow_name} job {job_name!r} must declare timeout-minutes"
+        )
+        timeout = job["timeout-minutes"]
+        assert type(timeout) is int, (
+            f"{workflow_name} job {job_name!r} timeout-minutes must be an int, got {timeout!r}"
+        )
+        assert 1 <= timeout <= max_timeout_minutes, (
+            f"{workflow_name} job {job_name!r} timeout-minutes must be between 1 and "
+            f"{max_timeout_minutes}, got {timeout!r}"
+        )
+
+
+def test_all_workflow_jobs_declare_bounded_timeouts():
+    yaml = pytest.importorskip("yaml")
+    workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+    workflow_paths = sorted(workflows.glob("*.yml"))
+    assert {"ci.yml", "lint.yml", "release.yml"} <= {p.name for p in workflow_paths}
+
+    for path in workflow_paths:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        _validate_workflow_job_timeouts(doc, path.name)
+
+
+@pytest.mark.parametrize(
+    "job_config",
+    [
+        {"runs-on": "ubuntu-latest"},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": None},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": True},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": False},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": "10"},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": 10.0},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": 10.5},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": 0},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": -5},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": MAX_WORKFLOW_JOB_TIMEOUT_MINUTES + 1},
+        {"runs-on": "ubuntu-latest", "timeout-minutes": 360},
+    ],
+)
+def test_workflow_timeout_validator_rejects_invalid_jobs(job_config):
+    with pytest.raises(AssertionError):
+        _validate_workflow_job_timeouts({"jobs": {"sample": job_config}}, "sample.yml")
+
+
+def test_workflow_timeout_validator_accepts_boundary_values():
+    _validate_workflow_job_timeouts(
+        {
+            "jobs": {
+                "min-job": {"runs-on": "ubuntu-latest", "timeout-minutes": 1},
+                "max-job": {
+                    "runs-on": "ubuntu-latest",
+                    "timeout-minutes": MAX_WORKFLOW_JOB_TIMEOUT_MINUTES,
+                },
+            }
+        },
+        "sample.yml",
+    )
