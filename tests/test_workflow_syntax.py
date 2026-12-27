@@ -320,6 +320,7 @@ def test_linux_ccache_ci_contract():
         assert install_run.index(path_snippet) > apt_idx
 
     build_steps = build_job["steps"]
+    wheels_job = ci_doc["jobs"]["build-wheels"]
     linux_cache = next(
         s for s in build_steps if s.get("name") == "Cache ccache compiler objects (Linux)"
     )
@@ -329,23 +330,51 @@ def test_linux_ccache_ci_contract():
     cpp_linux_cache = next(
         s for s in cpp_job["steps"] if s.get("name") == "Cache ccache compiler objects (Linux)"
     )
-    expected_hash = (
-        "hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp', 'tests/*.c')"
+    cpp_win_cache = next(
+        s for s in cpp_job["steps"] if s.get("name") == "Cache sccache compiler objects (Windows)"
     )
-    assert (
-        linux_cache["with"]["key"]
-        == f"${{{{ runner.os }}}}-py${{{{ matrix.python-version }}}}-ccache-v2-${{{{ {expected_hash} }}}}"
+    sdist_linux_cache = next(
+        s
+        for s in wheels_job["steps"]
+        if s.get("name") == "Cache sdist ccache compiler objects (Linux)"
     )
-    assert (
-        linux_cache["with"]["restore-keys"].strip()
-        == "${{ runner.os }}-py${{ matrix.python-version }}-ccache-v2-"
+    sdist_win_cache = next(
+        s
+        for s in wheels_job["steps"]
+        if s.get("name") == "Cache sdist sccache compiler objects (Windows)"
     )
-    assert (
-        cpp_linux_cache["with"]["key"]
-        == f"${{{{ runner.os }}}}-cpp-ccache-v2-${{{{ {expected_hash} }}}}"
-    )
-    assert cpp_linux_cache["with"]["restore-keys"].strip() == "${{ runner.os }}-cpp-ccache-v2-"
-    assert expected_hash in win_cache["with"]["key"]
+
+    expected_hash = "hashFiles('CMakeLists.txt', 'cpp/**', 'tests/*.cpp', 'tests/*.c')"
+    expected_sdist_hash = "hashFiles('CMakeLists.txt', 'cpp/**')"
+    expected_compiler_caches = [
+        (linux_cache, "${{ runner.os }}-build-ccache-v3-", expected_hash),
+        (win_cache, "${{ runner.os }}-build-sccache-v2-", expected_hash),
+        (cpp_linux_cache, "${{ runner.os }}-cpp-ccache-v2-", expected_hash),
+        (cpp_win_cache, "${{ runner.os }}-cpp-sccache-", expected_hash),
+        (sdist_linux_cache, "${{ runner.os }}-sdist-ccache-", expected_sdist_hash),
+        (sdist_win_cache, "${{ runner.os }}-sdist-sccache-", expected_sdist_hash),
+    ]
+    for step, prefix, hash_expr in expected_compiler_caches:
+        assert step["with"]["key"] == f"{prefix}${{{{ {hash_expr} }}}}"
+        assert step["with"]["restore-keys"].strip() == prefix
+
+    compiler_cache_steps = [
+        step
+        for job in ci_doc["jobs"].values()
+        for step in job.get("steps", [])
+        if step.get("uses", "").startswith("actions/cache@")
+        and step.get("with", {}).get("path") in {"${{ env.CCACHE_DIR }}", "${{ env.SCCACHE_DIR }}"}
+    ]
+    assert len(compiler_cache_steps) == 6
+    prefixes = [step["with"]["restore-keys"].strip() for step in compiler_cache_steps]
+    assert len(prefixes) == len(set(prefixes))
+    for step in compiler_cache_steps:
+        key = step["with"]["key"]
+        restore_keys = step["with"]["restore-keys"]
+        assert "matrix.python-version" not in key
+        assert "matrix.python-version" not in restore_keys
+        assert "pyproject.toml" not in key
+        assert "pyproject.toml" not in restore_keys
 
     linux_install = next(
         s
