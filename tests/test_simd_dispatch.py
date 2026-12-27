@@ -982,10 +982,17 @@ def test_windows_x86_64_disassembly_isa_isolation():
     assert ".lbmavx2" in summary["exec_sections"]
     assert ".lbmbase" in summary["audited_sections"]
     assert ".lbmavx2" in summary["audited_sections"]
+    assert summary["unverified_sections"] == [".text"]
     assert summary["crt_text_mode"] in ("static-crt-isolated", "dynamic-crt-isolated")
-    assert summary["coverage_status"] == "complete"
-    assert summary["exec_bytes_total"] > 0
-    assert summary["exec_bytes_decoded"] == summary["exec_bytes_total"]
+    assert summary["audit_scope"] == "project-sections-only"
+    assert summary["coverage_status"] == "partial-project-sections-only"
+    assert summary["exec_bytes_audited"] > 0
+    assert summary["exec_bytes_unverified"] == summary["exec_section_bytes"][".text"] > 0
+    assert summary["exec_bytes_total"] == (
+        summary["exec_bytes_audited"] + summary["exec_bytes_unverified"]
+    )
+    assert summary["exec_bytes_decoded"] == summary["exec_bytes_audited"]
+    assert summary["exec_bytes_decoded"] < summary["exec_bytes_total"]
     assert summary["exec_bytes_skipped"] == 0
     assert summary["exec_bytes_uncovered"] == 0
     assert summary["base_instructions"] > 0
@@ -1081,9 +1088,16 @@ def test_windows_cmake_portable_x86_64_elevated_cxxflags(tmp_path: Path):
     assert ".text" not in summary["audited_sections"]
     assert ".lbmbase" in summary["audited_sections"]
     assert ".lbmavx2" in summary["audited_sections"]
-    assert summary["coverage_status"] == "complete"
-    assert summary["exec_bytes_total"] > 0
-    assert summary["exec_bytes_decoded"] == summary["exec_bytes_total"]
+    assert summary["unverified_sections"] == [".text"]
+    assert summary["audit_scope"] == "project-sections-only"
+    assert summary["coverage_status"] == "partial-project-sections-only"
+    assert summary["exec_bytes_audited"] > 0
+    assert summary["exec_bytes_unverified"] == summary["exec_section_bytes"][".text"] > 0
+    assert summary["exec_bytes_total"] == (
+        summary["exec_bytes_audited"] + summary["exec_bytes_unverified"]
+    )
+    assert summary["exec_bytes_decoded"] == summary["exec_bytes_audited"]
+    assert summary["exec_bytes_decoded"] < summary["exec_bytes_total"]
     assert summary["exec_bytes_skipped"] == 0
     assert summary["exec_bytes_uncovered"] == 0
     assert summary["base_instructions"] > 0

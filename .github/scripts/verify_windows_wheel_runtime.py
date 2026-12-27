@@ -259,7 +259,14 @@ def _has_vex_or_evex_prefix(insn_bytes: bytes) -> bool:
 def audit_pe_x86_64_isa_isolation(
     data: bytes, *, require_exact_c_exports: bool = True
 ) -> dict[str, object]:
-    """Fail-closed full-section PE disassembly audit for x86-64 openlbm.dll."""
+    """Fail-closed PE disassembly audit for x86-64 openlbm.dll project sections.
+
+    Disassembles 100% of bytes in .lbmbase, .lbmavx2, and any other non-.text
+    executable sections. Any executable section excluded from ISA verification
+    (.text, without independent CRT-only provenance) is explicitly reported in
+    unverified_sections and exec_bytes_unverified, and coverage_status is
+    reported as partial-project-sections-only rather than complete.
+    """
     try:
         import capstone
         import pefile
@@ -372,7 +379,9 @@ def audit_pe_x86_64_isa_isolation(
         for descriptor in getattr(image, "DIRECTORY_ENTRY_IMPORT", [])
     ]
     has_dynamic_crt = any(runtime_family(name) and name not in RUNTIMES for name in imported_dlls)
+    all_exec_sections = sorted(exec_sections)
     audited_sections = sorted(sec for sec in exec_sections if sec != ".text")
+    unverified_sections = sorted(sec for sec in exec_sections if sec not in audited_sections)
     crt_text_mode = "dynamic-crt-isolated" if has_dynamic_crt else "static-crt-isolated"
 
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
@@ -472,19 +481,30 @@ def audit_pe_x86_64_isa_isolation(
         f"got {section_counts[AVX2_SECTION_NAME]}",
     )
 
-    total_exec_bytes = sum(total_bytes for total_bytes, _, _, _ in section_coverage.values())
+    exec_section_bytes = {sec: exec_sections[sec][1] for sec in all_exec_sections}
+    total_exec_bytes = sum(exec_section_bytes.values())
+    audited_exec_bytes = sum(total_bytes for total_bytes, _, _, _ in section_coverage.values())
+    unverified_exec_bytes = sum(exec_section_bytes[sec] for sec in unverified_sections)
     total_decoded_bytes = sum(decoded for _, decoded, _, _ in section_coverage.values())
     total_skipped_bytes = sum(skipped for _, _, skipped, _ in section_coverage.values())
     total_uncovered_bytes = sum(uncovered for _, _, _, uncovered in section_coverage.values())
+    has_unverified = bool(unverified_sections) or unverified_exec_bytes > 0
+    audit_scope = "project-sections-only" if has_unverified else "whole-dll"
+    coverage_status = "partial-project-sections-only" if has_unverified else "complete"
 
     return {
         "base_section": BASE_SECTION_NAME,
         "avx2_section": AVX2_SECTION_NAME,
-        "exec_sections": sorted(exec_sections),
+        "exec_sections": all_exec_sections,
         "audited_sections": audited_sections,
+        "unverified_sections": unverified_sections,
         "crt_text_mode": crt_text_mode,
-        "coverage_status": "complete",
+        "audit_scope": audit_scope,
+        "coverage_status": coverage_status,
+        "exec_section_bytes": exec_section_bytes,
         "exec_bytes_total": total_exec_bytes,
+        "exec_bytes_audited": audited_exec_bytes,
+        "exec_bytes_unverified": unverified_exec_bytes,
         "exec_bytes_decoded": total_decoded_bytes,
         "exec_bytes_skipped": total_skipped_bytes,
         "exec_bytes_uncovered": total_uncovered_bytes,
@@ -511,38 +531,98 @@ def _validate_isa_isolation_proof(isa_isolation: object) -> dict[str, object]:
         isa_isolation.get("crt_text_mode") == "static-crt-isolated",
         "invalid PE ISA isolation crt_text_mode proof",
     )
-    require(
-        isa_isolation.get("coverage_status") == "complete",
-        "PE ISA isolation proof does not confirm complete disassembly coverage",
-    )
     exec_sections = isa_isolation.get("exec_sections")
-    require(
-        isinstance(exec_sections, list)
-        and all(isinstance(name, str) and bool(name) for name in exec_sections)
-        and ".text" in exec_sections
-        and BASE_SECTION_NAME in exec_sections
-        and AVX2_SECTION_NAME in exec_sections,
-        "invalid PE ISA isolation exec_sections proof",
-    )
+    if (
+        not isinstance(exec_sections, list)
+        or not all(isinstance(name, str) and bool(name) for name in exec_sections)
+        or len(exec_sections) != len(set(exec_sections))
+        or exec_sections != sorted(exec_sections)
+        or ".text" not in exec_sections
+        or BASE_SECTION_NAME not in exec_sections
+        or AVX2_SECTION_NAME not in exec_sections
+    ):
+        raise RuntimeError("invalid PE ISA isolation exec_sections proof")
     audited_sections = isa_isolation.get("audited_sections")
+    if (
+        not isinstance(audited_sections, list)
+        or not all(isinstance(name, str) and bool(name) for name in audited_sections)
+        or len(audited_sections) != len(set(audited_sections))
+        or audited_sections != sorted(audited_sections)
+        or BASE_SECTION_NAME not in audited_sections
+        or AVX2_SECTION_NAME not in audited_sections
+    ):
+        raise RuntimeError("invalid PE ISA isolation audited_sections proof")
+    unverified_sections = isa_isolation.get("unverified_sections")
+    if (
+        not isinstance(unverified_sections, list)
+        or not all(isinstance(name, str) and bool(name) for name in unverified_sections)
+        or len(unverified_sections) != len(set(unverified_sections))
+        or unverified_sections != sorted(unverified_sections)
+        or unverified_sections not in ([], [".text"])
+    ):
+        raise RuntimeError("invalid PE ISA isolation unverified_sections proof")
     require(
-        isinstance(audited_sections, list)
-        and all(isinstance(name, str) and bool(name) for name in audited_sections)
-        and BASE_SECTION_NAME in audited_sections
-        and AVX2_SECTION_NAME in audited_sections,
-        "invalid PE ISA isolation audited_sections proof",
+        set(audited_sections).isdisjoint(unverified_sections)
+        and sorted(audited_sections + unverified_sections) == exec_sections,
+        "PE ISA isolation audited_sections and unverified_sections do not partition exec_sections",
     )
+    exec_section_bytes = isa_isolation.get("exec_section_bytes")
+    if (
+        not isinstance(exec_section_bytes, dict)
+        or set(exec_section_bytes) != set(exec_sections)
+        or not all(type(val) is int and val >= 0 for val in exec_section_bytes.values())
+        or not all(
+            exec_section_bytes[sec] > 0 for sec in (".text", BASE_SECTION_NAME, AVX2_SECTION_NAME)
+        )
+    ):
+        raise RuntimeError("invalid PE ISA isolation exec_section_bytes proof")
     exec_bytes_total = isa_isolation.get("exec_bytes_total")
+    exec_bytes_audited = isa_isolation.get("exec_bytes_audited")
+    exec_bytes_unverified = isa_isolation.get("exec_bytes_unverified")
     exec_bytes_decoded = isa_isolation.get("exec_bytes_decoded")
     exec_bytes_skipped = isa_isolation.get("exec_bytes_skipped")
     exec_bytes_uncovered = isa_isolation.get("exec_bytes_uncovered")
+    expected_total = sum(exec_section_bytes.values())
+    expected_audited = sum(exec_section_bytes[sec] for sec in audited_sections)
+    expected_unverified = sum(exec_section_bytes[sec] for sec in unverified_sections)
+    if (
+        type(exec_bytes_total) is not int
+        or exec_bytes_total != expected_total
+        or expected_total <= 0
+    ):
+        raise RuntimeError("invalid PE ISA isolation exec_bytes_total proof")
+    if (
+        type(exec_bytes_audited) is not int
+        or exec_bytes_audited != expected_audited
+        or expected_audited <= 0
+    ):
+        raise RuntimeError("invalid PE ISA isolation exec_bytes_audited proof")
+    if (
+        type(exec_bytes_unverified) is not int
+        or exec_bytes_unverified != expected_unverified
+        or expected_unverified < 0
+    ):
+        raise RuntimeError("invalid PE ISA isolation exec_bytes_unverified proof")
     require(
-        type(exec_bytes_total) is int and exec_bytes_total > 0,
-        "invalid PE ISA isolation exec_bytes_total proof",
+        exec_bytes_audited + exec_bytes_unverified == exec_bytes_total,
+        "PE ISA isolation executable byte partition does not sum to exec_bytes_total",
+    )
+    has_unverified = bool(unverified_sections) or exec_bytes_unverified > 0
+    expected_scope = "project-sections-only" if has_unverified else "whole-dll"
+    expected_status = "partial-project-sections-only" if has_unverified else "complete"
+    require(
+        isa_isolation.get("audit_scope") == expected_scope,
+        "PE ISA isolation proof audit_scope does not match verified executable regions",
     )
     require(
-        type(exec_bytes_decoded) is int and exec_bytes_decoded == exec_bytes_total,
-        "PE ISA isolation proof reports incomplete decoded byte coverage",
+        isa_isolation.get("coverage_status") == expected_status,
+        "PE ISA isolation proof coverage_status does not match verified executable regions",
+    )
+    if type(exec_bytes_decoded) is not int or exec_bytes_decoded != exec_bytes_audited:
+        raise RuntimeError("PE ISA isolation proof reports incomplete decoded byte coverage")
+    require(
+        not has_unverified or exec_bytes_decoded < exec_bytes_total,
+        "PE ISA isolation proof cannot report whole-DLL decoded coverage with unverified regions",
     )
     require(
         type(exec_bytes_skipped) is int and exec_bytes_skipped == 0,

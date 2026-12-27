@@ -107,9 +107,18 @@ def _make_case(tmp_path: Path, *, mangled: bool = False, minor: int = 44, patch:
             "avx2_section": ".lbmavx2",
             "exec_sections": [".lbmavx2", ".lbmbase", ".text"],
             "audited_sections": [".lbmavx2", ".lbmbase"],
+            "unverified_sections": [".text"],
             "crt_text_mode": "static-crt-isolated",
-            "coverage_status": "complete",
-            "exec_bytes_total": 4096,
+            "audit_scope": "project-sections-only",
+            "coverage_status": "partial-project-sections-only",
+            "exec_section_bytes": {
+                ".lbmavx2": 1024,
+                ".lbmbase": 3072,
+                ".text": 8192,
+            },
+            "exec_bytes_total": 12288,
+            "exec_bytes_audited": 4096,
+            "exec_bytes_unverified": 8192,
             "exec_bytes_decoded": 4096,
             "exec_bytes_skipped": 0,
             "exec_bytes_uncovered": 0,
@@ -220,7 +229,21 @@ def test_cross_family_mismatches_fail_closed(
         ("duplicated-slot", "duplicate IAT slot"),
         ("replaced-in-bounds-slot", "actual native PE IAT/linker does not match proof"),
         ("missing-isa-isolation", "missing PE ISA isolation proof"),
-        ("isa-incomplete-status", "does not confirm complete disassembly coverage"),
+        (
+            "isa-claims-complete-with-unverified",
+            "coverage_status does not match verified executable regions",
+        ),
+        (
+            "isa-claims-whole-dll-with-unverified",
+            "audit_scope does not match verified executable regions",
+        ),
+        (
+            "isa-incomplete-status",
+            "coverage_status does not match verified executable regions",
+        ),
+        ("isa-omits-unverified-from-total", "invalid PE ISA isolation exec_bytes_total proof"),
+        ("isa-unverified-bytes-mismatch", "invalid PE ISA isolation exec_bytes_unverified proof"),
+        ("isa-extra-unverified-section", "invalid PE ISA isolation unverified_sections proof"),
         ("isa-decoded-mismatch", "incomplete decoded byte coverage"),
         ("isa-skipped-bytes", "skipped disassembly bytes"),
         ("isa-uncovered-bytes", "uncovered disassembly bytes"),
@@ -262,8 +285,22 @@ def test_proof_fails_closed(tmp_path: Path, monkeypatch, problem: str, expected:
         spec["iat"][NATIVE]["imports"]["vcomp140.dll"] = [64]
     elif problem == "missing-isa-isolation":
         del spec["isa_isolation"]
+    elif problem == "isa-claims-complete-with-unverified":
+        spec["isa_isolation"]["coverage_status"] = "complete"
+    elif problem == "isa-claims-whole-dll-with-unverified":
+        spec["isa_isolation"]["audit_scope"] = "whole-dll"
     elif problem == "isa-incomplete-status":
         spec["isa_isolation"]["coverage_status"] = "best-effort"
+    elif problem == "isa-omits-unverified-from-total":
+        spec["isa_isolation"]["exec_bytes_total"] = 4096
+    elif problem == "isa-unverified-bytes-mismatch":
+        spec["isa_isolation"]["exec_bytes_unverified"] = 0
+    elif problem == "isa-extra-unverified-section":
+        spec["isa_isolation"]["exec_sections"] = [".lbmavx2", ".lbmbase", ".text", ".text2"]
+        spec["isa_isolation"]["unverified_sections"] = [".text", ".text2"]
+        spec["isa_isolation"]["exec_section_bytes"][".text2"] = 64
+        spec["isa_isolation"]["exec_bytes_unverified"] += 64
+        spec["isa_isolation"]["exec_bytes_total"] += 64
     elif problem == "isa-decoded-mismatch":
         spec["isa_isolation"]["exec_bytes_decoded"] = 4095
     elif problem == "isa-skipped-bytes":
@@ -725,15 +762,26 @@ def test_pe_isa_audit_passes_clean_static_crt_lbmbase_and_lbmavx2(monkeypatch):
         ],
     )
     summary = module.audit_pe_x86_64_isa_isolation(b"synthetic")
+    audited_bytes = len(_SSE2_CODE) + len(_AVX2_FMA_CODE)
+    unverified_bytes = len(_AVX2_FMA_CODE)
     assert summary == {
         "base_section": ".lbmbase",
         "avx2_section": ".lbmavx2",
         "exec_sections": [".lbmavx2", ".lbmbase", ".text"],
         "audited_sections": [".lbmavx2", ".lbmbase"],
+        "unverified_sections": [".text"],
         "crt_text_mode": "static-crt-isolated",
-        "coverage_status": "complete",
-        "exec_bytes_total": len(_SSE2_CODE) + len(_AVX2_FMA_CODE),
-        "exec_bytes_decoded": len(_SSE2_CODE) + len(_AVX2_FMA_CODE),
+        "audit_scope": "project-sections-only",
+        "coverage_status": "partial-project-sections-only",
+        "exec_section_bytes": {
+            ".lbmavx2": len(_AVX2_FMA_CODE),
+            ".lbmbase": len(_SSE2_CODE),
+            ".text": len(_AVX2_FMA_CODE),
+        },
+        "exec_bytes_total": audited_bytes + unverified_bytes,
+        "exec_bytes_audited": audited_bytes,
+        "exec_bytes_unverified": unverified_bytes,
+        "exec_bytes_decoded": audited_bytes,
         "exec_bytes_skipped": 0,
         "exec_bytes_uncovered": 0,
         "base_instructions": 2,
@@ -759,6 +807,13 @@ def test_pe_isa_audit_dynamic_crt_isolates_crt_text_and_rejects_lbmbase_leak(mon
     summary = module.audit_pe_x86_64_isa_isolation(b"synthetic")
     assert summary["crt_text_mode"] == "dynamic-crt-isolated"
     assert summary["audited_sections"] == [".lbmavx2", ".lbmbase"]
+    assert summary["unverified_sections"] == [".text"]
+    assert summary["audit_scope"] == "project-sections-only"
+    assert summary["coverage_status"] == "partial-project-sections-only"
+    assert summary["exec_bytes_unverified"] == len(_AVX2_FMA_CODE)
+    assert summary["exec_bytes_total"] == (
+        summary["exec_bytes_audited"] + summary["exec_bytes_unverified"]
+    )
 
     _mock_disasm_pe(
         monkeypatch,
