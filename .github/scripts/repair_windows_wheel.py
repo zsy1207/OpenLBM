@@ -9,10 +9,6 @@ separate installed IAT smoke for every advertised CPython version.
 from __future__ import annotations
 
 import argparse
-import base64
-import csv
-import hashlib
-import io
 import json
 import os
 import re
@@ -24,19 +20,16 @@ import zipfile
 from pathlib import Path
 
 import pefile
-from verify_windows_wheel_runtime import RUNTIME_MODE, actual_c_exports, parse_pe_evidence
-
-ALLOWED = {"vcomp140.dll"}
-NATIVE = "openlbm/openlbm.dll"
-
-
-def require(ok, message):
-    if not ok:
-        raise RuntimeError(message)
-
-
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
+from verify_windows_wheel_runtime import (
+    NATIVE,
+    RUNTIME_MODE,
+    RUNTIMES,
+    actual_c_exports,
+    parse_pe_evidence,
+    require,
+    sha,
+    verify_record,
+)
 
 
 def pe(data):
@@ -134,7 +127,7 @@ def discover_redist(linker):
     require(len(families) == 1, "missing/ambiguous x64 release OpenMP family")
     omp = families[0].resolve()
     require(omp.is_relative_to(redist), "not a matching official release OpenMP directory")
-    sources = {n: (omp / n).resolve() for n in ALLOWED}
+    sources = {n: (omp / n).resolve() for n in RUNTIMES}
     info = {}
     for name, src in sources.items():
         require(src.is_file() and src.is_relative_to(redist), f"missing exact official {name}")
@@ -151,35 +144,13 @@ def discover_redist(linker):
     return omp, sources, info, compilers
 
 
-def inspect_record(z):
-    names = z.namelist()
-    require(len(names) == len(set(names)), "duplicate wheel archive entries")
-    recs = [n for n in names if n.endswith(".dist-info/RECORD")]
-    require(len(recs) == 1, "missing/ambiguous RECORD")
-    rows = list(csv.reader(io.StringIO(z.read(recs[0]).decode("utf-8"))))
-    require(
-        len(rows) == len({r[0] for r in rows})
-        and {r[0] for r in rows} == {n for n in names if not n.endswith("/")},
-        "RECORD inventory mismatch",
-    )
-    for name, digest, size in rows:
-        if name == recs[0]:
-            require(not digest and not size, "RECORD self digest must be empty")
-        else:
-            data = z.read(name)
-            expect = "sha256=" + base64.urlsafe_b64encode(
-                hashlib.sha256(data).digest()
-            ).decode().rstrip("=")
-            require(int(size) == len(data) and digest == expect, f"bad RECORD hash: {name}")
-
-
 def repair(wheel, dest):
     require(sys.platform == "win32", "Windows-only repair")
     wheel, dest = wheel.resolve(), dest.resolve()
     require(wheel.name.endswith("-py3-none-win_amd64.whl"), "unexpected wheel tag")
     require(not (dest / wheel.name).exists(), "refusing to overwrite repaired wheel")
     with zipfile.ZipFile(wheel) as z:
-        inspect_record(z)
+        verify_record(z)
         require(
             [n for n in z.namelist() if n.lower().endswith(".dll")] == [NATIVE],
             "unexpected raw wheel DLL inventory",
@@ -200,7 +171,7 @@ def repair(wheel, dest):
         )
         native_iat, actual_linker = parse_pe_evidence(native, native=True)
         require(
-            actual_linker == list(linker) and set(native_iat["imports"]) == ALLOWED,
+            actual_linker == list(linker) and set(native_iat["imports"]) == RUNTIMES,
             "native Windows wheel must import only dynamic OpenMP, not a dynamic CRT",
         )
         exports = actual_c_exports(native)
@@ -248,7 +219,7 @@ def repair(wheel, dest):
     out = dest / wheel.name
     require(out.is_file(), "repaired wheel missing")
     with zipfile.ZipFile(out) as z:
-        inspect_record(z)
+        verify_record(z)
         require(z.read(NATIVE) == native, "native DLL unexpectedly changed under no-mangle")
         require(
             notice in z.namelist() and sha(z.read(notice)) == notice_sha,
@@ -259,12 +230,12 @@ def repair(wheel, dest):
             for n in z.namelist()
             if n.startswith("openlbm.libs/") and n.lower().endswith(".dll")
         }
-        expected_dlls = {NATIVE, *(f"openlbm.libs/{name}" for name in ALLOWED)}
+        expected_dlls = {NATIVE, *(f"openlbm.libs/{name}" for name in RUNTIMES)}
         require(
             {n for n in z.namelist() if n.lower().endswith(".dll")} == expected_dlls,
             "unexpected repaired DLL inventory",
         )
-        require(set(vendored) == ALLOWED, "unexpected bundled DLL inventory")
+        require(set(vendored) == RUNTIMES, "unexpected bundled DLL inventory")
         for name, member in vendored.items():
             require(
                 sha(z.read(member)) == info[name]["sha256"],
@@ -275,7 +246,7 @@ def repair(wheel, dest):
             "missing DLL loader patch",
         )
         iat = {NATIVE: native_iat, vendored["vcomp140.dll"]: omp_iat}
-    require(set(iat[NATIVE]["imports"]) == ALLOWED, "unaccounted native CRT/OpenMP import groups")
+    require(set(iat[NATIVE]["imports"]) == RUNTIMES, "unaccounted native CRT/OpenMP import groups")
     result = {
         "schema_version": 2,
         "runtime_mode": RUNTIME_MODE,
