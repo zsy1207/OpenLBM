@@ -942,11 +942,15 @@ def test_import_openlbm_and_numpy_reanalysis_helpers_without_xarray() -> None:
     )
 
     code = """
+import inspect
 import sys
 sys.modules["xarray"] = None
 
 import numpy as np
 import openlbm
+
+# Signature inspection must not eagerly import xarray.
+assert "source" in inspect.signature(openlbm.prepare_basic_state).parameters
 
 # Pure-NumPy reanalysis helpers must work without xarray.
 src_lat = np.linspace(90.0, -90.0, 5)
@@ -1048,3 +1052,31 @@ else:
         check=False,
     )
     assert proc_run.returncode == 0, f"stdout:\n{proc_run.stdout}\nstderr:\n{proc_run.stderr}"
+
+
+def test_public_reanalysis_type_hints_resolve_at_runtime() -> None:
+    """Public reanalysis annotations resolve via typing.get_type_hints() when xarray is installed."""
+    import os
+    import typing
+
+    import openlbm
+
+    prepare_hints = typing.get_type_hints(openlbm.prepare_basic_state)
+    assert prepare_hints["return"] is xr.Dataset
+    expected_source_args = {xr.Dataset, str, os.PathLike[str], type(None)}
+    for param in ("source", "u_source", "v_source", "t_source", "ps_source", "surface_source"):
+        assert set(typing.get_args(prepare_hints[param])) == expected_source_args
+
+    for fn in (
+        openlbm.reanalysis.make_synthetic_reanalysis_dataset,
+        openlbm.reanalysis.make_synthetic_hybrid_dataset,
+    ):
+        assert typing.get_type_hints(fn)["return"] is xr.Dataset
+
+    for fn in (
+        openlbm.regrid_horizontal_to_gaussian,
+        openlbm.interpolate_pressure_to_sigma,
+        openlbm.interpolate_hybrid_to_sigma,
+    ):
+        hints = typing.get_type_hints(fn)
+        assert "return" in hints

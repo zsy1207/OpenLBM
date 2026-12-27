@@ -24,12 +24,9 @@ import os
 import re
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, Union
 
 import numpy as np
-
-if TYPE_CHECKING:
-    import xarray as xr
 
 from .core import HdiffMomentumMode, VerticalScheme
 from .io import (
@@ -44,8 +41,6 @@ from .model import DryLBM
 GRAVITY: float = 9.80665
 RD_DRY: float = 287.05
 
-DatasetOrPath: TypeAlias = "xr.Dataset | str | os.PathLike[str]"
-
 
 def _require_xarray() -> Any:
     """Import and return ``xarray`` on demand with actionable install guidance."""
@@ -56,6 +51,27 @@ def _require_xarray() -> Any:
             "xarray is required for reanalysis dataset operations; install it with "
             "`python -m pip install 'openlbm[xarray]'` or `python -m pip install xarray`."
         ) from exc
+
+
+if TYPE_CHECKING:
+    import xarray as xr
+
+    DatasetOrPath: TypeAlias = xr.Dataset | str | os.PathLike[str]
+    _SurfacePressureRecord: TypeAlias = tuple[
+        str, xr.Dataset, str, np.ndarray, np.ndarray, np.ndarray, object | None
+    ]
+else:
+
+    class _LazyXarray:
+        """Resolve ``xr.<attr>`` lazily so runtime type hints work without eager imports."""
+
+        def __getattr__(self, name: str) -> Any:
+            if name.startswith("__") and name.endswith("__"):
+                raise AttributeError(name)
+            return getattr(_require_xarray(), name)
+
+    xr = _LazyXarray()
+    DatasetOrPath: TypeAlias = Union["xr.Dataset", str, os.PathLike[str]]
 
 
 _PLEV_COORD_ALIASES: tuple[str, ...] = (
@@ -1142,11 +1158,6 @@ def _extract_formula_terms_ps(
         return None
     terms = _parse_formula_terms(vcoord.attrs.get("formula_terms"))
     return terms.get("ps")
-
-
-_SurfacePressureRecord: TypeAlias = (
-    "tuple[str, xr.Dataset, str, np.ndarray, np.ndarray, np.ndarray, object | None]"
-)
 
 
 def _extract_validated_surface_pressure(
