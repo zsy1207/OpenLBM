@@ -19,7 +19,7 @@ python -m pip install openlbm
 openlbm info -T 7 -L 5
 ```
 
-Prebuilt `py3-none` binary wheels cover Linux (`manylinux_2_28_x86_64`) and 64-bit Windows (`win_amd64`) with **no C++ compiler required**, and install runtime dependencies (`numpy`, `netCDF4`, `xarray`, and `eccodes`) automatically. On macOS and Linux `aarch64`, `pip` builds from the source distribution using a C++20 compiler and CMake.
+Prebuilt `py3-none` binary wheels cover Linux (`manylinux_2_28_x86_64`) and 64-bit Windows (`win_amd64`) with **no C++ compiler required**, and install runtime dependencies (`numpy`, `netCDF4`, `xarray`, and `eccodes`) automatically. On macOS and Linux `aarch64`, `pip` builds from source using a C++20 compiler with **OpenMP** and CMake (macOS Apple Clang requires an OpenMP runtime such as Homebrew `libomp`, or Homebrew GCC).
 
 If you prefer installing a release wheel directly from [GitHub Release `v0.2.0`](https://github.com/zsy1207/OpenLBM/releases/tag/v0.2.0):
 
@@ -30,6 +30,8 @@ python3 -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2
 # Windows (64-bit)
 python -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2.0/openlbm-0.2.0-py3-none-win_amd64.whl
 ```
+
+> **Released `0.2.0` vs. `main`**: `pip install openlbm` installs `0.2.0`. Post-`0.2.0` features on `main` (`VerticalScheme.ARAKAWA_SUAREZ`, `hdiff_momentum_mode="historical_shifted"`, `transient_only`, and newer CLI flags) require a `main` source install.
 
 For editable development from a local checkout (adding test, lint, and formatting tools):
 
@@ -108,7 +110,7 @@ openlbm integrate -T 21 -L 20 --forcing forcing.nc --output transient.nc --dt 18
 openlbm convert response.nc response.grib2
 ```
 
-Both `openlbm solve` and `openlbm integrate` accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode` (`shifted`, `legacy`, `historical_shifted`), `--precond-max-bytes`, and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary.
+Both `openlbm solve` and `openlbm integrate` accept `--hdiff-momentum-mode` (`shifted`, `legacy`; plus `historical_shifted` on `main`), and on `main` also `--vertical-scheme`, `--precond-max-bytes`, and `--pi-damping`, printing active settings in their summary.
 
 If integration produces a non-finite state, residual, or output field, `openlbm integrate` exits with status 2 before writing the output. Any existing output file is preserved. Try reducing `--dt`.
 
@@ -151,7 +153,7 @@ See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#variable-naming-cf-meta
 
 ### Vertical Discretization, Legacy Files & GRIB2 Compatibility
 
-New `DryLBM(...)` models default to `VerticalScheme.SIMMONS_BURRIDGE` (with optional `LEGACY_MIDPOINT` and `ARAKAWA_SUAREZ` schemes); NetCDF4/xarray round-trip `sigma_half`, `vertical_scheme`, and `hdiff_momentum_mode` automatically, while legacy files and GRIB2 default to `LEGACY_MIDPOINT` unless specified.
+New `DryLBM(...)` models default to `VerticalScheme.SIMMONS_BURRIDGE` (with `LEGACY_MIDPOINT` in `0.2.0`, plus `ARAKAWA_SUAREZ` on `main`); NetCDF4/xarray round-trip `sigma_half`, `vertical_scheme`, and `hdiff_momentum_mode` automatically, while legacy files and GRIB2 default to `LEGACY_MIDPOINT` unless specified.
 See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#vertical-discretization-legacy-files--grib2-compatibility) for I/O compatibility and [Building from source — C ABI, C++ API & Versioning Policy](docs/building-from-source.md#c-abi-c-api--versioning-policy) for C ABI v1/v2 layout and feature detection.
 
 ## Documentation Index

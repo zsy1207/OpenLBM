@@ -1,6 +1,6 @@
 # Building from source
 
-OpenLBM builds on **Linux** (GCC or Clang with C++20 and OpenMP) and **Windows** (MSVC with C++20 and OpenMP) using **CMake** and `scikit-build-core` with Python 3.10+. Running `pip install` automatically compiles the C++20 shared library (`libopenlbm.so` on Linux, `openlbm.dll` on Windows) and bundles it inside the `openlbm` package. The source release contains no precompiled library. Runtime Python dependencies (`numpy`, `netCDF4`, `xarray`, and `eccodes`, where `eccodes>=2.43.0` supplies a native binary on supported pip platforms) install by default; the full test suite and linters require the `dev` extra.
+OpenLBM builds on **Linux** (GCC or Clang with C++20 and OpenMP), **Windows** (MSVC with C++20 and OpenMP), and **macOS** (C++20 compiler with OpenMP—Apple Clang does not ship OpenMP by default, so install an OpenMP runtime such as Homebrew `libomp`, or use Homebrew GCC) using **CMake** and `scikit-build-core` with Python 3.10+. Running `pip install` automatically compiles the C++20 shared library (`libopenlbm.so` on Linux, `openlbm.dll` on Windows, `libopenlbm.dylib` on macOS) and bundles it inside the `openlbm` package. The source release contains no precompiled library. Runtime Python dependencies (`numpy`, `netCDF4`, `xarray`, and `eccodes`, where `eccodes>=2.43.0` supplies a native binary on supported pip platforms) install by default; the full test suite and linters require the `dev` extra.
 
 ## Linux (GCC or Clang)
 
@@ -44,6 +44,10 @@ For editable development on Windows (`numpy`, `netCDF4`, `xarray`, and `eccodes`
 ```powershell
 python -m pip install -e ".[dev]"
 ```
+
+## macOS (Clang + OpenMP or GCC)
+
+CMake requires OpenMP (`find_package(OpenMP REQUIRED)`). Because Apple Clang does not bundle OpenMP by default, install an OpenMP runtime (for example, `brew install libomp cmake` with Homebrew LLVM/Clang, or build with Homebrew GCC) and Python 3.10+ before running `python3 -m pip install .` (or `python3 -m pip install openlbm` when building from the PyPI source distribution).
 
 ## C++ library & CMake integration
 
