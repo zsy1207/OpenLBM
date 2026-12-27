@@ -8,9 +8,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import numpy as np
-import pytest
-
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _PYTHON_DIR = str(_REPO_ROOT / "python")
 
@@ -34,9 +31,9 @@ def _run_py_worker(code: str, extra_env: dict[str, str] | None = None) -> dict:
             f"Worker failed (rc={proc.returncode})\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
     for line in reversed(proc.stdout.splitlines()):
-        line = line.strip()
-        if line.startswith("{") and line.endswith("}"):
-            return json.loads(line)
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            return json.loads(stripped)
     raise AssertionError(f"No JSON output from worker:\n{proc.stdout}")
 
 
@@ -79,7 +76,9 @@ for k, s in enumerate(sigma):
 
 def test_blocked_fp64_omp_determinism_and_simd_parity():
     """1-thread vs 4-thread and AVX2 vs baseline produce deterministic matching solves."""
-    code = _T21L20_3D_SETUP + r"""
+    code = (
+        _T21L20_3D_SETUP
+        + r"""
 res = model.solve_steady(forcing_T=forcing, solver="gmres", tol=1e-9, max_iter=400, restart=40)
 info = res["info"]
 print(json.dumps({
@@ -91,6 +90,7 @@ print(json.dumps({
     "u_norm": float(np.linalg.norm(res["u"])),
 }))
 """
+    )
     r_1t = _run_py_worker(code, {"OMP_NUM_THREADS": "1"})
     r_4t = _run_py_worker(code, {"OMP_NUM_THREADS": "4"})
     r_base = _run_py_worker(code, {"OMP_NUM_THREADS": "4", "OPENLBM_SIMD": "baseline"})
@@ -112,7 +112,9 @@ print(json.dumps({
 
 def test_blocked_fp64_mid_block_and_lgmres_augmentation():
     """Mid-block termination, partial trailing blocks (s=1..3), and LGMRES augmentation converge."""
-    code = _T21L20_3D_SETUP + r"""
+    code = (
+        _T21L20_3D_SETUP
+        + r"""
 # Exercise partial trailing block sizes s = 1, 2, 3 via max_iter = 17, 18, 19 (k=8..16 uses s=4)
 partial_res = []
 for mi in (17, 18, 19):
@@ -137,6 +139,7 @@ print(json.dumps({
     "aug_rel_residual": float(r_aug["info"].rel_residual),
 }))
 """
+    )
     out = _run_py_worker(code, {"OMP_NUM_THREADS": "4"})
     # Monotonic residual decrease across s = 1, 2, 3 trailing blocks
     assert out["partial_res"][0] >= out["partial_res"][1] >= out["partial_res"][2]
