@@ -125,6 +125,7 @@ OPENLBM_API void compute_residual_diagnostics(const Grid& grid, const LinearOper
 /**
  * Time integration for dx/dt = L(x) + f over nsteps steps of size dt [s].
  * Supports OPENLBM_SCHEME_SEMI_IMPLICIT (IMEX Crank-Nicolson) and OPENLBM_SCHEME_RK4.
+ * x_out_spec may overlap x0_spec or f_spec in both time-integration entry points.
  * Retains the v0.1 OpenLBMSolveInfo* signature; see integrate_time_ex() for extended diagnostics.
  * Note: trailing abs_residual and rel_residual in info use the raw (unscaled) Euclidean 2-norm
  * ||L(x) + f||_2 (with f = 0 when f_spec is nullptr, and rel_residual = abs_residual when ||f||_2

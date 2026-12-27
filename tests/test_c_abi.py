@@ -127,6 +127,64 @@ def test_extended_solve_and_integrate_size_negotiation(
     )
 
 
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("scheme", [TimeScheme.SEMI_IMPLICIT, TimeScheme.RK4])
+@pytest.mark.parametrize("nsteps", [0, 1])
+def test_spectral_integration_output_overlap(extended, scheme, nsteps) -> None:
+    """Writing the final state must not change the forcing used in the trailing residual."""
+    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
+        n = model.state_size
+        rng = np.random.default_rng(14)
+        forcing = rng.normal(size=n)
+        x0 = rng.normal(size=n) if nsteps else np.zeros(n)
+        fn = model._lib.openlbm_integrate_spec_ex if extended else model._lib.openlbm_integrate_spec
+
+        def run(x, f, y, want_info):
+            ptr = ctypes.POINTER(ctypes.c_double)
+            info = OpenLBMSolveInfoEx() if extended else OpenLBMSolveInfo()
+            if extended:
+                info.struct_size = ctypes.sizeof(info)
+            assert (
+                fn(
+                    model._require_handle(),
+                    x.ctypes.data_as(ptr),
+                    f.ctypes.data_as(ptr),
+                    1.0,
+                    nsteps,
+                    int(scheme),
+                    y.ctypes.data_as(ptr),
+                    ctypes.byref(info) if want_info else None,
+                )
+                == 0
+            )
+            if not want_info:
+                return None
+            # Wall time is deliberately excluded; all numerical diagnostics must match.
+            return {name: getattr(info, name) for name, _ in info._fields_ if name != "elapsed_sec"}
+
+        expected = np.empty(n)
+        diagnostics = run(x0, forcing, expected, True)
+        if nsteps == 0:
+            np.testing.assert_array_equal(expected, x0)
+            assert diagnostics is not None
+            # L(0) + f = f, even when the caller reuses the original forcing buffer.
+            np.testing.assert_allclose(diagnostics["abs_residual"], np.linalg.norm(forcing))
+            assert diagnostics["rel_residual"] == 1.0
+        for alias_forcing in (True, False):
+            for src, dst in ((1, 1), (1, 2), (2, 1)):
+                for want_info in (True, False):
+                    backing = np.full(n + 3, -199.0)
+                    source, output = backing[src : src + n], backing[dst : dst + n]
+                    source[:] = forcing if alias_forcing else x0
+                    before = backing.copy()
+                    x, f = (x0, source) if alias_forcing else (source, forcing)
+                    got = run(x, f, output, want_info)
+                    assert got == (diagnostics if want_info else None)
+                    np.testing.assert_array_equal(output, expected)
+                    np.testing.assert_array_equal(backing[:dst], before[:dst])
+                    np.testing.assert_array_equal(backing[dst + n :], before[dst + n :])
+
+
 def test_concurrent_solve_and_integrate_diagnostics_isolation() -> None:
     """Concurrent solve and integrate calls on a single DryLBM handle receive isolated diagnostics."""
     with DryLBM(truncation=3, nlev=2, pi_damping=0.0, num_threads=1) as model:
