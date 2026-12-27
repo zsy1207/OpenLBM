@@ -1194,7 +1194,10 @@ int openlbm_avx2_analysis_panels_enabled(void) {
 }
 
 size_t openlbm_memory_bytes(const OpenLBMHandle* handle) {
-    if (!handle) return 0;
+    if (!handle) {
+        set_create_error("null handle");
+        return 0;
+    }
     // Account for the handle and its fixed heap ErrorTable (dynamic per-thread
     // error-map entries are transient and remain approximate).
     return sizeof(OpenLBMHandle) + (handle->error_table ? sizeof(openlbm::detail::ErrorTable) : 0) +
@@ -1220,31 +1223,61 @@ int openlbm_set_precond_max_bytes(OpenLBMHandle* h, size_t max_bytes) {
 }
 
 size_t openlbm_get_precond_max_bytes(const OpenLBMHandle* h) {
-    if (!h) return 0;
+    if (!h) {
+        set_create_error("null handle");
+        return 0;
+    }
     return h->cfg.precond_max_bytes;
 }
 
 int openlbm_get_truncation(const OpenLBMHandle* h) {
-    return h ? h->grid.T : 0;
+    if (!h) {
+        set_create_error("null handle");
+        return 0;
+    }
+    return h->grid.T;
 }
 int openlbm_get_nlat(const OpenLBMHandle* h) {
-    return h ? h->grid.nlat : 0;
+    if (!h) {
+        set_create_error("null handle");
+        return 0;
+    }
+    return h->grid.nlat;
 }
 int openlbm_get_nlon(const OpenLBMHandle* h) {
-    return h ? h->grid.nlon : 0;
+    if (!h) {
+        set_create_error("null handle");
+        return 0;
+    }
+    return h->grid.nlon;
 }
 int openlbm_get_nlev(const OpenLBMHandle* h) {
-    return h ? h->grid.nlev : 0;
+    if (!h) {
+        set_create_error("null handle");
+        return 0;
+    }
+    return h->grid.nlev;
 }
 int openlbm_get_nmodes(const OpenLBMHandle* h) {
-    return h ? h->grid.nmodes : 0;
+    if (!h) {
+        set_create_error("null handle");
+        return 0;
+    }
+    return h->grid.nmodes;
 }
 int openlbm_get_state_size(const OpenLBMHandle* h) {
-    return h ? h->grid.state_size : 0;
+    if (!h) {
+        set_create_error("null handle");
+        return 0;
+    }
+    return h->grid.state_size;
 }
 
 int openlbm_is_grid_quadratic(const OpenLBMHandle* h) {
-    if (!h) return 0;
+    if (!h) {
+        set_create_error("null handle");
+        return 0;
+    }
     const std::int64_t quad_min = 3LL * static_cast<std::int64_t>(h->grid.T) + 1LL;
     const std::int64_t nlon = static_cast<std::int64_t>(h->grid.nlon);
     const std::int64_t nlat = static_cast<std::int64_t>(h->grid.nlat);
@@ -1274,7 +1307,10 @@ int openlbm_get_vertical_grid(const OpenLBMHandle* h, double* sigma_half, double
 }
 
 int openlbm_get_num_threads(const OpenLBMHandle* h) {
-    if (!h) return 0;
+    if (!h) {
+        set_create_error("null handle");
+        return 0;
+    }
     return openlbm::detail::omp_capped_team_size(h->cfg.num_threads);
 }
 
@@ -1308,10 +1344,10 @@ int openlbm_get_config_v2(const OpenLBMHandle* h, OpenLBMConfigV2* out_cfg) {
     OpenLBMConfigV2 tmp{};
     tmp.struct_size = copy_size;
     tmp.abi_version = OPENLBM_CONFIG_V2_ABI_VERSION;
-    tmp.truncation = h->cfg.truncation;
-    tmp.nlat = h->cfg.nlat;
-    tmp.nlon = h->cfg.nlon;
-    tmp.nlev = h->cfg.nlev;
+    tmp.truncation = h->grid.T;
+    tmp.nlat = h->grid.nlat;
+    tmp.nlon = h->grid.nlon;
+    tmp.nlev = h->grid.nlev;
     tmp.sigma = nullptr;
     tmp.radius = h->cfg.radius;
     tmp.omega = h->cfg.omega;
@@ -1325,7 +1361,7 @@ int openlbm_get_config_v2(const OpenLBMHandle* h, OpenLBMConfigV2* out_cfg) {
     tmp.rayleigh_div = nullptr;
     tmp.newtonian_T = nullptr;
     tmp.pi_damping = h->cfg.pi_damping;
-    tmp.num_threads = h->cfg.num_threads;
+    tmp.num_threads = openlbm::detail::omp_capped_team_size(h->cfg.num_threads);
     tmp.sigma_half = nullptr;
     tmp.vertical_scheme = static_cast<int>(h->cfg.vertical_scheme);
     tmp.allow_aliased_grid = 0;

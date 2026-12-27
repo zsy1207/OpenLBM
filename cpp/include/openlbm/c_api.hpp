@@ -358,10 +358,25 @@ OPENLBM_C_API void openlbm_destroy(OpenLBMHandle* handle);
  * other threads cannot overwrite or race with a previously returned pointer.
  *
  * When handle is NULL, returns the thread-local error from the most recent
- * handleless or null-handle API failure on the calling thread (such as
- * openlbm_create(), openlbm_create_v2(), openlbm_create_v2_transient(),
- * openlbm_default_config_v2(), openlbm_experimental_weak_ft_damping_profiles(),
- * or any API function invoked with a NULL handle), or "null handle" if none.
+ * handleless or null-handle API failure on the calling thread, or "null handle"
+ * if none is recorded. Specifically:
+ * - Updated/cleared by handleless failable APIs (openlbm_create(),
+ *   openlbm_create_v2(), openlbm_create_v2_transient(),
+ *   openlbm_default_config_v2(), openlbm_experimental_weak_ft_damping_profiles()),
+ *   which clear the slot on entry and record a diagnostic message on failure.
+ * - Updated to "null handle" by every handle-taking API invoked with a NULL
+ *   handle, including both -1-returning functions and 0-returning size,
+ *   dimension, and capability queries (openlbm_memory_bytes(),
+ *   openlbm_get_precond_max_bytes(), openlbm_get_truncation(),
+ *   openlbm_get_nlat(), openlbm_get_nlon(), openlbm_get_nlev(),
+ *   openlbm_get_nmodes(), openlbm_get_state_size(), openlbm_is_grid_quadratic(),
+ *   openlbm_get_num_threads()).
+ * - Left unchanged by openlbm_last_error(), no-op destructors
+ *   (openlbm_destroy(NULL), openlbm_free_prepared_basic_state(NULL)),
+ *   openlbm_default_config(), pure process-wide metadata queries
+ *   (openlbm_version(), openlbm_supports_solver_type(),
+ *   openlbm_integrate_skips_null_info(), openlbm_avx2_analysis_panels_enabled()),
+ *   and API calls on non-NULL handles (which use that handle's own error slot).
  */
 OPENLBM_C_API const char* openlbm_last_error(const OpenLBMHandle* handle);
 
@@ -476,8 +491,11 @@ OPENLBM_C_API int openlbm_get_damping_profiles(const OpenLBMHandle* handle, doub
  *   bytes are populated. If out_cfg->struct_size exceeds sizeof(OpenLBMConfigV2),
  *   trailing bytes are zero-filled and out_cfg->struct_size is updated to the
  *   number of bytes populated.
- * - All scalar configuration fields are copied from the active handle config
- *   (with abi_version = OPENLBM_CONFIG_V2_ABI_VERSION and allow_aliased_grid = 0).
+ * - All scalar configuration fields are populated with the active effective
+ *   values of this handle (with abi_version = OPENLBM_CONFIG_V2_ABI_VERSION and
+ *   allow_aliased_grid = 0). In particular, nlat, nlon, and num_threads report
+ *   the effective resolved values matching openlbm_get_nlat(), openlbm_get_nlon(),
+ *   and openlbm_get_num_threads() rather than raw 0 ("auto") request sentinels.
  * - All array pointer fields (sigma, sigma_half, rayleigh_vor, rayleigh_div,
  *   newtonian_T) are always set to NULL; callers should fetch arrays via
  *   openlbm_get_grid(), openlbm_get_vertical_grid(), and

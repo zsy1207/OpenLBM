@@ -175,6 +175,85 @@ static int test_error_reporting(void) {
     CHECK(strcmp(openlbm_last_error(NULL), "null handle") == 0,
           "integrate_grid_from_state_ex(NULL) must set 'null handle'");
 
+    /* 2b. Zero-sentinel size, dimension, and capability queries must also overwrite stale
+     *     thread-local error with "null handle" when called with a NULL handle. */
+    CHECK(openlbm_create_v2(&bad_cfg) == NULL, "re-seed error");
+    CHECK(openlbm_memory_bytes(NULL) == 0, "memory_bytes(NULL) must return 0");
+    CHECK(strcmp(openlbm_last_error(NULL), "null handle") == 0,
+          "memory_bytes(NULL) must set 'null handle'");
+
+    CHECK(openlbm_create_v2(&bad_cfg) == NULL, "re-seed error");
+    CHECK(openlbm_get_precond_max_bytes(NULL) == 0, "get_precond_max_bytes(NULL) must return 0");
+    CHECK(strcmp(openlbm_last_error(NULL), "null handle") == 0,
+          "get_precond_max_bytes(NULL) must set 'null handle'");
+
+    CHECK(openlbm_create_v2(&bad_cfg) == NULL, "re-seed error");
+    CHECK(openlbm_get_truncation(NULL) == 0, "get_truncation(NULL) must return 0");
+    CHECK(strcmp(openlbm_last_error(NULL), "null handle") == 0,
+          "get_truncation(NULL) must set 'null handle'");
+
+    CHECK(openlbm_create_v2(&bad_cfg) == NULL, "re-seed error");
+    CHECK(openlbm_get_nlat(NULL) == 0, "get_nlat(NULL) must return 0");
+    CHECK(strcmp(openlbm_last_error(NULL), "null handle") == 0,
+          "get_nlat(NULL) must set 'null handle'");
+
+    CHECK(openlbm_create_v2(&bad_cfg) == NULL, "re-seed error");
+    CHECK(openlbm_get_nlon(NULL) == 0, "get_nlon(NULL) must return 0");
+    CHECK(strcmp(openlbm_last_error(NULL), "null handle") == 0,
+          "get_nlon(NULL) must set 'null handle'");
+
+    CHECK(openlbm_create_v2(&bad_cfg) == NULL, "re-seed error");
+    CHECK(openlbm_get_nlev(NULL) == 0, "get_nlev(NULL) must return 0");
+    CHECK(strcmp(openlbm_last_error(NULL), "null handle") == 0,
+          "get_nlev(NULL) must set 'null handle'");
+
+    CHECK(openlbm_create_v2(&bad_cfg) == NULL, "re-seed error");
+    CHECK(openlbm_get_nmodes(NULL) == 0, "get_nmodes(NULL) must return 0");
+    CHECK(strcmp(openlbm_last_error(NULL), "null handle") == 0,
+          "get_nmodes(NULL) must set 'null handle'");
+
+    CHECK(openlbm_create_v2(&bad_cfg) == NULL, "re-seed error");
+    CHECK(openlbm_get_state_size(NULL) == 0, "get_state_size(NULL) must return 0");
+    CHECK(strcmp(openlbm_last_error(NULL), "null handle") == 0,
+          "get_state_size(NULL) must set 'null handle'");
+
+    CHECK(openlbm_create_v2(&bad_cfg) == NULL, "re-seed error");
+    CHECK(openlbm_is_grid_quadratic(NULL) == 0, "is_grid_quadratic(NULL) must return 0");
+    CHECK(strcmp(openlbm_last_error(NULL), "null handle") == 0,
+          "is_grid_quadratic(NULL) must set 'null handle'");
+
+    CHECK(openlbm_create_v2(&bad_cfg) == NULL, "re-seed error");
+    CHECK(openlbm_get_num_threads(NULL) == 0, "get_num_threads(NULL) must return 0");
+    CHECK(strcmp(openlbm_last_error(NULL), "null handle") == 0,
+          "get_num_threads(NULL) must set 'null handle'");
+
+    /* 2c. Non-updating APIs (destructors, legacy default_config, pure process metadata, and
+     *     non-NULL handle operations) must leave the thread-local NULL-handle error intact. */
+    OpenLBMConfigV2 valid_cfg;
+    CHECK(openlbm_default_config_v2(&valid_cfg, sizeof(valid_cfg), 5, 3) == 0,
+          "default_config_v2 for valid handle should succeed");
+    valid_cfg.num_threads = 1;
+    OpenLBMHandle* h_valid = openlbm_create_v2_transient(&valid_cfg);
+    CHECK(h_valid != NULL, "create_v2_transient for valid handle should succeed");
+
+    CHECK(openlbm_create_v2(&bad_cfg) == NULL, "re-seed error for non-updating checks");
+    CHECK(strstr(openlbm_last_error(NULL), "abi_version") != NULL,
+          "seeded creation error must be present");
+    openlbm_destroy(NULL);
+    openlbm_free_prepared_basic_state(NULL);
+    openlbm_default_config(NULL, 5, 3);
+    (void)openlbm_version();
+    (void)openlbm_supports_solver_type(OPENLBM_SOLVER_GMRES);
+    (void)openlbm_integrate_skips_null_info();
+    (void)openlbm_avx2_analysis_panels_enabled();
+    CHECK(openlbm_get_state_size(h_valid) > 0, "valid handle state_size must be positive");
+    CHECK(openlbm_get_config_v2(h_valid, NULL) == -1, "valid handle NULL out_cfg must fail");
+    CHECK(strstr(openlbm_last_error(h_valid), "out_cfg") != NULL,
+          "valid handle error must be recorded on handle");
+    CHECK(strstr(openlbm_last_error(NULL), "abi_version") != NULL,
+          "non-updating APIs and valid-handle calls must preserve thread-local NULL error");
+    openlbm_destroy(h_valid);
+
     /* 3. Handleless openlbm_experimental_weak_ft_damping_profiles() error reporting */
     CHECK(openlbm_create_v2(&bad_cfg) == NULL, "re-seed error");
     CHECK(openlbm_experimental_weak_ft_damping_profiles(0, NULL, NULL, NULL, NULL, NULL) == -1,
@@ -564,6 +643,66 @@ static int test_config_and_mode_queries(void) {
         rc = 1;
         goto cleanup;
     }
+
+    /* 5. Auto-configured sentinels (nlat=0, nlon=0, num_threads=0) must report effective
+     *    resolved values matching openlbm_get_nlat/nlon/num_threads and round-trip cleanly. */
+    OpenLBMConfigV2 auto_cfg;
+    if (openlbm_default_config_v2(&auto_cfg, sizeof(auto_cfg), 5, 3) != 0 || auto_cfg.nlat != 0 ||
+        auto_cfg.nlon != 0 || auto_cfg.num_threads != 0) {
+        fprintf(stderr, "FAIL: default_config_v2 should initialize auto sentinels to 0\n");
+        rc = 1;
+        goto cleanup;
+    }
+    OpenLBMHandle* h_auto = openlbm_create_v2_transient(&auto_cfg);
+    if (!h_auto) {
+        fprintf(stderr, "FAIL: create_v2_transient with auto config failed: %s\n",
+                openlbm_last_error(NULL));
+        rc = 1;
+        goto cleanup;
+    }
+    OpenLBMConfigV2 got_auto;
+    memset(&got_auto, 0, sizeof(got_auto));
+    got_auto.struct_size = sizeof(got_auto);
+    if (openlbm_get_config_v2(h_auto, &got_auto) != 0) {
+        fprintf(stderr, "FAIL: openlbm_get_config_v2 on auto handle failed: %s\n",
+                openlbm_last_error(h_auto));
+        openlbm_destroy(h_auto);
+        rc = 1;
+        goto cleanup;
+    }
+    const int eff_nlat = openlbm_get_nlat(h_auto);
+    const int eff_nlon = openlbm_get_nlon(h_auto);
+    const int eff_threads = openlbm_get_num_threads(h_auto);
+    if (eff_nlat != 8 || eff_nlon != 16 || eff_threads < 1 || got_auto.truncation != 5 ||
+        got_auto.nlev != 3 || got_auto.nlat != eff_nlat || got_auto.nlon != eff_nlon ||
+        got_auto.num_threads != eff_threads) {
+        fprintf(stderr,
+                "FAIL: openlbm_get_config_v2 auto handle returned (%d, %d, %d), expected effective "
+                "(%d, %d, %d)\n",
+                got_auto.nlat, got_auto.nlon, got_auto.num_threads, eff_nlat, eff_nlon,
+                eff_threads);
+        openlbm_destroy(h_auto);
+        rc = 1;
+        goto cleanup;
+    }
+    OpenLBMHandle* h_clone = openlbm_create_v2_transient(&got_auto);
+    if (!h_clone) {
+        fprintf(stderr, "FAIL: round-trip create_v2_transient(&got_auto) failed: %s\n",
+                openlbm_last_error(NULL));
+        openlbm_destroy(h_auto);
+        rc = 1;
+        goto cleanup;
+    }
+    if (openlbm_get_nlat(h_clone) != eff_nlat || openlbm_get_nlon(h_clone) != eff_nlon ||
+        openlbm_get_num_threads(h_clone) != eff_threads) {
+        fprintf(stderr, "FAIL: round-trip handle effective settings mismatch\n");
+        openlbm_destroy(h_clone);
+        openlbm_destroy(h_auto);
+        rc = 1;
+        goto cleanup;
+    }
+    openlbm_destroy(h_clone);
+    openlbm_destroy(h_auto);
 
 cleanup:
     openlbm_destroy(h_full);
