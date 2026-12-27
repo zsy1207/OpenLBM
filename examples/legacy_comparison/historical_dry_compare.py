@@ -451,7 +451,11 @@ def integrate_history(model, c, d):
         )
         require(np.array_equal(stepper.packed_forcing, forcing), "stepper forcing differs")
         counts, durations, midpoints = sampling(c["dt_sec"], c["nsteps"])
-        fields = {key: [] for key in PRIMARY}
+        # The trusted sample clock fixes the leading dimension. Write each verified
+        # day directly into its final slot; retaining a list and stacking it
+        # would hold two complete trajectories at once.
+        require(len(counts) == c["days"], "historical day count differs")
+        fields = {}
         count_log, duration_log, midpoint_log = [], [], []
         for i, day in enumerate(stepper.days(total_days=c["days"])):
             require(i < c["days"] and day.day_index == i, "daily sequence differs")
@@ -472,11 +476,14 @@ def integrate_history(model, c, d):
                 and calls == expected_steps + 2,
                 "actual bootstrap / nominal operator call count differs",
             )
-            for key in fields:
+            for key in PRIMARY:
                 shape = (
                     (c["nlat"], c["nlon"]) if key == "ps_Pa" else (c["nlev"], c["nlat"], c["nlon"])
                 )
-                fields[key].append(finite(getattr(day, key), key, shape)[..., ::-1, :].copy())
+                values = finite(getattr(day, key), key, shape)
+                if i == 0:
+                    fields[key] = np.empty((len(counts), *shape), dtype=values.dtype)
+                fields[key][i] = values[..., ::-1, :]
         require(
             len(count_log) == c["days"] and calls == c["nsteps"] + 2, "incomplete historical run"
         )
@@ -488,7 +495,7 @@ def integrate_history(model, c, d):
             "previous_pressure_anomaly_pa",
         ):
             finite(getattr(checkpoint, key), key)
-        out = {key: np.stack(v) for key, v in fields.items()}
+        out = fields
         out.update({key: d[key] for key in AXES})
         out.update(
             day_sample_count=np.array(count_log),

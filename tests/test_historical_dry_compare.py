@@ -375,6 +375,41 @@ def test_synthetic_native_clock_and_orientation(driver):
         assert gate["passed"] and gate["fields"]["ps_Pa"]["units"] == "Pa"
 
 
+def test_collected_daily_fields_own_north_first_storage(driver, monkeypatch):
+    from openlbm.legacy_tintgr import LegacyTintgrDry
+
+    original_days = LegacyTintgrDry.days
+    days_seen = []
+
+    def observed_days(self, **kwargs):
+        for day in original_days(self, **kwargs):
+            days_seen.append(day)
+            yield day
+
+    monkeypatch.setattr(LegacyTintgrDry, "days", observed_days)
+    model, c, d = synthetic_setup(driver)
+    with model, pytest.warns(UserWarning, match="sub-truncation power"):
+        actual, _, _ = driver.integrate_history(model, c, d)
+    assert len(days_seen) == c["days"] == 2
+    for key in ("u", "v", "T", "ps_Pa"):
+        result = actual[key]
+        assert result.dtype == np.float64 and result.flags.c_contiguous
+        assert result.flags.owndata and result.flags.writeable
+        for i, day in enumerate(days_seen):
+            raw = getattr(day, key)
+            assert not np.shares_memory(result, raw)
+            np.testing.assert_array_equal(
+                result[i].view(np.uint64), raw[..., ::-1, :].view(np.uint64)
+            )
+
+
+def test_collect_rejects_inconsistent_number_of_days(driver):
+    model, c, d = synthetic_setup(driver)
+    with model, pytest.warns(UserWarning, match="sub-truncation power"):
+        with pytest.raises(ValueError, match="historical day count differs"):
+            driver.integrate_history(model, {**c, "days": c["days"] + 1}, d)
+
+
 @pytest.mark.parametrize("defect", ["wrong_scheme", "wind_forcing", "latitude_reverse", "damping"])
 def test_native_input_rejects_synthetic_defects(driver, defect):
     model, c, d = synthetic_setup(driver, wrong_scheme=defect == "wrong_scheme")
