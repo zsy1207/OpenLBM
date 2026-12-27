@@ -121,12 +121,20 @@ jobs:
           sccache --stop-server || true
 
   cpp-tests:
-    name: C++ libraries and CTest (${{ matrix.os }})
+    name: C++ libraries and CTest (${{ matrix.os }}, ${{ matrix.compiler }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            compiler: gcc
+          - os: ubuntu-latest
+            compiler: clang
+          - os: windows-latest
+            compiler: msvc
+          - os: windows-latest
+            compiler: clang-cl
 
     steps:
       - name: Checkout repository
@@ -139,12 +147,14 @@ jobs:
 
       - name: Install C++ build dependencies (Ubuntu)
         if: runner.os == 'Linux'
+        shell: bash
         run: |
+          packages=(ccache cmake g++)
+          if [[ "${{ matrix.compiler }}" == "clang" ]]; then
+            packages+=(clang libomp-dev)
+          fi
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            ccache \
-            cmake \
-            g++
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
           test -d /usr/lib/ccache
           echo "/usr/lib/ccache" >> "$GITHUB_PATH"
 
@@ -153,25 +163,29 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ runner.os }}-cpp-ccache-v2-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp', 'tests/*.c') }}
+          key: ${{ runner.os }}-cpp-${{ matrix.compiler }}-ccache-v2-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp', 'tests/*.c') }}
           restore-keys: |
-            ${{ runner.os }}-cpp-ccache-v2-
+            ${{ runner.os }}-cpp-${{ matrix.compiler }}-ccache-v2-
 
       - name: Cache sccache compiler objects (Windows)
         if: runner.os == 'Windows'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.SCCACHE_DIR }}
-          key: ${{ runner.os }}-cpp-sccache-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp', 'tests/*.c') }}
+          key: ${{ runner.os }}-cpp-${{ matrix.compiler }}-sccache-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp', 'tests/*.c') }}
           restore-keys: |
-            ${{ runner.os }}-cpp-sccache-
+            ${{ runner.os }}-cpp-${{ matrix.compiler }}-sccache-
 
       - name: Configure and build C++ libraries and tests with CMake (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          compiler_args=()
+          if [[ "${{ matrix.compiler }}" == "clang" ]]; then
+            compiler_args=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
+          fi
           ccache -z
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENLBM_WERROR=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENLBM_WERROR=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache "${compiler_args[@]}"
           cmake --build build --config Release --parallel
           ccache -s -v
 
@@ -179,10 +193,31 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
+          compiler_args=()
+          if [[ "${{ matrix.compiler }}" == "clang-cl" ]]; then
+            if ! command -v clang-cl >/dev/null 2>&1; then
+              candidates=("/c/Program Files/LLVM/bin")
+              if [[ -n "${VCToolsInstallDir:-}" ]]; then
+                candidates+=("$(cygpath -u "${VCToolsInstallDir}")/../../Llvm/x64/bin")
+              fi
+              for candidate in "${candidates[@]}"; do
+                if [[ -x "${candidate}/clang-cl.exe" ]]; then
+                  export PATH="${candidate}:${PATH}"
+                  cygpath -w "${candidate}" >> "$GITHUB_PATH"
+                  break
+                fi
+              done
+            fi
+            command -v clang-cl
+            clang-cl --version
+            export CC=clang-cl
+            export CXX=clang-cl
+            compiler_args=(-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl)
+          fi
           bash .github/scripts/run_with_sccache.sh bash -euo pipefail -c '
-            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENLBM_WERROR=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENLBM_WERROR=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded "$@"
             cmake --build build --config Release --parallel
-          '
+          ' _ "${compiler_args[@]}"
           sccache --stop-server || true
 
       - name: Run C++ unit and API tests with CTest
