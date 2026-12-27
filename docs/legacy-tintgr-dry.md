@@ -108,10 +108,10 @@ with DryLBM(
     assert second.duration_seconds == 86400
 ```
 
-*(v0.3.0)*: `dt`, `f_spec`, and `history` are the canonical parameter
+*(v1.0.0)*: `dt`, `f_spec`, and `history` are the canonical parameter
 names (`delta` and `state` remain accepted as backward-compatible aliases emitting
 `DeprecationWarning`). `LegacyDryDay` exposes canonical `.ps` (and `.to_grid_dict()`
-returning `{'u', 'v', 'T', 'ps'}`) alongside `.ps_Pa`; across the legacy AIM
+returning `{'u', 'v', 'T', 'ps'}` by default) alongside `.ps_Pa`; across the legacy AIM
 grid-response mappings (`LegacyAIMDry.grid_response`), `'ps'` is canonical and
 `'ps_Pa'` is deprecated.
 
@@ -124,6 +124,84 @@ bootstrap. Nonzero direct pressure forcing is deliberately not yet
 supported by this compatibility entry point; the lower-level
 `LegacyTwoLevelTime` remains available for separately tested
 time-mechanism studies.
+
+## Full dry historical daily outputs (opt-in)
+
+Inside the managed model session above:
+
+```python
+day = next(historical.days(total_days=1, diagnostics=True))
+fields = day.to_grid_dict()
+assert set(fields) == {"u", "v", "T", "ps", "psi", "chi", "W", "Z"}
+model.to_netcdf("daily_full.nc", fields)
+```
+
+The extra fields are on the model's native Gaussian grid and user sigma
+order. They are **diagnostic perturbations**, not additional prognostic
+variables and not a moist extension. Ordinary dry operators, solvers and
+the default four-field historical daily output are unchanged.
+
+| field | units | historical observation convention |
+| --- | --- | --- |
+| `psi` | m²/s | streamfunction, inverse horizontal Laplacian of vorticity, zero global mode |
+| `chi` | m²/s | velocity potential, inverse horizontal Laplacian of divergence, zero global mode |
+| `W` | Pa/s | full-level pressure velocity perturbation, old OMGF (multiply its hPa/s by 100); negative pressure-velocity anomaly signifies anomalous ascent |
+| `Z` | m | hydrostatic geopotential height perturbation at native sigma, zero lower-boundary height |
+
+The old simultaneous spectral potential diagnostics were emitted for both
+GA (current) **and** GB (retained filtered previous) within each nominal
+step. The daily streamfunction and potential are the inverse Laplacian of
+the mean of these two slots. Each accepted sample contributes twice to the
+potential numerator and normalization, so
+`day.psi_chi_sample_count == 2 * day.sample_count` and
+`day.psi_chi_duration_seconds == 2 * day.duration_seconds`; the latter is
+an averaging weight, not model elapsed time. W and Z use current GA only,
+like u/v/T/physical Ps. Exclude the zero-weight initial sample and the
+terminal clock as before: 71/72 GA samples and 142/144 potential
+contributions at 20-minute steps. Terminal GA/GB checkpoint fields are
+not old terminal W/Z/psi/chi observations.
+
+For W, reorder the sigma geometry to surface-first for this explanation.
+Let $A'=\mathbf{v}'\cdot\nabla\ln\bar{p}_s+
+\bar{\mathbf{v}}\cdot\nabla\pi'$ and
+$A_0=\bar{\mathbf{v}}\cdot\nabla\ln\bar{p}_s$, with $D'$ and
+$D_0$ the spherical divergence. Define the full-level coefficient for
+either pair $(A,D)$ as
+
+```math
+C_k = \sigma_k A_k - \sum_{j>k}\Delta\sigma_j(D_j+A_j)
+      -(\sigma_k-h_{k+1})(D_k+A_k).
+```
+
+Then $W'_k=\bar p_s C'_k+\delta p_s C_{0,k}$, in Pa/s. This is
+the old full-level pressure velocity, **not** the AS thermodynamic
+mass-adjoint $\omega/p$ matrix, nor geometrical vertical velocity in
+m/s. The background is fixed; each accepted current physical anomaly
+$\delta p_s$ is separately stored/accumulated, and
+$\pi'=\log(1+\delta p_s/\bar p_s)$ is evaluated **at each accepted
+sample before averaging**. The remaining diagnostic is linear in mean
+winds/divergence, mean log pressure and mean physical pressure separately:
+evaluate the spherical derivatives and vertical sum once per day. In
+general $\langle\log(1+\delta p_s/\bar p_s)\rangle$ is not the log
+of the daily mean physical pressure. Do not reconstruct old W from a
+four-field daily archive alone. Z follows the native verified AS
+hydrostatic matrix $Z'=GT'/g$; a constant lower-surface height is zero
+in this perturbation diagnostic, and no surface-pressure correction is
+added.
+
+Use `model.to_netcdf`, `model.to_xarray`, or `model.to_grib` with this
+mapping. Retain the day index, nominal midpoint, both sample counts
+and both normalization durations separately: the plain grid dictionary
+contains arrays, not the observation clock. GRIB2 writes the standard streamfunction, velocity-potential,
+pressure-velocity and geopotential-height-anomaly parameters. The height
+values retain the configured model gravity (no silent conversion to
+standard gravity); GRIB geopotential metre (gpm) labels and missing
+configuration metadata must not be mistaken for a different numerical
+convention. Prefer NetCDF/xarray for preserving the actual model constants.
+The optional disk-backed `write_daily_npz(..., diagnostics=True)` collector and the June 2022 recipe
+use unit-explicit archive member names `psi_m2_s`, `chi_m2_s`,
+`w_Pa_s`, and `z_m`. Publication claims require separate actual old
+eight-field validation; these equations alone do not certify agreement.
 
 ## What the optional method changes
 

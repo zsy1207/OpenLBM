@@ -21,18 +21,18 @@ openlbm info -T 7 -L 5
 
 Prebuilt `py3-none` binary wheels cover Linux (`manylinux_2_28_x86_64`) and 64-bit Windows (`win_amd64`) with **no C++ compiler required**, and install runtime dependencies (`numpy`, `netCDF4`, `xarray`, and `eccodes`) automatically. On macOS and Linux `aarch64`, `pip` builds from source using a C++20 compiler with **OpenMP** and CMake (macOS Apple Clang requires an OpenMP runtime such as Homebrew `libomp`, or Homebrew GCC).
 
-This guide describes OpenLBM **0.3.0**. Check [PyPI](https://pypi.org/project/openlbm/) or the [GitHub releases](https://github.com/zsy1207/OpenLBM/releases) for the version actually available. Features described here may not be available in older wheels. For a not-yet-published version, install the matching source checkout or a verified candidate wheel instead.
+This guide describes OpenLBM **1.0.0**. Check [PyPI](https://pypi.org/project/openlbm/) or the [GitHub releases](https://github.com/zsy1207/OpenLBM/releases) for the version actually available. Features described here may not be available in older wheels. For a not-yet-published version, install the matching source checkout or a verified candidate wheel instead.
 
 The Linux x86-64 wheel requires glibc 2.28 or newer; CentOS 7 (glibc 2.17) cannot use this wheel. No CentOS 7 wheel compatibility is promised.
 
-For direct installation, download the wheel for the target version and platform from its GitHub Release, verify it as described below, and install the downloaded file. For example, for 0.3.0 once its release assets are available:
+For direct installation, download the wheel for the target version and platform from its GitHub Release, verify it as described below, and install the downloaded file. For example, for 1.0.0 once its release assets are available:
 
 ```bash
 # Linux (x86_64, glibc >= 2.28)
-python3 -m pip install ./openlbm-0.3.0-py3-none-manylinux_2_28_x86_64.whl
+python3 -m pip install ./openlbm-1.0.0-py3-none-manylinux_2_28_x86_64.whl
 
 # Windows (64-bit)
-python -m pip install ./openlbm-0.3.0-py3-none-win_amd64.whl
+python -m pip install ./openlbm-1.0.0-py3-none-win_amd64.whl
 ```
 
 For editable development from a local checkout (adding test, lint, and formatting tools):
@@ -107,7 +107,7 @@ saved basic state using `from_netcdf`, `from_xarray`, or `from_grib`; it is not 
 persisted physical state or a total memory limit. Older native libraries raise
 `NotImplementedError`. See [Solver memory](docs/building-from-source.md#solver-memory).
 
-Since v0.3.0, `DryLBM` supports any 5-smooth longitude count
+Since v1.0.0, `DryLBM` supports any 5-smooth longitude count
 (`nlon = 2^a * 3^b * 5^c >= 4` and `>= 2*T + 2`) via a mixed-radix 2/3/5 Stockham FFT
 and defaults to `grid_sizing=GridSizingMode.SMOOTH` (`"smooth"`), selecting the
 smallest even 5-smooth quadratic grid (e.g., T31 `48x96`, T63 `96x192`, T106
@@ -116,7 +116,7 @@ unchanged). To reproduce `v0.1`/`v0.2.0` power-of-two default grids (such as T31
 `64x128` or T63 `128x256`) or match existing checkpoints and forcing grids, pass
 `grid_sizing=GridSizingMode.LEGACY_POW2` (`"legacy_pow2"`) or explicit `nlat`/`nlon`;
 `DryLBM.from_netcdf()`, `from_xarray()`, and `from_grib()` reload saved files on
-their exact stored grid. See [Migrating to v0.3](docs/migration-v0.2.md#smooth-default-grids--mixed-radix-fft).
+their exact stored grid. See [Migrating to v1.0](docs/migration-v0.2.md#smooth-default-grids--mixed-radix-fft).
 
 ## Command-Line Interface
 
@@ -148,7 +148,7 @@ If integration produces a non-finite state, residual, or output field, `openlbm 
 
 ### Additional CLI Options
 
-OpenLBM v0.3.0 also provides:
+OpenLBM v1.0.0 also provides:
 
 - `openlbm prepare` to regrid pressure-level or hybrid-sigma-pressure reanalysis NetCDF files onto native OpenLBM sigma and Gaussian grids (providing `--surface-file` enables 2 m / 10 m near-surface anchors automatically unless `--no-surface-anchors` is passed; `--demo` runs an in-memory self-check).
 - File-aware `openlbm info <file>` (with optional `--json`) to inspect NetCDF4 or GRIB2 grid dimensions, vertical coordinates, sigma range, persisted physics metadata, and non-SI unit advisories without constructing a solver.
@@ -180,7 +180,7 @@ openlbm integrate --basic-state basic_state.nc --initial-state trajectory.nc --t
 ### Residual Norms, Migration & Stored Metadata
 
 Steady solves in Python and `openlbm solve` now default to `residual_norm="energy_scaled"` (pass `residual_norm="unscaled"` / `--residual-norm unscaled` for legacy v0.1 Euclidean 2-norm tolerances) and record full scaled, unscaled, and per-equation residual metadata.
-See [Migrating to v0.3](docs/migration-v0.2.md#residual-norms--stored-metadata) for Python/CLI migration and metadata details, and [Building from source — C ABI, C++ API & Versioning Policy](docs/building-from-source.md#c-abi-c-api--versioning-policy) for C entry-point compatibility.
+See [Migrating to v1.0](docs/migration-v0.2.md#residual-norms--stored-metadata) for Python/CLI migration and metadata details, and [Building from source — C ABI, C++ API & Versioning Policy](docs/building-from-source.md#c-abi-c-api--versioning-policy) for C entry-point compatibility.
 
 ## Core I/O
 
@@ -261,17 +261,18 @@ Installed wheel and package users can prepare pressure-level or hybrid-sigma-pre
 ### Variable Naming, CF Metadata & Forcing Migration
 
 Basic-state loaders accept canonical names (`u`, `v`, `T`, `ps`) and CF-1.8 geographic aliases, while forcing loaders require explicit tendency names (`forcing_vor`, `forcing_div`, `forcing_T`, `forcing_ps`), tendency aliases, or CF tendency metadata in SI units on sigma levels.
-See [Migrating to v0.3](docs/migration-v0.2.md#variable-naming-cf-metadata--forcing-migration) for legacy bare forcing migration, ambiguous `q`/`Q`/`q1` rules, unit conversion, and vertical-level validation.
+See [Migrating to v1.0](docs/migration-v0.2.md#variable-naming-cf-metadata--forcing-migration) for legacy bare forcing migration, ambiguous `q`/`Q`/`q1` rules, unit conversion, and vertical-level validation.
 
 ### Vertical Discretization, Legacy Files & GRIB2 Compatibility
 
 New `DryLBM(...)` models default to `VerticalScheme.SIMMONS_BURRIDGE` (with optional `LEGACY_MIDPOINT` and `ARAKAWA_SUAREZ`). `model.to_netcdf()` and `model.to_xarray()` persist `sigma_half`, `vertical_scheme`, and `hdiff_momentum_mode` as well as damping/hyper-diffusion settings (`damping_preset`, `hdiff_order`, `hdiff_efold_sec`, `pi_damping`, 1D damping profiles `rayleigh_vor`/`rayleigh_div`/`newtonian_T`) and custom `physical_constants` (`physical_constants_*` attributes for `radius`, `omega`, `gravity`, `r_gas`, `cp`, `p_ref`), so `from_netcdf()`/`from_xarray()` restore them automatically (explicit keyword arguments override persisted attributes; runtime options such as `transient_only`, `num_threads`, and TINTGR history are not persisted). Legacy v0.1 files and GRIB2 default to `LEGACY_MIDPOINT` with arithmetic-midpoint interfaces, `HdiffMomentumMode.LEGACY`, and default damping and Earth constants unless specified (`model.to_grib()` warns on non-default settings or custom `physical_constants`).
-See [Migrating to v0.3](docs/migration-v0.2.md#vertical-discretization-legacy-files--grib2-compatibility) for full I/O compatibility details and [Building from source — C ABI, C++ API & Versioning Policy](docs/building-from-source.md#c-abi-c-api--versioning-policy) for C ABI v1/v2 layout and feature detection.
+See [Migrating to v1.0](docs/migration-v0.2.md#vertical-discretization-legacy-files--grib2-compatibility) for full I/O compatibility details and [Building from source — C ABI, C++ API & Versioning Policy](docs/building-from-source.md#c-abi-c-api--versioning-policy) for C ABI v1/v2 layout and feature detection.
 
 ## Documentation Index
 
 ### Scientific Formulation & Experiments
 - [Dry primitive equations and linearization](docs/equations.md) — Model equations, vertical discretization, and physical sign and unit conventions.
+- [Historical full-output qualification (development snapshot)](docs/scientific-diagnostic-validation-e6d3804.md) — Independently verified W/Z and paired streamfunction/velocity-potential comparisons; not a final v1.0.0 artifact receipt.
 - [Independent historical dry validation (development snapshot)](docs/scientific-validation-53b7.md) — Four actual fixed-input old/new cases and quantitative errors; distinct from final release-artifact acceptance.
 - [ERA5 June 2022 historical dry example](docs/june2022-dry.md) — Reproducible monthly input preparation and 30-day T42L20 compatibility integration with reconstructed heating (not the original Fu experiment).
 - [Reanalysis-driven transient experiments and reconstruction limits](docs/reanalysis_experiments.md) — October 2010 stability diagnostics, Fu et al. (2024) figure-derived heating candidates, and user-supplied-data workflows.
@@ -291,7 +292,7 @@ See [Migrating to v0.3](docs/migration-v0.2.md#vertical-discretization-legacy-fi
 - [Fu et al. (2024) heating reconstruction example](examples/reconstruct_fu_forcing.py) — Constrained heating candidate digitization script from user-supplied Fig. S8 EPS.
 
 ### Building, Migration, Verification & Benchmarks
-- [Migrating to v0.3](docs/migration-v0.2.md) — Residual-norm defaults, CF metadata and forcing-variable rules, vertical-scheme defaults, and NetCDF4/xarray/GRIB2 compatibility.
+- [Migrating to v1.0](docs/migration-v0.2.md) — Residual-norm defaults, CF metadata and forcing-variable rules, vertical-scheme defaults, and NetCDF4/xarray/GRIB2 compatibility.
 - [Building from source](docs/building-from-source.md) — Linux/Windows source builds, CMake integration, Windows DLL ABI caveats, portable wheel flags, solver memory tables, and C ABI/C++ versioning policy.
 - [Verifying release downloads](docs/release-verification.md) — Linux (bash) and Windows (PowerShell) SHA-256 checksum and SLSA build provenance verification scripts.
 - [Historical benchmark report and projected dense baseline](docs/historical-benchmarks.md) — Superseded benchmark tables, dense baseline projections, OpenMP thread scaling, and I/O throughput measurements.

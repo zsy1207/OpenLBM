@@ -302,8 +302,22 @@ def test_field_metadata_covers_dry_lbm() -> None:
 
 def test_field_metadata_shape() -> None:
     expected_2d = {"ps", "lnps", "forcing_ps"}
-    expected_3d = {"u", "v", "T", "vor", "div", "forcing_vor", "forcing_div", "forcing_T"}
+    expected_3d = {
+        "u",
+        "v",
+        "T",
+        "vor",
+        "div",
+        "psi",
+        "chi",
+        "W",
+        "Z",
+        "forcing_vor",
+        "forcing_div",
+        "forcing_T",
+    }
     assert set(FIELD_META) == expected_2d | expected_3d
+    assert len({meta["grib2"] for meta in FIELD_META.values()}) == len(FIELD_META)
 
     for name, meta in FIELD_META.items():
         assert isinstance(meta["long_name"], str) and meta["long_name"]

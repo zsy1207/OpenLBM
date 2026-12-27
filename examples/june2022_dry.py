@@ -492,7 +492,9 @@ def run(args):
             div_tau_days=1000.0,
             temperature_tau_days=1000.0,
         )
-        days = historical.days(total_days=args.days)
+        full_diagnostics = args.diagnostics
+        diagnostic_clock = []
+        days = historical.days(total_days=args.days, diagnostics=full_diagnostics)
         for i, day in enumerate(days):
             require(
                 operation_calls == (i + 1) * DAY // DT + 2, "Wrong historical operator-call count"
@@ -505,6 +507,28 @@ def run(args):
                 "Historical daily aggregation clock differs",
             )
             f = {k: getattr(day, k)[..., ::-1, :].copy() for k in ("u", "v", "T", "ps_Pa")}
+            if full_diagnostics:
+                require(
+                    day.psi_chi_sample_count == 2 * day.sample_count
+                    and day.psi_chi_duration_seconds == 2 * day.duration_seconds,
+                    "Historical paired potential aggregation differs",
+                )
+                for key, attr in (
+                    ("w_Pa_s", "W"),
+                    ("z_m", "Z"),
+                    ("psi_m2_s", "psi"),
+                    ("chi_m2_s", "chi"),
+                ):
+                    value = getattr(day, attr)
+                    require(value is not None and value.shape == f["T"].shape, "Missing diagnostic")
+                    f[key] = value[..., ::-1, :].copy()
+                diagnostic_clock.append(
+                    dict(
+                        day_index=i,
+                        psi_chi_sample_count=day.psi_chi_sample_count,
+                        psi_chi_duration_seconds=day.psi_chi_duration_seconds,
+                    )
+                )
             require(all(np.isfinite(a).all() for a in f.values()), "Non-finite response")
             name = f"day-{i + 1:02d}.npz"
             np.savez_compressed(args.output / name, **f)
@@ -580,6 +604,14 @@ def run(args):
             outputs=outputs,
             scope="OpenLBM-only run, not an old/new comparison or exact paper reproduction",
         )
+    if full_diagnostics:
+        receipt["dry_diagnostic_units"] = {
+            "w_Pa_s": "Pa s-1",
+            "z_m": "m",
+            "psi_m2_s": "m2 s-1",
+            "chi_m2_s": "m2 s-1",
+        }
+        receipt["paired_potential_clock"] = diagnostic_clock
     save_json(args.output / "run.json", receipt)
 
 
@@ -597,6 +629,11 @@ def main():
     for key in ("prepared", "output"):
         a.add_argument("--" + key, type=Path, required=True)
     a.add_argument("--days", type=int, choices=(1, 30), default=1)
+    a.add_argument(
+        "--diagnostics",
+        action="store_true",
+        help="Include historical psi/chi, full-level pressure velocity W and height Z",
+    )
     a.add_argument("--allow-new-input", action="store_true")
     a.set_defaults(func=run)
     args = p.parse_args()

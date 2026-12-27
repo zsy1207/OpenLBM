@@ -161,6 +161,7 @@ def _read_netcdf_for_convert(
 
     from .io import (
         _COORD_ALIASES,
+        _DRY_DIAGNOSTIC_FIELDS,
         DEFAULT_MAX_IO_BYTES,
         _apply_derived_vertical_coord_type,
         _classify_3d_field,
@@ -284,7 +285,12 @@ def _read_netcdf_for_convert(
             name: len(shape) - (1 if has_time[name] else 0) for name, shape in meta_shapes.items()
         }
         names_3d = [name for name in meta_shapes if spatial_ndim[name] == 3]
-        model_3d = [name for name in names_3d if _known_role(name, meta_attrs.get(name, {}))]
+        model_3d = [
+            name
+            for name in names_3d
+            if (role := _known_role(name, meta_attrs.get(name, {})))
+            and role not in _DRY_DIAGNOSTIC_FIELDS
+        ]
         resolved_sigma = sigma
         if model_3d:
             if resolved_sigma is None:
@@ -452,7 +458,7 @@ def _select_sigma_fields(
     """
     import numpy as np
 
-    from .io import _known_role
+    from .io import _DRY_DIAGNOSTIC_FIELDS, _known_role
     from .model import _resolve_selected_sigma, _validate_vertical_coord_types
 
     level_types = data.get("var_vertical_coord_types") or {}
@@ -469,7 +475,12 @@ def _select_sigma_fields(
     has_time = {name: _has_leading_time_axis(name, arr, data) for name, arr in fields.items()}
     spatial_ndim = {name: arr.ndim - (1 if has_time[name] else 0) for name, arr in fields.items()}
     names_3d = [name for name in fields if spatial_ndim[name] == 3]
-    model_3d = [name for name in names_3d if _known_role(name, var_attrs.get(name, {}))]
+    model_3d = [
+        name
+        for name in names_3d
+        if (role := _known_role(name, var_attrs.get(name, {})))
+        and role not in _DRY_DIAGNOSTIC_FIELDS
+    ]
     sigma = data.get("sigma")
     if model_3d:
         validate_level_types(model_3d)

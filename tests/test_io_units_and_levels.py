@@ -1201,3 +1201,51 @@ def test_singleton_valid_time_without_coord_retained_netcdf_and_xarray(
     forcing_xr = model.read_forcing_xarray(ds_f)
     np.testing.assert_allclose(forcing_xr["forcing_T"], q_ref)
     np.testing.assert_allclose(forcing_xr["forcing_ps"], fps_ref)
+
+
+@pytest.mark.grib
+@pytest.mark.parametrize("same_levels", [False, True])
+@pytest.mark.parametrize("conflict", ["duplicate", "snapshot"])
+def test_optional_historical_grib_diagnostic_conflicts_are_selection_scoped(
+    tmp_path: Path, model: DryLBM, state, same_levels, conflict
+):
+    """Ignore off-grid optional diagnostics but refuse ambiguous selected W."""
+    ec = pytest.importorskip("eccodes")
+    sigma = model.sigma if same_levels else np.array([1.0, 0.75, 0.5, 0.25])
+    core = tmp_path / "core.grib2"
+    extra = tmp_path / "extra.grib2"
+    write_grib(core, state, sigma=model.sigma, lat=model.lat, lon=model.lon)
+    write_grib(
+        extra,
+        {"W": np.full_like(state["T"], 1e-3)},
+        sigma=sigma,
+        lat=model.lat,
+        lon=model.lon,
+    )
+    with extra.open("rb") as fin, core.open("ab") as fout:
+        i = 0
+        while (h := ec.codes_grib_new_from_file(fin)) is not None:
+            if conflict == "snapshot" and i:
+                ec.codes_set_long(h, "dataDate", 20200102)
+            fout.write(ec.codes_get_message(h))
+            if conflict == "duplicate":
+                ec.codes_set_values(h, np.full(model.nlat * model.nlon, 2e-3))
+                fout.write(ec.codes_get_message(h))
+            ec.codes_release(h)
+            i += 1
+    key = (
+        "var_diagnostic_duplicate_conflicts"
+        if conflict == "duplicate"
+        else "var_snapshot_conflicts"
+    )
+    with pytest.warns(UserWarning, match="Optional GRIB diagnostic fields"):
+        assert "W" in read_grib(core)[key]
+    dst = tmp_path / "converted.nc"
+    with pytest.warns(UserWarning) as rec:
+        status = cli_main(["convert", str(core), str(dst)])
+    if same_levels:
+        assert status != 0 and not dst.exists()
+    else:
+        assert status == 0
+        assert "W" not in read_netcdf(dst)["fields"]
+        assert any("not on the sigma levels of the output" in str(w.message) for w in rec)

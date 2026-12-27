@@ -20,6 +20,12 @@ from pathlib import Path
 import numpy as np
 
 _FIELDS = ("u", "v", "T", "ps_Pa")
+_DIAGNOSTIC_FIELDS = {
+    "w_Pa_s": "W",
+    "z_m": "Z",
+    "psi_m2_s": "psi",
+    "chi_m2_s": "chi",
+}
 _AXES = ("sigma", "sigma_half", "lat_north_to_south", "lon", "gaussian_weights")
 _DAY = 86400
 _LOG = logging.getLogger(__name__)
@@ -97,7 +103,9 @@ def _validated_axes(axes):
     return result
 
 
-def write_daily_npz(stepper, *, total_days, axes, destination, resume=None, scratch_dir=None):
+def write_daily_npz(
+    stepper, *, total_days, axes, destination, resume=None, scratch_dir=None, diagnostics=False
+):
     """Write only new complete days and return their final two-level checkpoint.
 
     `axes` must describe this stepper's physical input, including original
@@ -107,7 +115,17 @@ def write_daily_npz(stepper, *, total_days, axes, destination, resume=None, scra
     not an additional day count. `resume`, when supplied, is the stepper's
     saved checkpoint. An existing destination is never overwritten. Requires
     hard-link support in the destination directory; no fsync/durability claim.
+    With diagnostics=True, include historical W (Pa/s), Z (m), psi and chi
+    (m²/s), plus their separate doubled two-level sample clock. Output names
+    encode the units: w_Pa_s, z_m, psi_m2_s, chi_m2_s. No humidity output.
+    The default four-field archive format remains unchanged.
     """
+    if not isinstance(diagnostics, bool):
+        raise ValueError("diagnostics must be a bool")
+    attributes = {field: field for field in _FIELDS}
+    if diagnostics:
+        attributes.update(_DIAGNOSTIC_FIELDS)
+    fields = tuple(attributes)
     if isinstance(total_days, bool) or not isinstance(total_days, Integral) or total_days < 1:
         raise ValueError("total_days must be a positive integer")
     total_days = int(total_days)
@@ -127,8 +145,10 @@ def write_daily_npz(stepper, *, total_days, axes, destination, resume=None, scra
     volume = (len(metadata["sigma"]), len(metadata["lat_north_to_south"]), len(metadata["lon"]))
     spool_parent = Path(scratch_dir) if scratch_dir is not None else dest.parent
     k, y, x = volume
-    _check_space(dest.parent, spool_parent, 8 * count * (3 * k + 1) * y * x)
+    _check_space(dest.parent, spool_parent, 8 * count * ((len(fields) - 1) * k + 1) * y * x)
     clock = {k: [] for k in ("day_sample_count", "day_duration_seconds", "time_midpoint_seconds")}
+    if diagnostics:
+        clock.update(psi_chi_sample_count=[], psi_chi_duration_seconds=[])
     publish_dir = Path(tempfile.mkdtemp(prefix=".openlbm-publish-", dir=dest.parent))
     staged = publish_dir / "daily.npz"
     published = False
@@ -138,7 +158,7 @@ def write_daily_npz(stepper, *, total_days, axes, destination, resume=None, scra
             member_sizes = {}
             with ExitStack() as handles:
                 streams = {}
-                for k in _FIELDS:
+                for k in fields:
                     shp = volume[1:] if k == "ps_Pa" else volume
                     fp = handles.enter_context((temp / (k + ".npy")).open("xb"))
                     np.lib.format.write_array_header_1_0(
@@ -151,7 +171,8 @@ def write_daily_npz(stepper, *, total_days, axes, destination, resume=None, scra
                     )
                     member_sizes[k] = fp.tell() + 8 * count * math.prod(shp)
                     streams[k] = fp
-                for day in stepper.days(total_days=total_days, history=history):
+                options = {"diagnostics": True} if diagnostics else {}
+                for day in stepper.days(total_days=total_days, history=history, **options):
                     index = first + seen
                     expected_count = steps - int(index == 0)
                     if (
@@ -164,8 +185,13 @@ def write_daily_npz(stepper, *, total_days, axes, destination, resume=None, scra
                         or day.terminal_history.nominal_step != (index + 1) * steps
                     ):
                         raise ValueError("unexpected historical sampling or terminal clock")
-                    for k in _FIELDS:
-                        a = np.asanyarray(getattr(day, k))
+                    if diagnostics and (
+                        day.psi_chi_sample_count != 2 * expected_count
+                        or day.psi_chi_duration_seconds != 2 * expected_count * dt
+                    ):
+                        raise ValueError("unexpected historical psi/chi sampling")
+                    for k in fields:
+                        a = np.asanyarray(getattr(day, attributes[k]))
                         shp = volume[1:] if k == "ps_Pa" else volume
                         if (
                             np.ma.isMaskedArray(a)
@@ -178,12 +204,15 @@ def write_daily_npz(stepper, *, total_days, axes, destination, resume=None, scra
                     clock["day_sample_count"].append(day.sample_count)
                     clock["day_duration_seconds"].append(day.duration_seconds)
                     clock["time_midpoint_seconds"].append(day.nominal_midpoint_seconds)
+                    if diagnostics:
+                        clock["psi_chi_sample_count"].append(day.psi_chi_sample_count)
+                        clock["psi_chi_duration_seconds"].append(day.psi_chi_duration_seconds)
                     seen += 1
                     if seen == count:
                         checkpoint = stepper.checkpoint(day.terminal_history)
                 if seen != count:
                     raise ValueError("incomplete daily stream")
-            for k in _FIELDS:
+            for k in fields:
                 if (temp / (k + ".npy")).stat().st_size != member_sizes[k]:
                     raise OSError(f"incomplete {k} NPY spool")
             # A separate temporary member file per field allows bounded-memory
@@ -192,7 +221,7 @@ def write_daily_npz(stepper, *, total_days, axes, destination, resume=None, scra
                 os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
             ) as file:
                 with zipfile.ZipFile(file, "w", compression=zipfile.ZIP_STORED) as out:
-                    for k in _FIELDS:
+                    for k in fields:
                         with (
                             (temp / (k + ".npy")).open("rb") as fp,
                             out.open(k + ".npy", "w", force_zip64=True) as member,

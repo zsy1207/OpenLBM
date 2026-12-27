@@ -18,6 +18,7 @@ from numbers import Integral, Real
 import numpy as np
 from numpy.typing import ArrayLike
 
+from ._legacy_diagnostics import _LegacyDryDiagnostics
 from ._legacy_pinning import (
     _config as _config,
 )
@@ -274,15 +275,34 @@ class LegacyDryDay:
     T: np.ndarray
     ps_Pa: np.ndarray
     terminal_history: LegacyTimeHistory
+    psi: np.ndarray | None = None
+    chi: np.ndarray | None = None
+    W: np.ndarray | None = None
+    Z: np.ndarray | None = None
 
     @property
     def ps(self) -> np.ndarray:
         """Canonical alias for :attr:`ps_Pa` (surface pressure anomaly in Pa)."""
         return self.ps_Pa
 
+    @property
+    def psi_chi_sample_count(self) -> int | None:
+        """Number of field contributions (both GA and GB) for the old potentials."""
+        return 2 * self.sample_count if self.psi is not None else None
+
+    @property
+    def psi_chi_duration_seconds(self) -> int | None:
+        """Effective normalization weight for potentials, not elapsed model time."""
+        return 2 * self.duration_seconds if self.psi is not None else None
+
     def to_grid_dict(self) -> dict[str, np.ndarray]:
-        """Return canonical grid fields ``{'u', 'v', 'T', 'ps'}`` for OpenLBM I/O."""
-        return {"u": self.u, "v": self.v, "T": self.T, "ps": self.ps_Pa}
+        """Return canonical grid fields and opt-in dry diagnostics for OpenLBM I/O."""
+        result = {"u": self.u, "v": self.v, "T": self.T, "ps": self.ps_Pa}
+        for key in ("psi", "chi", "W", "Z"):
+            value = getattr(self, key)
+            if value is not None:
+                result[key] = value
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,8 +645,16 @@ class LegacyTintgrDry:
         *,
         total_days: int,
         history: LegacyTimeHistory | None = None,
+        diagnostics: bool = False,
     ) -> Iterator[LegacyDryDay]:
-        """Yield complete daily means, retaining full history at each boundary."""
+        """Yield daily means. Opt in to the four historical dry diagnostics.
+
+        W is full-level pressure velocity in Pa/s, Z is geopotential height
+        perturbation in m, and psi/chi are the old paired-slot potentials in
+        m²/s. These are not prognostic fields or the modern omega/p operator.
+        """
+        if not isinstance(diagnostics, bool):
+            raise TypeError("diagnostics must be a bool")
         self._require_fixed()
         state = self.start() if history is None else history
         self._time._check_history(state)
@@ -644,11 +672,20 @@ class LegacyTintgrDry:
             state = self.advance(state)
         if state.nominal_step > total_days * steps:
             raise ValueError("history is past requested last day")
+        diag = (
+            _LegacyDryDiagnostics(self._model, self._geometry, self._lap, self._config["gravity"])
+            if diagnostics and state.nominal_step < total_days * steps
+            else None
+        )
         while state.nominal_step < total_days * steps:
             day = state.nominal_step // steps
             count = duration = 0
             xsum = np.zeros(self._time.state_size)
             ps_sum = np.zeros_like(state.current_pressure_anomaly_pa)
+            wind_size = 2 * self._nlev * self._nmodes
+            if diag is not None:
+                gb_sum = np.zeros(wind_size)
+                log_sum = np.zeros_like(ps_sum)
             for _ in range(steps):
                 sample = self._time.sample_clock(state, total_days=total_days)
                 if sample is None or sample.day_index != day:
@@ -657,6 +694,14 @@ class LegacyTintgrDry:
                     with np.errstate(over="raise", invalid="raise"):
                         xsum += state.current_spec
                         ps_sum += state.current_pressure_anomaly_pa
+                        if diag is not None:
+                            gb_sum += state.previous_spec[:wind_size]
+                            # The old diagnostic uses log of physical total
+                            # pressure at each accepted sample. Average its
+                            # log separately, never take log of the mean Ps.
+                            log_sum += pressure_log_from_physical(
+                                diag.base_pressure, state.current_pressure_anomaly_pa
+                            )
                     count += 1
                     duration += sample.weight_seconds
                 state = self.advance(state)
@@ -672,5 +717,22 @@ class LegacyTintgrDry:
                 _readonly(_copy_f64(T, "daily T")),
                 _readonly(_copy_f64(ps_sum / count, "daily pressure")),
             )
+            extras = (
+                diag.daily(
+                    x,
+                    (gb_sum / count).reshape(2 * self._nlev, self._nmodes),
+                    log_sum / count,
+                    arrays[3],
+                    *arrays[:3],
+                )
+                if diag is not None
+                else ()
+            )
             self._require_fixed()
-            yield LegacyDryDay(day, count, duration, day * _DAY + _DAY // 2, *arrays, state)
+            yield LegacyDryDay(
+                day, count, duration, day * _DAY + _DAY // 2, *arrays, state, *extras
+            )
+            # Opt-in diagnostics may be large; do not retain the previously
+            # yielded output grids through a following integration day.
+            if diag is not None:
+                del extras, gb_sum, log_sum, arrays, x, xsum, ps_sum, u, v, T
