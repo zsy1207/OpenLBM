@@ -2689,3 +2689,113 @@ def test_cf_reference_time_without_netcdf4(
             "attrs": {"units": "days since 2000-01-01", "calendar": "365_day"},
         }
         assert io_mod._time_coords_equivalent(coord_noleap_a, coord_noleap_b) is False
+
+
+def test_integrate_initial_state_xarray_rejects_contradictory_ps_is_pa() -> None:
+    """Integrating a Pa-attributed xarray initial_state with initial_ps_is_pa=False must raise."""
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=5, nlev=4, num_threads=1) as model:
+        fT = _make_forcing(model)
+        snap = model.integrate(forcing_T=fT, dt=1800.0, nsteps=2)
+        ds_snap = model.to_xarray(snap)
+        assert ds_snap["ps"].attrs.get("units") == "Pa"
+
+        # Contradictory explicit flag must fail closed instead of scaling Pa by 100,000
+        with pytest.raises(ValueError, match=r"initial_ps_is_pa=False conflicts.*Pa"):
+            model.integrate(initial_state=ds_snap, initial_ps_is_pa=False, dt=1800.0, nsteps=1)
+
+        # Unitless ps in an xarray.Dataset still honors initial_ps_is_pa=False
+        pi_arr = snap["ps"] / 1e5
+        ds_unitless_pi = xr.Dataset(
+            {"ps": (("lat", "lon"), pi_arr)},
+            coords={"lat": model.lat, "lon": model.lon},
+        )
+        res_ds_pi = model.integrate(
+            initial_state=ds_unitless_pi, initial_ps_is_pa=False, dt=1800.0, nsteps=2
+        )
+        res_dict_pi = model.integrate(
+            initial_state={"ps": pi_arr}, initial_ps_is_pa=False, dt=1800.0, nsteps=2
+        )
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(res_ds_pi[key], res_dict_pi[key])
+
+        # A dataset without ps is unaffected by initial_ps_is_pa=False
+        ds_no_ps = ds_snap.drop_vars("ps")
+        res_no_ps = model.integrate(
+            initial_state=ds_no_ps, initial_ps_is_pa=False, dt=1800.0, nsteps=1
+        )
+        assert np.all(np.isfinite(res_no_ps["ps"]))
+
+
+def test_from_xarray_preserves_decoded_times_roundtrip(tmp_path: Path) -> None:
+    """from_xarray preserves decoded datetime64, cftime, and timedelta64 times on round trip."""
+    xr = pytest.importorskip("xarray")
+    from openlbm.io import from_xarray
+
+    with DryLBM(truncation=5, nlev=4, num_threads=1) as model:
+        fT = _make_forcing(model)
+        traj = model.integrate(
+            forcing_T=fT,
+            dt=1800.0,
+            nsteps=4,
+            output_interval=2,
+            include_initial=True,
+        )
+
+        # 1. Epoch-referenced NetCDF opened with default decode_times=True (datetime64)
+        nc_epoch = tmp_path / "traj_epoch.nc"
+        model.to_netcdf(nc_epoch, traj, time_origin="2000-01-01 00:00:00")
+        with xr.open_dataset(nc_epoch) as ds_decoded:
+            assert np.issubdtype(ds_decoded["time"].dtype, np.datetime64)
+            xr_decoded = from_xarray(ds_decoded)
+            assert xr_decoded["time"] is not None
+            assert np.issubdtype(xr_decoded["time"].dtype, np.datetime64)
+            np.testing.assert_array_equal(xr_decoded["time"], ds_decoded["time"].values)
+            elapsed_sec = (
+                xr_decoded["time"] - np.datetime64("2000-01-01T00:00:00")
+            ) / np.timedelta64(1, "s")
+            np.testing.assert_allclose(elapsed_sec, traj["time"])
+
+            # Verify exact max_bytes includes decoded datetime64 time coordinate
+            ntime = len(traj["time"])
+            exact_bytes = (
+                model.nlev
+                + (model.nlev + 1)
+                + model.nlat
+                + model.nlon
+                + ntime
+                + 3 * model.nlev
+                + 5 * ntime * model.nlev * model.nlat * model.nlon
+                + ntime * model.nlat * model.nlon
+            ) * 8
+            xr_exact = from_xarray(ds_decoded, max_bytes=exact_bytes)
+            np.testing.assert_array_equal(xr_exact["time"], ds_decoded["time"].values)
+            with pytest.raises(ValueError, match="exceeds max_bytes"):
+                from_xarray(ds_decoded, max_bytes=exact_bytes - 1)
+
+        # Same file opened with decode_times=False retains numeric float64 sequence
+        with xr.open_dataset(nc_epoch, decode_times=False) as ds_raw:
+            xr_raw = from_xarray(ds_raw)
+            assert xr_raw["time"] is not None
+            np.testing.assert_allclose(xr_raw["time"], traj["time"])
+
+        # 2. Non-Gregorian calendar (360_day) opened with decode_times=True (cftime)
+        nc_360 = tmp_path / "traj_360day.nc"
+        model.to_netcdf(nc_360, traj, time_origin="2000-01-01 00:00:00", calendar="360_day")
+        with xr.open_dataset(nc_360) as ds_360:
+            xr_360 = from_xarray(ds_360)
+            assert xr_360["time"] is not None
+            assert len(xr_360["time"]) == len(traj["time"])
+            np.testing.assert_array_equal(xr_360["time"], ds_360["time"].values)
+
+        # 3. Duration-only NetCDF opened with decode_timedelta=True (timedelta64)
+        nc_dur = tmp_path / "traj_dur.nc"
+        model.to_netcdf(nc_dur, traj)
+        with xr.open_dataset(nc_dur, decode_timedelta=True) as ds_td:
+            assert np.issubdtype(ds_td["time"].dtype, np.timedelta64)
+            xr_td = from_xarray(ds_td)
+            assert xr_td["time"] is not None
+            assert np.issubdtype(xr_td["time"].dtype, np.timedelta64)
+            np.testing.assert_array_equal(xr_td["time"], ds_td["time"].values)
+            np.testing.assert_allclose(xr_td["time"] / np.timedelta64(1, "s"), traj["time"])

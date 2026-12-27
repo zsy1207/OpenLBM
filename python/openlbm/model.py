@@ -44,6 +44,7 @@ from .io import (
     METADATA_REQUIRED_FORCING_ALIASES,
     STATE_ALIASES,
     _collect_time_dims,
+    _decode_str_attr,
     _inspect_netcdf_data_vars,
     _is_time_dim,
     _is_xarray_object,
@@ -2469,6 +2470,15 @@ class DryLBM:
                         f"initial_state['{target_name}'] has shape {shape} with leading time "
                         f"dimension '{dims[0]}' of length {shape[0]}; pass a single snapshot "
                         f"or use model.read_state_xarray(dataset, time_index=...)"
+                    )
+            ps_key = resolved.get("ps")
+            if ps_key is not None and not ps_is_pa:
+                ps_units = (_decode_str_attr(meta_attrs.get(ps_key, {}).get("units")) or "").strip()
+                if ps_units:
+                    raise ValueError(
+                        f"initial_ps_is_pa=False conflicts with xarray initial_state variable "
+                        f"'{ps_key}' units={ps_units!r} (validated as Pa); pass "
+                        f"initial_ps_is_pa=True or omit it"
                     )
             initial_state = self.read_state_xarray(initial_state)
         if isinstance(initial_state, Mapping):

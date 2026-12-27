@@ -3461,14 +3461,22 @@ def from_xarray(
         sigma_half_da = ds.data_vars["sigma_half"]
 
     time_da: Any = None
+    time_da_is_numeric = False
     if "time" in ds.coords:
         cand_time = ds.coords["time"]
-        if (
-            len(getattr(cand_time, "shape", ())) == 1
-            and _has_numeric_dtype(cand_time)
-            and not _has_undecoded_cf_attrs(getattr(cand_time, "attrs", {}))
+        if len(getattr(cand_time, "shape", ())) == 1 and not _has_undecoded_cf_attrs(
+            getattr(cand_time, "attrs", {})
         ):
-            time_da = cand_time
+            raw_time_dtype = getattr(cand_time, "dtype", None)
+            if _has_numeric_dtype(cand_time):
+                time_da = cand_time
+                time_da_is_numeric = True
+            elif raw_time_dtype is not None and (
+                np.issubdtype(raw_time_dtype, np.datetime64)
+                or np.issubdtype(raw_time_dtype, np.timedelta64)
+                or np.dtype(raw_time_dtype).kind == "O"
+            ):
+                time_da = cand_time
 
     damping_profile_das: dict[str, Any] = {}
     for pname in DAMPING_PROFILE_NAMES:
@@ -3546,7 +3554,11 @@ def from_xarray(
     if sigma_half_da is not None:
         budget.charge("sigma_half", sigma_half_da)
     if time_da is not None:
-        budget.charge("time", time_da)
+        if time_da_is_numeric:
+            budget.charge("time", time_da)
+        else:
+            tshape = tuple(int(d) for d in getattr(time_da, "shape", ()))
+            budget.charge("time", shape=tshape)
     for pname, pda in damping_profile_das.items():
         budget.charge(pname, pda)
     for name, da in data_var_items:
@@ -3691,7 +3703,27 @@ def from_xarray(
     sigma_half: np.ndarray | None = (
         _unmask_float64(sigma_half_da.values) if sigma_half_da is not None else None
     )
-    time: np.ndarray | None = _unmask_float64(time_da.values) if time_da is not None else None
+    time: np.ndarray | None = None
+    time_kind: str | None = None
+    if time_da is not None:
+        if time_da_is_numeric:
+            time = _unmask_float64(time_da.values)
+            time_kind = "numeric"
+        else:
+            raw_tvals = np.asarray(time_da.values)
+            if np.issubdtype(raw_tvals.dtype, np.datetime64):
+                time = raw_tvals
+                time_kind = "datetime64"
+            elif np.issubdtype(raw_tvals.dtype, np.timedelta64):
+                time = raw_tvals
+                time_kind = "timedelta64"
+            elif (
+                raw_tvals.dtype.kind == "O"
+                and raw_tvals.size > 0
+                and all(hasattr(v, "calendar") for v in np.atleast_1d(raw_tvals))
+            ):
+                time = raw_tvals
+                time_kind = "cftime"
     damping_profiles: dict[str, np.ndarray] = {
         pname: _unmask_float64(pda.values) for pname, pda in damping_profile_das.items()
     }
@@ -3805,8 +3837,8 @@ def from_xarray(
                     }
                 continue
             tattrs = dict(getattr(tvar, "attrs", {}))
-            if tkey == "time" and time is not None:
-                time_coords[tkey] = {"values": time, "attrs": tattrs, "kind": "numeric"}
+            if tkey == "time" and time is not None and time_kind is not None:
+                time_coords[tkey] = {"values": time, "attrs": tattrs, "kind": time_kind}
                 continue
             raw_tvals = np.asarray(tvar.values)
             if np.issubdtype(raw_tvals.dtype, np.datetime64):
