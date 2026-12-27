@@ -744,22 +744,9 @@ def test_pe_isa_audit_passes_clean_static_crt_lbmbase_and_lbmavx2(monkeypatch):
     }
 
 
-def test_pe_isa_audit_dynamic_crt_audits_text_and_rejects_text_leak(monkeypatch):
+def test_pe_isa_audit_dynamic_crt_isolates_crt_text_and_rejects_lbmbase_leak(monkeypatch):
     pytest.importorskip("capstone")
     module = _load()
-    _mock_disasm_pe(
-        monkeypatch,
-        sections=[
-            (b".text", 0x1000, _SSE2_CODE, 0x60000020),
-            (b".lbmbase", 0x2000, _SSE2_CODE, 0x60000020),
-            (b".lbmavx2", 0x3000, _AVX2_FMA_CODE, 0x60000020),
-        ],
-        imports=("KERNEL32.dll", "VCRUNTIME140.dll", "vcomp140.dll"),
-    )
-    summary = module.audit_pe_x86_64_isa_isolation(b"synthetic")
-    assert summary["crt_text_mode"] == "dynamic-crt-audited"
-    assert summary["audited_sections"] == [".lbmavx2", ".lbmbase", ".text"]
-
     _mock_disasm_pe(
         monkeypatch,
         sections=[
@@ -769,7 +756,20 @@ def test_pe_isa_audit_dynamic_crt_audits_text_and_rejects_text_leak(monkeypatch)
         ],
         imports=("KERNEL32.dll", "VCRUNTIME140.dll", "vcomp140.dll"),
     )
-    with pytest.raises(RuntimeError, match=r"\.text.*vaddpd"):
+    summary = module.audit_pe_x86_64_isa_isolation(b"synthetic")
+    assert summary["crt_text_mode"] == "dynamic-crt-isolated"
+    assert summary["audited_sections"] == [".lbmavx2", ".lbmbase"]
+
+    _mock_disasm_pe(
+        monkeypatch,
+        sections=[
+            (b".text", 0x1000, _SSE2_CODE, 0x60000020),
+            (b".lbmbase", 0x2000, _AVX2_FMA_CODE, 0x60000020),
+            (b".lbmavx2", 0x3000, _AVX2_FMA_CODE, 0x60000020),
+        ],
+        imports=("KERNEL32.dll", "VCRUNTIME140.dll", "vcomp140.dll"),
+    )
+    with pytest.raises(RuntimeError, match=r"\.lbmbase.*vaddpd"):
         module.audit_pe_x86_64_isa_isolation(b"synthetic")
 
 

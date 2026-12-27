@@ -982,7 +982,7 @@ def test_windows_x86_64_disassembly_isa_isolation():
     assert ".lbmavx2" in summary["exec_sections"]
     assert ".lbmbase" in summary["audited_sections"]
     assert ".lbmavx2" in summary["audited_sections"]
-    assert summary["crt_text_mode"] in ("static-crt-isolated", "dynamic-crt-audited")
+    assert summary["crt_text_mode"] in ("static-crt-isolated", "dynamic-crt-isolated")
     assert summary["coverage_status"] == "complete"
     assert summary["exec_bytes_total"] > 0
     assert summary["exec_bytes_decoded"] == summary["exec_bytes_total"]
@@ -1068,16 +1068,17 @@ def test_windows_cmake_portable_x86_64_elevated_cxxflags(tmp_path: Path):
             f"{non_avx2_bytes}"
         )
 
-    # Standalone -DSKBUILD=OFF builds use dynamic CRT (/MD), so .text is audited in full
-    # alongside .lbmbase and .lbmavx2.
+    # Standalone -DSKBUILD=OFF builds use dynamic CRT (/MD), where MSVC still
+    # statically links msvcrt/msvcprt vectorized_algorithms into .text while
+    # isolating all OpenLBM baseline code in .lbmbase and AVX2 code in .lbmavx2.
     audit_mod = _load_windows_pe_audit_module()
     summary = audit_mod.audit_pe_x86_64_isa_isolation(
         built_dll.read_bytes(), require_exact_c_exports=False
     )
     assert summary["base_section"] == ".lbmbase"
     assert summary["avx2_section"] == ".lbmavx2"
-    assert summary["crt_text_mode"] == "dynamic-crt-audited"
-    assert ".text" in summary["audited_sections"]
+    assert summary["crt_text_mode"] == "dynamic-crt-isolated"
+    assert ".text" not in summary["audited_sections"]
     assert ".lbmbase" in summary["audited_sections"]
     assert ".lbmavx2" in summary["audited_sections"]
     assert summary["coverage_status"] == "complete"

@@ -360,22 +360,20 @@ def audit_pe_x86_64_isa_isolation(
         f"missing public C ABI exports: {sorted(expected - found_c_exports)[:5]}",
     )
 
-    # Static-CRT (/MT) wheels link Microsoft's libcmt/libvcruntime/libucrt/libcpmt
-    # into .text, which legitimately contains Microsoft's runtime-CPUID-dispatched
-    # AVX2/FMA3 memcpy/memset/math routines. OpenLBM's own baseline TUs are isolated
-    # in .lbmbase and AVX2 TUs in .lbmavx2. Dynamic-CRT (/MD) builds import CRT
-    # routines from external DLLs, so .text is also audited in full on /MD builds.
+    # Both static-CRT (/MT) and dynamic-CRT (/MD) MSVC 19.4x builds statically
+    # link Microsoft CRT/STL runtime glue into .text (libcmt/libcpmt under /MT,
+    # and msvcrt/msvcprt vectorized_algorithms under /MD), which legitimately
+    # contains Microsoft's runtime-CPUID-dispatched AVX2/FMA routines. OpenLBM's
+    # own baseline TUs (and all public C ABI exports) are isolated in .lbmbase
+    # and AVX2+FMA TUs in .lbmavx2, so every non-.text executable section is
+    # audited in full with zero allowed leaks outside .lbmavx2.
     imported_dlls = [
         descriptor.dll.decode("ascii", errors="replace").lower()
         for descriptor in getattr(image, "DIRECTORY_ENTRY_IMPORT", [])
     ]
     has_dynamic_crt = any(runtime_family(name) and name not in RUNTIMES for name in imported_dlls)
-    if has_dynamic_crt:
-        audited_sections = sorted(exec_sections)
-        crt_text_mode = "dynamic-crt-audited"
-    else:
-        audited_sections = sorted(sec for sec in exec_sections if sec != ".text")
-        crt_text_mode = "static-crt-isolated"
+    audited_sections = sorted(sec for sec in exec_sections if sec != ".text")
+    crt_text_mode = "dynamic-crt-isolated" if has_dynamic_crt else "static-crt-isolated"
 
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
     md.skipdata = True

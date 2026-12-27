@@ -227,15 +227,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             item.add_marker(skip_grib)
 
 
-def pytest_runtest_logreport(report: pytest.TestReport) -> None:
-    """Emit concise GitHub Actions error annotations for failed tests."""
-    if report.failed and os.environ.get("GITHUB_ACTIONS") == "true":
-        msg = " | ".join(
-            line.strip() for line in str(report.longrepr).splitlines()[-6:] if line.strip()
-        )
-        print(f"\n::error::{report.nodeid}: {msg}", flush=True)
-
-
 @pytest.fixture
 def tmp_io_dir(tmp_path: Path) -> Path:
     d = tmp_path / "io_artifacts"
