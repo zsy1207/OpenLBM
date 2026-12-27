@@ -12,13 +12,16 @@ from numbers import Integral, Real
 
 import numpy as np
 
+from ._legacy_pinning import (
+    pin_legacy_dry_model,
+    require_pinned_model,
+    verify_arakawa_suarez_matrices,
+)
 from ._legacy_pressure import pressure_physical_from_log
 from .legacy_history import _copy_f64, _ModeLU, _readonly
 from .legacy_time import LegacyVerticalDiffusion
 from .legacy_tintgr import (
-    _config,
     _degrees,
-    _revision,
     historical_dry_gravity_split,
     historical_dry_rates,
 )
@@ -69,32 +72,20 @@ class LegacyAIMDry:
             or max_factor_bytes < 0
         ):
             raise ValueError("max_factor_bytes must be a nonnegative integer")
-        self._model = model
-        self._cfg = _config(model)
-        self._revision = _revision(model)
-        self._version = model.version
-        self._projection = model.spectral_truncate
-        if not isinstance(self._projection, bool):
-            raise ValueError("model must report effective basic-state projection")
-        self._geometry = {
-            key: _readonly(_copy_f64(value, key))
-            for key, value in model._read_native_geometry().items()
-        }
-        if any(
-            not np.array_equal(getattr(model, key), value) for key, value in self._geometry.items()
-        ):
-            raise ValueError("cached model geometry differs from actual native geometry")
-        self._dims = (
-            model.truncation,
-            model.nlev,
-            model.nlat,
-            model.nlon,
-            model.nmodes,
-            model.state_size,
+        pinned = pin_legacy_dry_model(
+            model,
+            projection_error=ValueError,
+            layout_error_message="unexpected dry state layout",
         )
+        self._pinned = pinned
+        self._model = pinned.model
+        self._cfg = pinned.config
+        self._revision = pinned.revision
+        self._version = pinned.version
+        self._projection = pinned.projection
+        self._geometry = pinned.geometry
+        self._dims = pinned.dimensions
         self._K, self._nm = model.nlev, model.nmodes
-        if self._dims[-1] != (3 * self._K + 1) * self._nm:
-            raise ValueError("unexpected dry state layout")
         self._shape = (3 * self._K + 1, self._nm)
         self._delta = delta
         self._omit_ke = classic_omit_cross_ke
@@ -148,13 +139,15 @@ class LegacyAIMDry:
         if supplied_profile is not None and not np.array_equal(tb, supplied_profile):
             raise ValueError("explicit fast reference temperature did not round-trip exactly")
         self._reference_temperature = _readonly(tb.copy())
-        if not np.allclose(H, self._geometry["hydro_G"], rtol=3e-13, atol=1e-13):
-            raise ValueError("historical hydrostatic and actual native matrices disagree")
-        if not np.allclose(ds, self._geometry["dsigma"], rtol=2e-14, atol=0.0):
-            raise ValueError("historical and native layer thickness disagree")
-        expected_W = H.T * ds[None, :] / (self._cfg["r_gas"] * ds[:, None])
-        if not np.allclose(expected_W, self._geometry["omega_W"], rtol=3e-13, atol=1e-13):
-            raise ValueError("historical and native AS adjoint coefficients disagree")
+        verify_arakawa_suarez_matrices(
+            H,
+            ds,
+            self._geometry,
+            r_gas=self._cfg["r_gas"],
+            hydro_message="historical hydrostatic and actual native matrices disagree",
+            thickness_message="historical and native layer thickness disagree",
+            adjoint_message="historical and native AS adjoint coefficients disagree",
+        )
         self._H, self._M, self._g, self._s = map(_readonly, (H, M, g, ds))
         surface = int(np.argmax(model.sigma))
         with np.errstate(over="raise", divide="raise", invalid="raise"):
@@ -257,27 +250,10 @@ class LegacyAIMDry:
         )
 
     def _require_fixed(self):
-        model = self._model
-        if (
-            _revision(model) != self._revision
-            or _config(model) != self._cfg
-            or model.version != self._version
-            or model.spectral_truncate is not self._projection
-            or self._dims
-            != (
-                model.truncation,
-                model.nlev,
-                model.nlat,
-                model.nlon,
-                model.nmodes,
-                model.state_size,
-            )
-            or any(
-                not np.array_equal(getattr(model, key), value)
-                for key, value in self._geometry.items()
-            )
-        ):
-            raise ValueError("historical AIM model configuration or basic state changed")
+        require_pinned_model(
+            self._pinned,
+            message="historical AIM model configuration or basic state changed",
+        )
 
     def _vector(self, value, name, *, require_projected=True):
         x = _copy_f64(value, name, (self._dims[-1],)).reshape(self._shape)
@@ -366,7 +342,7 @@ class LegacyAIMDry:
             rv, rd, rt = self._rv[:, n, None], self._rd[:, n, None], self._rt[:, n, None]
             C = 1 + 2 * dt * rt
             rhs = C * ((1 + dt * rd) * D + dt * fd) - dt * self._lap[n] * (
-                self._H @ ((1 + dt * rt) * T + dt * ft) + C * self._g[:, None] * (pi + 2 * dt * fp)
+                self._H @ ((1 + dt * rt) * T + dt * ft) + C * self._g[:, None] * (pi + dt * fp)
             )
             center = self._factors[n].solve(rhs)
             pre[:K, ix] = (z + 2 * dt * fz) / (1 + 2 * dt * rv)

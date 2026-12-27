@@ -11,14 +11,23 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from numbers import Integral, Real
 
 import numpy as np
 
+from ._legacy_pinning import (
+    _config as _config,
+)
+from ._legacy_pinning import (
+    _revision as _revision,
+)
+from ._legacy_pinning import (
+    pin_legacy_dry_model,
+    require_pinned_model,
+    verify_arakawa_suarez_matrices,
+)
 from ._legacy_pressure import pressure_log_from_physical
-from .core import HdiffMomentumMode, VerticalScheme
 from .legacy_history import (
     LegacyTimeHistory,
     LegacyTwoLevelTime,
@@ -26,7 +35,7 @@ from .legacy_history import (
     _readonly,
 )
 from .legacy_time import LegacyVerticalDiffusion, _grid_geometry
-from .model import MAX_TRUNCATION, DryLBM
+from .model import MAX_TRUNCATION
 
 _DAY = 86400
 _VERSION = "experimental-dry-tintgr-1"
@@ -181,62 +190,6 @@ def historical_dry_gravity_split(sigma, sigma_half, basic_temperature, *, r_gas,
     return H, M, g, ds, tb
 
 
-def _config(model):
-    """Require actual immutable construction readback, not caller guesses."""
-    if not isinstance(model, DryLBM):
-        raise TypeError("historical dry integration requires an actual DryLBM model")
-    cfg = model.get_physical_config()
-    if cfg.get("schema_version") != 1 or not isinstance(cfg.get("transient_only"), bool):
-        raise ValueError("historical dry integration requires verified construction config v1")
-    keys = (
-        "radius",
-        "omega",
-        "gravity",
-        "r_gas",
-        "cp",
-        "p_ref",
-        "hdiff_order",
-        "hdiff_efold_sec",
-        "hdiff_momentum_mode",
-        "pi_damping",
-        "vertical_scheme",
-    )
-    if not isinstance(cfg, Mapping) or not all(key in cfg for key in keys):
-        raise ValueError("incomplete verified model configuration")
-    values = {"schema_version": 1, "transient_only": cfg["transient_only"]}
-    for key in keys:
-        val = cfg[key]
-        if isinstance(val, (bool, np.bool_)) or not isinstance(val, Real) or not math.isfinite(val):
-            raise ValueError(f"invalid model configuration value {key}")
-        if key in ("hdiff_order", "hdiff_momentum_mode", "vertical_scheme"):
-            if not isinstance(val, Integral):
-                raise ValueError(f"{key} requires an integer readback")
-            values[key] = int(val)
-        else:
-            values[key] = float(val)
-    if any(values[k] <= 0.0 for k in ("radius", "gravity", "r_gas", "cp", "p_ref")):
-        raise ValueError("physical configuration must be positive")
-    if (
-        values["hdiff_order"] < 0
-        or values["vertical_scheme"] != VerticalScheme.ARAKAWA_SUAREZ
-        or values["hdiff_momentum_mode"] != HdiffMomentumMode.HISTORICAL_SHIFTED
-        or values["pi_damping"] != 0.0
-        or not getattr(model, "is_quadratic_grid", False)
-    ):
-        raise ValueError(
-            "historical dry configuration requires AS, historical_shifted momentum, "
-            "zero pi damping, and quadratic grid"
-        )
-    return values
-
-
-def _revision(model):
-    rev = getattr(model, "basic_state_revision", None)
-    if isinstance(rev, (bool, np.bool_)) or not isinstance(rev, Integral) or rev < 0:
-        raise ValueError("historical dry integration requires model basic-state revision readback")
-    return int(rev)
-
-
 def _hash_array(digest, label, array):
     a = np.ascontiguousarray(array, dtype="<f8")
     digest.update(json.dumps([label, a.shape], separators=(",", ":")).encode())
@@ -297,40 +250,24 @@ class LegacyTintgrDry:
     ):
         if not isinstance(historic_ke, bool):
             raise TypeError("historic_ke must be explicitly true or false")
-        self._model = model
-        self._config = _config(model)
-        self._revision = _revision(model)
-        if not isinstance(getattr(model, "spectral_truncate", None), bool):
-            raise TypeError("model must report effective basic-state projection")
-        self._projection = model.spectral_truncate
-        self._version = model.version
-        self._avx2_analysis_panels = _avx2_analysis_panels_enabled(model)
-        # The model's public coordinate arrays are cached Python values.
-        # Require an actual native readback at construction and catch later
-        # unsupported edits without making ordinary public arrays immutable.
-        self._geometry = {
-            key: _readonly(_copy_f64(value, key))
-            for key, value in model._read_native_geometry().items()
-        }
-        self._dimensions = (
-            model.truncation,
-            model.nlev,
-            model.nlat,
-            model.nlon,
-            model.nmodes,
-            model.state_size,
+        pinned = pin_legacy_dry_model(
+            model,
+            projection_error=TypeError,
+            layout_error_message="unexpected dry packed state layout",
         )
-        if any(
-            not np.array_equal(getattr(model, key), value) for key, value in self._geometry.items()
-        ):
-            raise ValueError("cached model geometry differs from actual native geometry")
+        self._pinned = pinned
+        self._model = pinned.model
+        self._config = pinned.config
+        self._revision = pinned.revision
+        self._projection = pinned.projection
+        self._version = pinned.version
+        self._avx2_analysis_panels = _avx2_analysis_panels_enabled(model)
+        self._geometry = pinned.geometry
+        self._dimensions = pinned.dimensions
         self._KE = historic_ke
         self._nlev, self._nmodes = model.nlev, model.nmodes
         self._degree = _readonly(_degrees(model.truncation))
-        if (
-            self._degree.size != self._nmodes
-            or model.state_size != (3 * self._nlev + 1) * self._nmodes
-        ):
+        if self._degree.size != self._nmodes:
             raise ValueError("unexpected dry packed state layout")
         self._force = _readonly(_copy_f64(f_spec, "f_spec", (model.state_size,)))
         f = self._force.reshape(3 * self._nlev + 1, self._nmodes)
@@ -346,14 +283,16 @@ class LegacyTintgrDry:
             r_gas=self._config["r_gas"],
             cp=self._config["cp"],
         )
-        if not np.allclose(H, model.hydro_G, rtol=3e-13, atol=1e-13):
-            raise ValueError("historical AS H coefficients disagree with actual model")
-        if not np.allclose(ds, model.dsigma, rtol=2e-14, atol=0.0):
-            raise ValueError("historical thickness disagrees with actual model")
+        verify_arakawa_suarez_matrices(
+            H,
+            ds,
+            self._geometry,
+            r_gas=self._config["r_gas"],
+            hydro_message="historical AS H coefficients disagree with actual model",
+            thickness_message="historical thickness disagrees with actual model",
+            adjoint_message="historical AS adjoint coefficients disagree with actual model",
+        )
         self._tbar = _readonly(tb.copy())
-        expected_W = (H.T * ds[None, :]) / (self._config["r_gas"] * ds[:, None])
-        if not np.allclose(expected_W, self._geometry["omega_W"], rtol=3e-13, atol=1e-13):
-            raise ValueError("historical AS adjoint coefficients disagree with actual model")
         scalar, historic = historical_dry_rates(
             model.truncation,
             self._config["hdiff_order"],
@@ -454,29 +393,13 @@ class LegacyTintgrDry:
         return self._time.delta
 
     def _require_fixed(self):
-        if (
-            _revision(self._model) != self._revision
-            or _config(self._model) != self._config
-            or self._model.spectral_truncate is not self._projection
-            or self._model.version != self._version
-            or _avx2_analysis_panels_enabled(self._model) is not self._avx2_analysis_panels
-            or self._dimensions
-            != (
-                self._model.truncation,
-                self._model.nlev,
-                self._model.nlat,
-                self._model.nlon,
-                self._model.nmodes,
-                self._model.state_size,
-            )
-            or any(
-                not np.array_equal(getattr(self._model, key), value)
-                for key, value in self._geometry.items()
-            )
-        ):
-            raise ValueError(
-                "model configuration or basic state changed during historical integration"
-            )
+        require_pinned_model(
+            self._pinned,
+            message="model configuration or basic state changed during historical integration",
+            extra_checks=(
+                lambda model: _avx2_analysis_panels_enabled(model) is self._avx2_analysis_panels,
+            ),
+        )
 
     def start(self):
         """Start only the verified zero-perturbation bootstrap."""
