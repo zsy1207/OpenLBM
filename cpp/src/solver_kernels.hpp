@@ -45,6 +45,51 @@ struct BicgstabKernelResult {
     double pinned_rel_res = 1.0;
 };
 
+// Note: work and res_out may alias (e.g. in-place energy-scaled residual updates).
+// Internal linkage (static inline) keeps baseline SSE2 and AVX2+FMA instantiations isolated.
+template <typename Norm2Fn>
+static inline void eval_physical_and_pinned_residuals(
+    const double* eq_w, const LinearOperator& op, const double* x, const double* b, double b_norm,
+    double b_sc_norm, bool use_unscaled, std::size_t pi0_off, double pin_rate, double* work,
+    double* res_out, std::size_t N, int& matvecs, double& phys_abs_res, double& phys_rel_res,
+    double& pinned_abs_res, double& pinned_rel_res, Norm2Fn&& norm2_fn) {
+    op.apply(x, work);
+    ++matvecs;
+    if (use_unscaled) {
+        for (std::size_t i = 0; i < N; ++i) {
+            res_out[i] = b[i] - work[i];
+        }
+        phys_abs_res = norm2_fn(res_out, N);
+        phys_rel_res = phys_abs_res / b_norm;
+        if (pin_rate > 0.0) {
+            res_out[pi0_off] += pin_rate * x[pi0_off];
+            pinned_abs_res = norm2_fn(res_out, N);
+            pinned_rel_res = pinned_abs_res / b_norm;
+        } else {
+            pinned_abs_res = phys_abs_res;
+            pinned_rel_res = phys_rel_res;
+        }
+    } else {
+        // Save raw physical pi0 residual before res_out overwrites work (work and res_out may
+        // alias) so the gauge-pin cancellation happens in raw units before energy scaling.
+        const double pi0_raw_phys =
+            (pin_rate > 0.0 && pi0_off < N) ? (b[pi0_off] - work[pi0_off]) : 0.0;
+        for (std::size_t i = 0; i < N; ++i) {
+            res_out[i] = eq_w[i] * (b[i] - work[i]);
+        }
+        phys_abs_res = norm2_fn(res_out, N);
+        phys_rel_res = phys_abs_res / b_sc_norm;
+        if (pin_rate > 0.0) {
+            res_out[pi0_off] = eq_w[pi0_off] * (pi0_raw_phys + pin_rate * x[pi0_off]);
+            pinned_abs_res = norm2_fn(res_out, N);
+            pinned_rel_res = pinned_abs_res / b_sc_norm;
+        } else {
+            pinned_abs_res = phys_abs_res;
+            pinned_rel_res = phys_rel_res;
+        }
+    }
+}
+
 } // namespace openlbm::detail
 
 OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(double, dispatch_norm2, norm2_impl,
