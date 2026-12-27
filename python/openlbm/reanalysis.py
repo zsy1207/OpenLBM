@@ -19,7 +19,6 @@ hybrid-sigma-pressure atmospheric datasets (ERA5, NCEP, CMIP, CF-1.8) onto any
 
 from __future__ import annotations
 
-import importlib
 import os
 import re
 from collections.abc import Callable
@@ -32,6 +31,7 @@ from .core import HdiffMomentumMode, VerticalScheme
 from .io import (
     _GRID_RELATIVE_WIND_STANDARD_NAMES,
     _grid_relative_wind_reason,
+    _import_xarray,
     _parse_unit,
     to_xarray,
     write_netcdf,
@@ -44,13 +44,7 @@ RD_DRY: float = 287.05
 
 def _require_xarray() -> Any:
     """Import and return ``xarray`` on demand with actionable install guidance."""
-    try:
-        return importlib.import_module("xarray")
-    except ImportError as exc:
-        raise ImportError(
-            "xarray is required for reanalysis dataset operations; install it with "
-            "`python -m pip install 'openlbm[xarray]'` or `python -m pip install xarray`."
-        ) from exc
+    return _import_xarray("reanalysis dataset operations")
 
 
 if TYPE_CHECKING:
@@ -72,8 +66,6 @@ else:
 
     xr = _LazyXarray()
     DatasetOrPath: TypeAlias = Union["xr.Dataset", str, os.PathLike[str]]
-
-
 _PLEV_COORD_ALIASES: tuple[str, ...] = (
     "level",
     "plev",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -3319,3 +3320,120 @@ def test_cli_integrate_no_include_initial_and_time_origin(tmp_io_dir: Path) -> N
     assert "openlbm: error:" in proc_grib.stderr
     assert "--time-origin" in proc_grib.stderr
     assert not grib_out.exists()
+
+
+@pytest.mark.parametrize("import_stmt", ["import openlbm", "import openlbm.cli"])
+def test_import_defers_optional_io_and_reanalysis(import_stmt: str) -> None:
+    """Importing openlbm or openlbm.cli must not eagerly load xarray, pandas, netCDF4, cftime, or reanalysis."""
+    script = (
+        "import json, sys\n"
+        f"{import_stmt}\n"
+        "forbidden = ('xarray', 'pandas', 'netCDF4', 'cftime', 'eccodes', 'openlbm.reanalysis')\n"
+        "loaded = [name for name in forbidden if name in sys.modules]\n"
+        "print(json.dumps(loaded))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.stdout.strip() == "[]", (
+        f"{import_stmt!r} eagerly loaded optional modules: {proc.stdout.strip()}"
+    )
+
+
+def test_drylbm_and_pure_numpy_reanalysis_work_without_xarray_or_netcdf4() -> None:
+    """DryLBM and pure-NumPy helpers work when xarray/netCDF4 are blocked; I/O raises clear ImportError."""
+    script = """
+import sys
+for mod in ("xarray", "pandas", "netCDF4", "cftime"):
+    sys.modules[mod] = None
+
+import numpy as np
+import openlbm
+from openlbm import (
+    DryLBM,
+    interpolate_hybrid_to_sigma,
+    interpolate_pressure_to_sigma,
+    regrid_horizontal_to_gaussian,
+)
+import openlbm.io as io_mod
+
+# Pure-NumPy DryLBM and io type checks must work without importing xarray/netCDF4
+with DryLBM(truncation=5, nlev=5) as model:
+    assert model.nlev == 5
+    arr = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+    assert not io_mod._is_xarray_object(arr)
+    assert io_mod._extract_backend_datatype(arr, name="T") is None
+    assert io_mod._resolve_numeric_np_dtype(arr.dtype, name="T") == np.dtype(np.float64)
+
+# Pure-NumPy reanalysis helpers remain importable without xarray
+assert callable(regrid_horizontal_to_gaussian)
+assert callable(interpolate_pressure_to_sigma)
+assert callable(interpolate_hybrid_to_sigma)
+
+# Optional xarray features raise clear ImportError with install guidance
+for fn in (
+    lambda: openlbm.to_xarray(
+        {"ps": np.zeros((2, 4))},
+        sigma=np.array([0.5]),
+        lat=np.array([-45.0, 45.0]),
+        lon=np.array([0.0, 90.0, 180.0, 270.0]),
+    ),
+    lambda: openlbm.prepare_basic_state("dummy.nc"),
+):
+    try:
+        fn()
+    except ImportError as exc:
+        assert "xarray" in str(exc)
+        assert "pip install" in str(exc)
+    else:
+        raise AssertionError("Expected ImportError when xarray is blocked")
+
+# Optional netCDF4 features raise clear ImportError with install guidance
+for fn in (
+    lambda: openlbm.read_netcdf("dummy.nc"),
+    lambda: openlbm.write_netcdf(
+        "dummy.nc",
+        {"ps": np.zeros((2, 4))},
+        sigma=np.array([0.5]),
+        lat=np.array([-45.0, 45.0]),
+        lon=np.array([0.0, 90.0, 180.0, 270.0]),
+    ),
+):
+    try:
+        fn()
+    except ImportError as exc:
+        assert "netCDF4" in str(exc)
+        assert "pip install" in str(exc)
+    else:
+        raise AssertionError("Expected ImportError when netCDF4 is blocked")
+
+print("OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert proc.stdout.strip() == "OK"
+
+
+def test_package_pep562_dir_and_all_exports() -> None:
+    """Every symbol in openlbm.__all__ is present in dir(openlbm) and resolvable via __getattr__."""
+    import openlbm.io as io_mod
+
+    pkg_dir = set(dir(openlbm))
+    for name in openlbm.__all__:
+        assert name in pkg_dir, f"{name!r} missing from dir(openlbm)"
+        assert getattr(openlbm, name) is not None
+
+    with pytest.raises(AttributeError, match="no attribute"):
+        _ = openlbm._nonexistent_openlbm_attr
+    with pytest.raises(AttributeError, match="no attribute"):
+        _ = io_mod._nonexistent_io_attr
