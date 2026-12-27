@@ -22,7 +22,7 @@ from ._legacy_pinning import (
     verify_arakawa_suarez_matrices,
 )
 from ._legacy_pressure import pressure_physical_from_log
-from .legacy_history import _copy_f64, _ModeLU, _readonly
+from .legacy_history import _copy_f64, _readonly
 from .legacy_time import _UNSET, LegacyVerticalDiffusion, _resolve_alias, _UnsetType
 from .legacy_tintgr import (
     _degrees,
@@ -142,6 +142,99 @@ class _LegacyGridResponse(dict[str, np.ndarray]):
 
     def copy(self) -> _LegacyGridResponse:
         return _LegacyGridResponse(super().copy())
+
+
+try:
+    from scipy.linalg.lapack import dgetrs as _scipy_dgetrs
+except ImportError:
+    _scipy_dgetrs = None
+
+
+def _factorize_lu(a):
+    if a.ndim != 2 or a.shape[0] != a.shape[1] or not np.isfinite(a).all():
+        raise ValueError("historical midpoint matrix must be finite and square")
+    lu = a.copy(order="C")
+    p = np.arange(len(lu), dtype=np.int64)
+    piv = np.empty(len(lu), dtype=np.int32)
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        for col in range(len(lu)):
+            row = col + int(np.argmax(np.abs(lu[col:, col])))
+            if lu[row, col] == 0.0:
+                raise ValueError("historical midpoint block is singular")
+            piv[col] = row
+            if row != col:
+                lu[[col, row]] = lu[[row, col]]
+                p[[col, row]] = p[[row, col]]
+            if col + 1 < len(lu):
+                lu[col + 1 :, col] /= lu[col, col]
+                lu[col + 1 :, col + 1 :] -= np.outer(lu[col + 1 :, col], lu[col, col + 1 :])
+    if not np.isfinite(lu).all():
+        raise ValueError("historical midpoint factor is not finite")
+    return lu, p, piv
+
+
+def _triangular_solve_inplace(lu, x):
+    n = len(x)
+    for row in range(1, n):
+        x[row] -= lu[row, :row] @ x[:row]
+    x[n - 1] /= lu[n - 1, n - 1]
+    for row in range(n - 2, -1, -1):
+        x[row] = (x[row] - lu[row, row + 1 :] @ x[row + 1 :]) / lu[row, row]
+
+
+class _AIMModeLU:
+    """Reusable AIM-specific small dense partial-pivoting factor."""
+
+    @staticmethod
+    def estimated_bytes(k: int) -> int:
+        """Retained factor and pivot/permutation bytes for the active backend."""
+        index_itemsize = 4 if _scipy_dgetrs is not None else 8
+        return k * k * 8 + k * index_itemsize
+
+    def __init__(self, a):
+        lu, p, piv = _factorize_lu(a)
+        if _scipy_dgetrs is not None:
+            # Fortran order avoids per-call transposition copies in LAPACK dgetrs.
+            self._lu = _readonly(np.asfortranarray(lu))
+            self._piv: np.ndarray | None = _readonly(piv)
+            self._permutation: np.ndarray | None = None
+        else:
+            self._lu = _readonly(lu)
+            self._piv = None
+            self._permutation = _readonly(p)
+
+    @property
+    def nbytes(self) -> int:
+        index_bytes = (
+            self._piv.nbytes
+            if self._piv is not None
+            else (self._permutation.nbytes if self._permutation is not None else 0)
+        )
+        return int(self._lu.nbytes + index_bytes)
+
+    def solve(self, rhs, *, check_finite: bool = True):
+        if _scipy_dgetrs is not None and self._piv is not None:
+            x, info = _scipy_dgetrs(self._lu, self._piv, rhs, overwrite_b=0)
+            if info != 0:
+                raise FloatingPointError(f"historical midpoint solve failed (info={info})")
+        else:
+            perm = self._permutation
+            if perm is None:
+                if self._piv is None:
+                    raise RuntimeError("missing pivot indices")
+                perm = np.arange(len(self._lu), dtype=np.int64)
+                for col, row in enumerate(self._piv):
+                    if row != col:
+                        perm[col], perm[row] = perm[row], perm[col]
+            x = np.array(rhs[perm], dtype=np.float64, order="C", copy=True)
+            if check_finite:
+                with np.errstate(over="raise", invalid="raise", divide="raise"):
+                    _triangular_solve_inplace(self._lu, x)
+            else:
+                _triangular_solve_inplace(self._lu, x)
+        if check_finite and not np.isfinite(x).all():
+            raise FloatingPointError("nonfinite historical midpoint solution")
+        return x
 
 
 class LegacyAIMDry:
@@ -298,6 +391,9 @@ class LegacyAIMDry:
         self._rv: np.ndarray = _readonly(rv[:, None] + wind)
         self._rd: np.ndarray = _readonly(rd[:, None] + wind)
         self._rt: np.ndarray = _readonly(rt[:, None] + scalar)
+        self._rv_spec: np.ndarray = _readonly(self._rv[:, self._degree])
+        self._rd_spec: np.ndarray = _readonly(self._rd[:, self._degree])
+        self._rt_spec: np.ndarray = _readonly(self._rt[:, self._degree])
         n = np.arange(model.truncation + 1, dtype=np.float64)
         radius = self._cfg["radius"]
         with np.errstate(over="raise", divide="raise", invalid="raise"):
@@ -308,7 +404,23 @@ class LegacyAIMDry:
             )
         if not np.all(self._lap[1:] < 0.0) or not np.isfinite(self._lap).all():
             raise ValueError("invalid spherical Laplacian")
-        self._factor_bytes: int = len(self._groups) * (self._K**2 + self._K) * 8
+        self._m0_mean_weights: np.ndarray | None
+        if self._subtract_mean:
+            m0 = self._dims[0] + 1
+            denom = float(model.nlat * (model.nlon + 1))
+            weights = np.empty(m0, dtype=np.float64)
+            basis = np.zeros(self._nm, dtype=np.float64)
+            for idx in range(m0):
+                basis[idx] = 1.0
+                grid = model.spec_to_grid_2d(basis)
+                weights[idx] = (grid.sum() + grid[:, 0].sum()) / denom
+                basis[idx] = 0.0
+            if not np.isfinite(weights).all():
+                raise ValueError("invalid m=0 arithmetic mean weights")
+            self._m0_mean_weights = _readonly(weights)
+        else:
+            self._m0_mean_weights = None
+        self._factor_bytes: int = len(self._groups) * _AIMModeLU.estimated_bytes(self._K)
         if self._factor_bytes > max_factor_bytes:
             raise ValueError("historical AIM factors exceed requested memory budget")
         HM = H @ M
@@ -318,8 +430,8 @@ class LegacyAIMDry:
                 B = 1 + 2 * self._delta * self._rd[:, j]
                 C = 1 + 2 * self._delta * self._rt[:, j]
                 Q = np.diag(B * C) - self._delta**2 * lap * (HM + np.outer(C * g, ds))
-                factors.append(_ModeLU(Q))
-        self._factors: tuple[_ModeLU, ...] = tuple(factors)
+                factors.append(_AIMModeLU(Q))
+        self._factors: tuple[_AIMModeLU, ...] = tuple(factors)
         self._diffusion = LegacyVerticalDiffusion.from_model(
             model,
             dt=self._delta,
@@ -418,12 +530,12 @@ class LegacyAIMDry:
     def _fast(self, x):
         K = self._K
         out = np.empty_like(x)
-        out[:K] = -self._rv[:, self._degree] * x[:K]
+        out[:K] = -self._rv_spec * x[:K]
         out[K : 2 * K] = (
             -self._spectral_lap * (self._H @ x[2 * K : 3 * K] + self._g[:, None] * x[-1])
-            - self._rd[:, self._degree] * x[K : 2 * K]
+            - self._rd_spec * x[K : 2 * K]
         )
-        out[2 * K : 3 * K] = -self._M @ x[K : 2 * K] - self._rt[:, self._degree] * x[2 * K : 3 * K]
+        out[2 * K : 3 * K] = -self._M @ x[K : 2 * K] - self._rt_spec * x[2 * K : 3 * K]
         out[-1] = -self._s @ x[K : 2 * K]
         return out
 
@@ -431,7 +543,7 @@ class LegacyAIMDry:
         K = self._K
         model = self._model
         y = model.apply_operator(x.ravel()).reshape(self._shape)
-        if self._omit_ke:
+        if self._omit_ke and np.any(x[: 2 * K]):
             u, v = model.vordiv_to_uv(x[:K], x[K : 2 * K])
             # Undo native divergence's negative Laplacian of cross KE.
             y[K : 2 * K] += self._spectral_lap * model.grid_to_spec_3d(self._u * u + self._v * v)
@@ -439,21 +551,20 @@ class LegacyAIMDry:
             # The archived AIM arithmetic grid included a repeated seam.
             # Its thermal mean subtraction alters only the gradient term.
             temperature = x[2 * K : 3 * K]
-            if same_order_only:
+            if same_order_only and self._m0_mean_weights is not None:
                 # With strictly zonal basic fields, only the seam-inclusive
                 # arithmetic mean can mix zonal orders (m > 0 into m = 0).
-                # Keep the m = 0 input to this term, not a longitude-grid
-                # average of the total temperature perturbation.
-                temperature = temperature.copy()
-                temperature[:, self._order != 0] = 0.0
-            temp = model.spec_to_grid_3d(temperature)
-            mean = (temp.sum(axis=(1, 2)) + temp[..., 0].sum(axis=1)) / (
-                model.nlat * (model.nlon + 1)
-            )
-            if same_order_only:
+                # Keep the m = 0 input via precomputed exact spectral weights.
                 m0 = self._dims[0] + 1
-                y[K : 2 * K, :m0] += (self._pressure_r * mean)[:, None] * self._lap_logps[:m0]
+                temp_m0 = temperature[:, :m0]
+                if np.any(temp_m0):
+                    mean = temp_m0 @ self._m0_mean_weights
+                    y[K : 2 * K, :m0] += (self._pressure_r * mean)[:, None] * self._lap_logps[:m0]
             else:
+                temp = model.spec_to_grid_3d(temperature)
+                mean = (temp.sum(axis=(1, 2)) + temp[..., 0].sum(axis=1)) / (
+                    model.nlat * (model.nlon + 1)
+                )
                 y[K : 2 * K] += (self._pressure_r * mean)[:, None] * self._lap_logps
         return y
 
@@ -461,27 +572,30 @@ class LegacyAIMDry:
         K = self._K
         dt = self.delta
         E = self._continuous(current, same_order_only=same_order_only) - self._fast(current)
-        pre = np.empty_like(previous)
-        for n, ix in enumerate(self._groups):
-            z, D, T, pi = (
-                previous[:K, ix],
-                previous[K : 2 * K, ix],
-                previous[2 * K : 3 * K, ix],
-                previous[-1, ix],
+        z = previous[:K]
+        D = previous[K : 2 * K]
+        T = previous[2 * K : 3 * K]
+        pi = previous[-1]
+        fz = E[:K]
+        fd = E[K : 2 * K]
+        ft = E[2 * K : 3 * K]
+        fp = E[-1]
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            C = 1.0 + 2.0 * dt * self._rt_spec
+            rhs = C * ((1.0 + dt * self._rd_spec) * D + dt * fd) - dt * self._spectral_lap * (
+                self._H @ ((1.0 + dt * self._rt_spec) * T + dt * ft)
+                + C * self._g[:, None] * (pi + dt * fp)
             )
-            fz, fd, ft, fp = E[:K, ix], E[K : 2 * K, ix], E[2 * K : 3 * K, ix], E[-1, ix]
-            rv, rd, rt = self._rv[:, n, None], self._rd[:, n, None], self._rt[:, n, None]
-            C = 1 + 2 * dt * rt
-            rhs = C * ((1 + dt * rd) * D + dt * fd) - dt * self._lap[n] * (
-                self._H @ ((1 + dt * rt) * T + dt * ft) + C * self._g[:, None] * (pi + dt * fp)
-            )
-            center = self._factors[n].solve(rhs)
-            pre[:K, ix] = (z + 2 * dt * fz) / (1 + 2 * dt * rv)
-            pre[K : 2 * K, ix] = 2 * center - D
-            pre[2 * K : 3 * K, ix] = (T + 2 * dt * (ft - self._M @ center)) / C
-            pre[-1, ix] = pi + 2 * dt * (fp - self._s @ center)
+            center = np.empty_like(D)
+            for n, ix in enumerate(self._groups):
+                center[:, ix] = self._factors[n].solve(rhs[:, ix], check_finite=False)
+            pre = np.empty_like(previous)
+            pre[:K] = (z + 2.0 * dt * fz) / (1.0 + 2.0 * dt * self._rv_spec)
+            pre[K : 2 * K] = 2.0 * center - D
+            pre[2 * K : 3 * K] = (T + 2.0 * dt * (ft - self._M @ center)) / C
+            pre[-1] = pi + 2.0 * dt * (fp - self._s @ center)
         post = self._diffusion.apply(pre.ravel()).reshape(self._shape)
-        tendency = (pre - previous) / (2 * dt) + (post - pre) / dt
+        tendency = (pre - previous) / (2.0 * dt) + (post - pre) / dt
         if not np.isfinite(tendency).all():
             raise FloatingPointError("nonfinite historical AIM action")
         return tendency, post
@@ -565,6 +679,18 @@ class LegacyAIMDry:
         result = self.sample_zonal_full_tendency(x.ravel(), nstp=nstp).reshape(self._shape)
         result[:, outside] = 0.0
         return result.ravel()
+
+    def _apply_zonal_matrix_tendency_unchecked(self, state_spec: ArrayLike) -> np.ndarray:
+        """Internal NSTP=1 zonal probe without repeated model/config validation.
+
+        Caller must verify ``_require_fixed()`` before and after probing,
+        ``self._zonal``, and that ``state_spec`` is a finite projected float64
+        vector of shape ``(state_size,)``.
+        """
+        x = np.asarray(state_spec, dtype=np.float64).reshape(self._shape)
+        tendency, _ = self._stage(x, x, same_order_only=True)
+        tendency[:, 0] = 0.0
+        return tendency.ravel()
 
     def apply_zonal_matrix_tendency(
         self,

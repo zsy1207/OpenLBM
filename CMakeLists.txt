@@ -133,6 +133,9 @@ if(_openlbm_enable_avx2_dispatch)
     )
     list(APPEND _openlbm_sources ${_openlbm_avx2_sources})
     if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        set_source_files_properties(${_openlbm_baseline_sources} PROPERTIES
+            COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma"
+        )
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2;/clang:-fno-lto"
         )
@@ -150,7 +153,15 @@ if(_openlbm_enable_avx2_dispatch)
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
             COMPILE_OPTIONS "-mavx2;-mfma;-fno-lto"
         )
+        set_property(SOURCE cpp/src/solver_kernels_avx2.cpp APPEND PROPERTY
+            COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-fno-loop-unroll-and-jam>"
+        )
     endif()
+endif()
+if(_openlbm_is_x86_64 AND OPENLBM_NATIVE_ARCH)
+    set_property(SOURCE cpp/src/solver_kernels.cpp APPEND PROPERTY
+        COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-fno-loop-unroll-and-jam>"
+    )
 endif()
 
 # The old scalar reduction is contraction-sensitive. Only the canonical portable

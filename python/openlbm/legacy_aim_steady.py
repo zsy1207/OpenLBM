@@ -392,11 +392,20 @@ class LegacyAIMSteadyDry:
             )
         base = np.zeros(self._q)
         calls = max(len(r) for r, _ in self._indexes)
+        probe_fn = (
+            self._zonal._apply_zonal_matrix_tendency_unchecked
+            if (
+                type(self._zonal) is LegacyAIMDry
+                and type(self._zonal._model) is DryLBM
+                and "apply_zonal_matrix_tendency" not in self._zonal.__dict__
+            )
+            else self._zonal.apply_zonal_matrix_tendency
+        )
         for j in range(calls):
             active = [m for m, (r, _) in enumerate(self._indexes) if j < len(r)]
             for m in active:
                 base[self._indexes[m][0][j]] = 1.0
-            out = -self._compact(self._zonal.apply_zonal_matrix_tendency(self._pack(base)))
+            out = -self._compact(probe_fn(self._pack(base)))
             for m in active:
                 r, i = self._indexes[m]
                 n, b = self._dims_for_m(m)

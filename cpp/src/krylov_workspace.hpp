@@ -117,14 +117,21 @@ struct GcroDrRecycleScratch {
     std::vector<double> proj_tile_sq;
     std::vector<double> cross_partial;
     std::vector<double> recycle_scratch;
+    AlignedPtr pack_scratch;
+    std::size_t pack_per_thread_elems = 0;
+    std::size_t pack_scratch_bytes = 0;
     std::vector<double> c_proj;
     std::vector<double> c_step;
 
     GcroDrRecycleScratch() = default;
 
-    GcroDrRecycleScratch(std::size_t n, std::size_t k_max_allowed, std::size_t nthreads) {
+    GcroDrRecycleScratch(std::size_t n, std::size_t m_max, std::size_t k_max_allowed,
+                         std::size_t nthreads) {
         if (k_max_allowed == 0) {
             return;
+        }
+        if (m_max == std::numeric_limits<std::size_t>::max()) {
+            throw std::bad_alloc();
         }
         const std::size_t nblk = (n == 0) ? 0 : (1 + (n - 1) / kBasisTileSize);
         const std::size_t nt = (n >= 4096) ? std::max<std::size_t>(1, nthreads) : 1;
@@ -137,6 +144,16 @@ struct GcroDrRecycleScratch {
         proj_tile_sq.resize(nblk);
         cross_partial.resize(proj_elems);
         recycle_scratch.resize(worker_elems);
+        if (gcrodr_use_packed_recycle_panels(m_max, k_max_allowed)) {
+            const std::size_t mp1 = m_max + 1;
+            const std::size_t pack_slice =
+                checked_align_up(checked_mul_size(kRecycleSubTileSize, mp1), kAlignDoubles);
+            const std::size_t pack_total_elems = checked_mul_size(nt, pack_slice);
+            const std::size_t pack_bytes = checked_mul_size(pack_total_elems, sizeof(double));
+            pack_scratch = alloc_aligned_doubles(pack_total_elems);
+            pack_per_thread_elems = pack_slice;
+            pack_scratch_bytes = pack_bytes;
+        }
         c_proj.reserve(k_max_allowed);
         c_step.reserve(k_max_allowed);
     }
@@ -146,7 +163,7 @@ struct GcroDrRecycleScratch {
             return v.capacity() * sizeof(double);
         };
         return vbytes(proj_partial) + vbytes(proj_tile_sq) + vbytes(cross_partial) +
-               vbytes(recycle_scratch) + vbytes(c_proj) + vbytes(c_step);
+               vbytes(recycle_scratch) + pack_scratch_bytes + vbytes(c_proj) + vbytes(c_step);
     }
 };
 
