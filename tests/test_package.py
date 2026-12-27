@@ -3353,9 +3353,18 @@ def test_import_defers_optional_io_and_reanalysis(import_stmt: str) -> None:
     )
 
 
-@pytest.mark.parametrize("flag", ["--help", "--version"])
-def test_cli_help_and_version_defer_heavy_imports(flag: str) -> None:
-    """CLI --help and --version must work without loading numpy, model, io, or optional deps."""
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--help"],
+        ["--version"],
+        ["info", "--help"],
+        ["prepare", "--help"],
+        ["integrate", "--help"],
+    ],
+)
+def test_cli_help_and_version_defer_heavy_imports(argv: list[str]) -> None:
+    """CLI --help (top-level and subcommands) and --version defer heavy imports."""
     script = (
         "import io, json, sys\n"
         "from contextlib import redirect_stdout\n"
@@ -3365,7 +3374,7 @@ def test_cli_help_and_version_defer_heavy_imports(flag: str) -> None:
         "buf = io.StringIO()\n"
         "try:\n"
         "    with redirect_stdout(buf):\n"
-        f"        main([{flag!r}])\n"
+        f"        main({argv!r})\n"
         "except SystemExit as exc:\n"
         "    assert exc.code == 0, f'unexpected exit code: {exc.code}'\n"
         "else:\n"
@@ -3384,7 +3393,7 @@ def test_cli_help_and_version_defer_heavy_imports(flag: str) -> None:
         text=True,
     )
     assert proc.stdout.strip() == "[]", (
-        f"openlbm {flag} eagerly loaded deferred modules: {proc.stdout.strip()}"
+        f"openlbm {' '.join(argv)} eagerly loaded deferred modules: {proc.stdout.strip()}"
     )
 
 

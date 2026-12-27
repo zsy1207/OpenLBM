@@ -376,24 +376,50 @@ def _validate_numeric_dtype(obj: Any, *, name: str) -> int:
     return element_bytes
 
 
+def _validate_time_coord_backend_dtype(obj: Any, *, name: str) -> int:
+    """Validate backend storage of a non-numeric time coordinate without materializing data.
+
+    For file-backed lazy time coordinates (``datetime64``, ``timedelta64``, or
+    ``object``/``cftime``), ensures the underlying backend variable uses fixed-width
+    numeric storage (such as ``float64`` or ``int64``) and fails closed with
+    ``ValueError`` on ``S1``, ``str``, ``VLType``, ``CompoundType``, or uninspectable
+    backends. Returns ``max(8, backend_dtype.itemsize)`` for valid file-backed
+    coordinates, or ``8`` for in-memory arrays where no backend datatype is present.
+    """
+    datatype = _extract_backend_datatype(obj, name=name)
+    if datatype is None:
+        return 8
+    resolved_backend = _resolve_numeric_np_dtype(datatype, name=name)
+    return max(8, int(resolved_backend.itemsize))
+
+
 def _checked_var_bytes(
     obj: Any,
     shape: tuple[int, ...],
     *,
     name: str,
     max_bytes: int | None,
+    element_bytes: int | None = None,
 ) -> int:
     """Validate numeric dtype and compute budgeted byte size of ``shape``."""
-    element_bytes = _validate_numeric_dtype(obj, name=name) if obj is not None else 8
+    resolved_element_bytes = (
+        element_bytes
+        if element_bytes is not None
+        else (_validate_numeric_dtype(obj, name=name) if obj is not None else 8)
+    )
     nelem = 1
     for dim in shape:
         d = int(dim)
         if d < 0:
             raise ValueError(f"Variable '{name}' has negative dimension {d} in shape {shape}")
         nelem *= d
-    nbytes = nelem * element_bytes
+    nbytes = nelem * resolved_element_bytes
     if max_bytes is not None and nbytes > max_bytes:
-        unit_desc = "as float64" if element_bytes == 8 else f"at {element_bytes} bytes/element"
+        unit_desc = (
+            "as float64"
+            if resolved_element_bytes == 8
+            else f"at {resolved_element_bytes} bytes/element"
+        )
         raise ValueError(
             f"Variable '{name}' with shape {shape} requires {nbytes} bytes "
             f"({nbytes / (1024**2):.2f} MiB) {unit_desc}, exceeding max_bytes={max_bytes} "
@@ -1638,6 +1664,130 @@ def _detect_cf_vertical_coord_type(coord_attrs: Mapping[str, Any] | None) -> str
     if is_pressure_unit:
         return "isobaric"
     return None
+
+
+_ISOBARIC_DIM_NAMES: frozenset[str] = frozenset(
+    {
+        "plev",
+        "pressure",
+        "pressure_level",
+        "isobaric",
+        "isobaricinhpa",
+        "isobaricinpa",
+    }
+)
+
+_HYBRID_DIM_NAMES: frozenset[str] = frozenset(
+    {
+        "hybrid",
+        "model_level",
+        "eta",
+        "nhym",
+    }
+)
+
+_RECOGNIZED_VERTICAL_DIM_NAMES: frozenset[str] = frozenset(
+    {
+        *_COORD_ALIASES["sigma"],
+        "levels",
+        *_ISOBARIC_DIM_NAMES,
+        *_HYBRID_DIM_NAMES,
+        "mid_levels",
+        "altitude",
+        "height",
+        "depth",
+    }
+)
+
+_CF_VERTICAL_STANDARD_NAMES: frozenset[str] = frozenset(
+    {
+        "atmosphere_sigma_coordinate",
+        "atmosphere_hybrid_sigma_pressure_coordinate",
+        "atmosphere_hybrid_height_coordinate",
+        "atmosphere_ln_pressure_coordinate",
+        "atmosphere_sleve_coordinate",
+        "air_pressure",
+        "pressure",
+        "altitude",
+        "height",
+        "geopotential_height",
+        "height_above_mean_sea_level",
+        "height_above_geopotential_datum",
+        "depth",
+        "air_potential_temperature",
+        "model_level_number",
+    }
+)
+
+_NON_VERTICAL_STANDARD_NAMES: frozenset[str] = frozenset(
+    {
+        "realization",
+        "time",
+        "forecast_reference_time",
+        "forecast_period",
+        "latitude",
+        "grid_latitude",
+        "longitude",
+        "grid_longitude",
+    }
+)
+
+
+def _classify_netcdf_vertical_dim(
+    dim_name: str,
+    coord_attrs: Mapping[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Return ``(is_vertical, vertical_coord_type)`` for an explicit vertical dim/coord."""
+    attrs = coord_attrs or {}
+    if _is_time_coord_attrs(attrs):
+        return False, None
+    axis = (_decode_str_attr(attrs.get("axis")) or "").strip().upper()
+    if axis in ("X", "Y", "T"):
+        return False, None
+    std = (_decode_str_attr(attrs.get("standard_name")) or "").strip().lower()
+    if std in _NON_VERTICAL_STANDARD_NAMES:
+        return False, None
+
+    positive = (_decode_str_attr(attrs.get("positive")) or "").strip().lower()
+    raw_units = _decode_str_attr(attrs.get("units"))
+    is_pressure_unit = raw_units is not None and _normalize_unit(raw_units) in _PRESSURE_UNITS
+    has_formula_terms = bool(_decode_str_attr(attrs.get("formula_terms")))
+    is_hybrid_std = "hybrid" in std and any(
+        tok in std for tok in ("coordinate", "sigma", "pressure", "height")
+    )
+    is_cf_vertical = (
+        axis == "Z"
+        or positive in ("up", "down")
+        or is_pressure_unit
+        or has_formula_terms
+        or std in _CF_VERTICAL_STANDARD_NAMES
+        or is_hybrid_std
+    )
+    dim_key = dim_name.lower()
+    if is_cf_vertical:
+        if std == "atmosphere_sigma_coordinate":
+            return True, "sigma"
+        cf_vtype = _detect_cf_vertical_coord_type(attrs)
+        if cf_vtype is not None:
+            return True, cf_vtype
+        if dim_key in _ISOBARIC_DIM_NAMES:
+            return True, "isobaric"
+        if dim_key in _HYBRID_DIM_NAMES:
+            return True, "hybrid"
+        if dim_name in _COORD_ALIASES["sigma"]:
+            return True, "sigma"
+        return True, None
+
+    if dim_key in _RECOGNIZED_VERTICAL_DIM_NAMES:
+        if dim_key in _ISOBARIC_DIM_NAMES:
+            return True, "isobaric"
+        if dim_key in _HYBRID_DIM_NAMES:
+            return True, "hybrid"
+        if dim_name in _COORD_ALIASES["sigma"] and coord_attrs is not None:
+            return True, "sigma"
+        return True, None
+
+    return False, None
 
 
 def is_grib_path(path: str | Path) -> bool:
@@ -3134,11 +3284,18 @@ class _DatasetByteBudget:
         var: Any = None,
         *,
         shape: tuple[int, ...] | None = None,
+        element_bytes: int | None = None,
     ) -> None:
         resolved_shape = (
             tuple(int(d) for d in getattr(var, "shape", ())) if shape is None else shape
         )
-        nbytes = _checked_var_bytes(var, resolved_shape, name=name, max_bytes=self._max_bytes)
+        nbytes = _checked_var_bytes(
+            var,
+            resolved_shape,
+            name=name,
+            max_bytes=self._max_bytes,
+            element_bytes=element_bytes,
+        )
         if self._max_bytes is not None and self.total_bytes + nbytes > self._max_bytes:
             raise ValueError(
                 f"Cumulative {self._backend} dataset size ({self.total_bytes + nbytes} bytes, "
@@ -3371,7 +3528,12 @@ def _budget_dataset_variables(
         if time_var_is_numeric:
             budget.charge("time", time_var)
         else:
-            budget.charge("time", shape=tuple(int(d) for d in getattr(time_var, "shape", ())))
+            time_element_bytes = _validate_time_coord_backend_dtype(time_var, name="time")
+            budget.charge(
+                "time",
+                shape=tuple(int(d) for d in getattr(time_var, "shape", ())),
+                element_bytes=time_element_bytes,
+            )
         charged.add("time")
     for pname, pvar in damping_profile_vars.items():
         budget.charge(pname, pvar)
@@ -3894,6 +4056,261 @@ def _read_netcdf_dataset(
     )
 
 
+def _inspect_netcdf_metadata(path: str | Path) -> dict[str, Any]:
+    """Inspect NetCDF4 file metadata without materializing data variable arrays."""
+    with _open_netcdf_dataset(path) as ds:
+        attrs: dict[str, Any] = {k: ds.getncattr(k) for k in ds.ncattrs()}
+        coord_info = _io_coordinate_info(ds.variables, ds.variables, _nc_attrs)
+        time_dims = coord_info["time_dims"]
+        chosen_coords = coord_info["chosen_coords"]
+        coord_dims = coord_info["coord_dims"]
+
+        lat_dim_names: set[str] = set(_COORD_ALIASES["lat"])
+        lon_dim_names: set[str] = set(_COORD_ALIASES["lon"])
+        sigma_dim_names: set[str] = set(_COORD_ALIASES["sigma"])
+        if coord_dims.get("lat"):
+            lat_dim_names.add(coord_dims["lat"])
+        if coord_dims.get("lon"):
+            lon_dim_names.add(coord_dims["lon"])
+        if coord_dims.get("sigma"):
+            sigma_dim_names.add(coord_dims["sigma"])
+
+        used_by_multidim: set[str] = set()
+        for var in ds.variables.values():
+            vdims = tuple(str(d) for d in getattr(var, "dimensions", ()))
+            if len(vdims) >= 2:
+                used_by_multidim.update(vdims)
+
+        variables: dict[str, dict[str, Any]] = {}
+        for name, var in ds.variables.items():
+            if name in _ALL_COORD_NAMES or name in _DAMPING_PROFILE_NAME_SET:
+                continue
+            v_attrs = _nc_attrs(var)
+            dims = tuple(str(d) for d in getattr(var, "dimensions", ()))
+            if len(dims) == 1 and (
+                (name == dims[0] and _is_time_dim(name, time_dims))
+                or _is_time_coord_attrs(v_attrs)
+                or (
+                    name == dims[0]
+                    and (
+                        dims[0] in used_by_multidim
+                        or _classify_netcdf_vertical_dim(name, v_attrs)[0]
+                    )
+                )
+            ):
+                continue
+            shape = tuple(int(d) for d in getattr(var, "shape", ()))
+            dtype_obj = getattr(var, "dtype", None)
+            dtype_str = (
+                str(dtype_obj)
+                if dtype_obj is not None
+                else str(getattr(var, "datatype", "unknown"))
+            )
+            variables[name] = {
+                "dims": dims,
+                "shape": shape,
+                "dtype": dtype_str,
+                "attrs": v_attrs,
+            }
+
+        def _dim_len(dim_name: str) -> int | None:
+            dim = ds.dimensions.get(dim_name)
+            return len(dim) if dim is not None else None
+
+        nlat: int | None = None
+        lat_name = chosen_coords.get("lat")
+        if lat_name is not None and lat_name in ds.variables:
+            lat_shape = tuple(int(d) for d in getattr(ds.variables[lat_name], "shape", ()))
+            if len(lat_shape) == 1:
+                nlat = lat_shape[0]
+        if nlat is None:
+            for d in _COORD_ALIASES["lat"]:
+                nlat = _dim_len(d)
+                if nlat is not None:
+                    break
+        if nlat is None:
+            for vmeta in variables.values():
+                for d, s in zip(vmeta["dims"], vmeta["shape"], strict=False):
+                    if d in lat_dim_names:
+                        nlat = int(s)
+                        break
+                if nlat is not None:
+                    break
+
+        nlon: int | None = None
+        lon_name = chosen_coords.get("lon")
+        if lon_name is not None and lon_name in ds.variables:
+            lon_shape = tuple(int(d) for d in getattr(ds.variables[lon_name], "shape", ()))
+            if len(lon_shape) == 1:
+                nlon = lon_shape[0]
+        if nlon is None:
+            for d in _COORD_ALIASES["lon"]:
+                nlon = _dim_len(d)
+                if nlon is not None:
+                    break
+        if nlon is None:
+            for vmeta in variables.values():
+                for d, s in zip(vmeta["dims"], vmeta["shape"], strict=False):
+                    if d in lon_dim_names:
+                        nlon = int(s)
+                        break
+                if nlon is not None:
+                    break
+
+        ntime: int | None = None
+        for vmeta in variables.values():
+            for d, s in zip(vmeta["dims"], vmeta["shape"], strict=False):
+                if _is_time_dim(d, time_dims):
+                    ntime = int(s)
+                    break
+            if ntime is not None:
+                break
+        if ntime is None:
+            for d in ("time", "valid_time", *sorted(time_dims)):
+                ntime = _dim_len(d)
+                if ntime is not None:
+                    break
+                tvar = ds.variables.get(d)
+                if tvar is not None and len(getattr(tvar, "shape", ())) == 1:
+                    ntime = int(tvar.shape[0])
+                    break
+
+        nlev: int | None = None
+        vdim_name: str | None = None
+        vvar: Any | None = None
+        detected_vtype: str | None = None
+        sigma_name = chosen_coords.get("sigma")
+        sigma_var = ds.variables.get(sigma_name) if sigma_name is not None else None
+        if (
+            sigma_name is not None
+            and sigma_var is not None
+            and len(getattr(sigma_var, "shape", ())) == 1
+        ):
+            is_vert, vtype = _classify_netcdf_vertical_dim(sigma_name, _nc_attrs(sigma_var))
+            if is_vert:
+                nlev = int(sigma_var.shape[0])
+                vdim_name = (
+                    str(sigma_var.dimensions[0])
+                    if getattr(sigma_var, "dimensions", ())
+                    else sigma_name
+                )
+                vvar = sigma_var
+                detected_vtype = vtype
+
+        if nlev is None:
+            non_horiz_time_coords: list[tuple[str, Any]] = []
+            for cname, cvar in ds.variables.items():
+                cdims = tuple(str(d) for d in getattr(cvar, "dimensions", ()))
+                if len(cdims) != 1 or cdims[0] != cname:
+                    continue
+                if (
+                    cname in lat_dim_names
+                    or cname in lon_dim_names
+                    or _is_time_dim(cname, time_dims)
+                ):
+                    continue
+                non_horiz_time_coords.append((cname, cvar))
+            non_horiz_time_coords.sort(key=lambda item: (item[0] not in used_by_multidim,))
+            for cname, cvar in non_horiz_time_coords:
+                is_vert, vtype = _classify_netcdf_vertical_dim(cname, _nc_attrs(cvar))
+                if is_vert:
+                    nlev = int(cvar.shape[0])
+                    vdim_name = cname
+                    vvar = cvar
+                    detected_vtype = vtype
+                    break
+
+        if nlev is None:
+            candidate_dims: list[str] = [d for d in _COORD_ALIASES["sigma"] if d in ds.dimensions]
+            for d in ds.dimensions:
+                d_str = str(d)
+                if d_str not in candidate_dims:
+                    candidate_dims.append(d_str)
+            candidate_dims.sort(
+                key=lambda d: (
+                    d not in _COORD_ALIASES["sigma"],
+                    d not in used_by_multidim,
+                )
+            )
+            for d in candidate_dims:
+                if d in lat_dim_names or d in lon_dim_names or _is_time_dim(d, time_dims):
+                    continue
+                d_var = ds.variables.get(d)
+                d_attrs = _nc_attrs(d_var) if d_var is not None else None
+                is_vert, vtype = _classify_netcdf_vertical_dim(d, d_attrs)
+                if is_vert:
+                    d_len = _dim_len(d)
+                    if d_len is not None:
+                        nlev = d_len
+                        vdim_name = d
+                        vvar = d_var
+                        detected_vtype = vtype
+                        break
+
+        if nlat is None or nlon is None:
+            for vmeta in variables.values():
+                non_time_sizes = [
+                    int(s)
+                    for d, s in zip(vmeta["dims"], vmeta["shape"], strict=False)
+                    if not _is_time_dim(d, time_dims)
+                ]
+                if len(non_time_sizes) >= 2:
+                    if nlat is None:
+                        nlat = non_time_sizes[-2]
+                    if nlon is None:
+                        nlon = non_time_sizes[-1]
+                    break
+
+        known_dims: set[str] = set(lat_dim_names) | set(lon_dim_names) | set(time_dims)
+        if vdim_name is not None:
+            known_dims.add(vdim_name)
+        if vvar is not None:
+            known_dims.update(str(d) for d in getattr(vvar, "dimensions", ()))
+        extra_dims: dict[str, int] = {}
+        for vmeta in variables.values():
+            for d, s in zip(vmeta["dims"], vmeta["shape"], strict=False):
+                if d not in known_dims and d not in extra_dims:
+                    extra_dims[d] = int(s)
+
+        raw_vtype = _decode_str_attr(attrs.get("vertical_coord_type"))
+        vertical_coord_type: str | None
+        if raw_vtype is not None:
+            vertical_coord_type = raw_vtype
+        elif nlev is not None:
+            vertical_coord_type = detected_vtype
+        else:
+            vertical_coord_type = None
+
+        sigma_range: list[float] | None = None
+        if (
+            vvar is not None
+            and detected_vtype == "sigma"
+            and (vertical_coord_type is None or vertical_coord_type == "sigma")
+            and len(getattr(vvar, "shape", ())) == 1
+            and int(vvar.shape[0]) > 0
+            and int(vvar.shape[0]) * 8 <= DEFAULT_MAX_IO_BYTES
+            and _has_numeric_dtype(vvar)
+        ):
+            sigma_vals = _unmask_float64(vvar[:])
+            sigma_range = [float(np.min(sigma_vals)), float(np.max(sigma_vals))]
+
+        active_damping = sorted(p for p in DAMPING_PROFILE_NAMES if p in ds.variables)
+        return {
+            "format": "NetCDF4",
+            "attrs": attrs,
+            "nlat": nlat,
+            "nlon": nlon,
+            "nlev": nlev,
+            "ntime": ntime,
+            "extra_dims": extra_dims,
+            "sigma_range": sigma_range,
+            "has_sigma_half": "sigma_half" in ds.variables,
+            "vertical_coord_type": vertical_coord_type,
+            "damping_profiles": active_damping,
+            "variables": variables,
+        }
+
+
 def read_netcdf(
     path: str | Path,
     *,
@@ -4069,6 +4486,7 @@ def from_xarray(
                 or np.issubdtype(raw_time_dtype, np.timedelta64)
                 or np.dtype(raw_time_dtype).kind == "O"
             ):
+                _validate_time_coord_backend_dtype(cand_time, name="time")
                 time_da = cand_time
 
     damping_profile_das = {
@@ -4201,9 +4619,10 @@ def from_xarray(
                 or np.issubdtype(raw_dtype, np.timedelta64)
                 or np.dtype(raw_dtype).kind == "O"
             ):
+                t_element_bytes = _validate_time_coord_backend_dtype(tvar, name=tkey)
                 if tkey not in already_budgeted:
                     tshape = tuple(int(d) for d in getattr(tvar, "shape", ()))
-                    budget.charge(tkey, shape=tshape)
+                    budget.charge(tkey, shape=tshape, element_bytes=t_element_bytes)
                     already_budgeted.add(tkey)
                 time_coord_das[tkey] = tvar
             elif _has_numeric_dtype(tvar):
@@ -5377,6 +5796,190 @@ def read_grib(
     if levels_out is not None:
         result["levels"] = levels_out
     return result
+
+
+def _inspect_grib_metadata(
+    path: str | Path,
+    *,
+    max_messages: int | None = DEFAULT_MAX_GRIB_MESSAGES,
+) -> dict[str, Any]:
+    """Inspect GRIB2 file metadata from message headers without decoding grid values."""
+    limit_messages = _validate_max_messages(max_messages)
+    eccodes = _import_eccodes()
+    in_path = Path(path)
+    if not in_path.exists():
+        raise FileNotFoundError(f"GRIB file not found: {in_path}")
+
+    nlat: int | None = None
+    nlon: int | None = None
+    raw_3d_levels: dict[str, set[tuple[str, float]]] = {}
+    raw_2d_levels: dict[str, set[tuple[str, float]]] = {}
+    var_vertical_types: dict[str, set[str]] = {}
+    message_count = 0
+
+    with open(in_path, "rb") as fin:
+        while True:
+            h = eccodes.codes_grib_new_from_file(fin)
+            if h is None:
+                break
+            try:
+                message_count += 1
+                if limit_messages is not None and message_count > limit_messages:
+                    raise ValueError(f"GRIB file exceeds max_messages={limit_messages}")
+
+                edition = int(eccodes.codes_get_long(h, "edition"))
+                if edition == 2:
+                    discipline = int(eccodes.codes_get_long(h, "discipline"))
+                    category = int(eccodes.codes_get_long(h, "parameterCategory"))
+                    number = int(eccodes.codes_get_long(h, "parameterNumber"))
+                    candidate_name = _GRIB2_TRIPLET_TO_NAME.get((discipline, category, number))
+                    if (
+                        number >= _GRIB2_LOCAL_USE
+                        and int(eccodes.codes_get_long(h, "centre")) != _GRIB2_CENTRE
+                    ):
+                        candidate_name = None
+                    if candidate_name is None:
+                        try:
+                            sname = str(eccodes.codes_get_string(h, "shortName")).strip().lower()
+                            name = _GRIB_SHORTNAME_TO_NAME.get(
+                                sname, f"var_{discipline}_{category}_{number}"
+                            )
+                        except (eccodes.CodesInternalError, RuntimeError):
+                            name = f"var_{discipline}_{category}_{number}"
+                    else:
+                        name = candidate_name
+                else:
+                    sname = str(eccodes.codes_get_string(h, "shortName")).strip().lower()
+                    name = _GRIB_SHORTNAME_TO_NAME.get(sname, sname or "unknown")
+
+                if not (eccodes.codes_is_missing(h, "Ni") or eccodes.codes_is_missing(h, "Nj")):
+                    ni = int(eccodes.codes_get_long(h, "Ni"))
+                    nj = int(eccodes.codes_get_long(h, "Nj"))
+                    if nlat is None and nj > 0:
+                        nlat = nj
+                    if nlon is None and ni > 0:
+                        nlon = ni
+
+                if edition == 2:
+                    surf_type = int(eccodes.codes_get_long(h, "typeOfFirstFixedSurface"))
+                    second = _grib_optional(eccodes, h, "typeOfSecondFixedSurface", default=255)
+                    if name == "ps" and (surf_type != 1 or second not in (255, None)):
+                        name = f"pressure_at_surface_type_{surf_type}"
+                    if surf_type == 104:
+                        sf = int(eccodes.codes_get_long(h, "scaleFactorOfFirstFixedSurface"))
+                        sv = int(eccodes.codes_get_long(h, "scaledValueOfFirstFixedSurface"))
+                        sig_val = float(sv) / (10.0**sf)
+                        kind = "sigma" if second in (255, None) else "sigma_layer"
+                        var_vertical_types.setdefault(name, set()).add(kind)
+                        raw_3d_levels.setdefault(name, set()).add((kind, sig_val))
+                    elif surf_type == 100:
+                        lvl_val = float(eccodes.codes_get_double(h, "level"))
+                        var_vertical_types.setdefault(name, set()).add("isobaric")
+                        raw_3d_levels.setdefault(name, set()).add(("isobaric", lvl_val))
+                    elif surf_type == 105:
+                        lvl_val = float(eccodes.codes_get_double(h, "level"))
+                        var_vertical_types.setdefault(name, set()).add("hybrid")
+                        raw_3d_levels.setdefault(name, set()).add(("hybrid", lvl_val))
+                    else:
+                        lvl_val = 0.0
+                        if not (
+                            eccodes.codes_is_missing(h, "scaleFactorOfFirstFixedSurface")
+                            or eccodes.codes_is_missing(h, "scaledValueOfFirstFixedSurface")
+                        ):
+                            sf = int(eccodes.codes_get_long(h, "scaleFactorOfFirstFixedSurface"))
+                            sv = int(eccodes.codes_get_long(h, "scaledValueOfFirstFixedSurface"))
+                            if _GRIB2_MIN_SCALE_FACTOR <= sf <= _GRIB2_MAX_SCALE_FACTOR:
+                                lvl_val = float(sv) / (10.0**sf)
+                        kind = "surface" if surf_type == 1 else f"GRIB2 surface type {surf_type}"
+                        raw_2d_levels.setdefault(name, set()).add((kind, lvl_val))
+                else:
+                    lvl_type = str(eccodes.codes_get_string(h, "typeOfLevel")).strip()
+                    if name == "ps" and lvl_type != "surface":
+                        name = f"pressure_at_{lvl_type}"
+                    lvl_val = float(eccodes.codes_get_double(h, "level"))
+                    if lvl_type in ("sigma", "sigmaLayer"):
+                        kind = "sigma" if lvl_type == "sigma" else "sigma_layer"
+                        var_vertical_types.setdefault(name, set()).add(kind)
+                        raw_3d_levels.setdefault(name, set()).add((kind, lvl_val))
+                    elif lvl_type in ("isobaricInhPa", "isobaricInPa"):
+                        var_vertical_types.setdefault(name, set()).add("isobaric")
+                        raw_3d_levels.setdefault(name, set()).add(("isobaric", lvl_val))
+                    elif lvl_type == "hybrid":
+                        var_vertical_types.setdefault(name, set()).add("hybrid")
+                        raw_3d_levels.setdefault(name, set()).add(("hybrid", lvl_val))
+                    else:
+                        raw_2d_levels.setdefault(name, set()).add((lvl_type, lvl_val))
+            finally:
+                eccodes.codes_release(h)
+
+    for name, lvls in list(raw_2d_levels.items()):
+        ground = {item for item in lvls if item[0] == "surface"}
+        if ground and FIELD_META.get(name, {}).get("ndim") == 2:
+            raw_2d_levels[name] = ground
+            if raw_3d_levels.pop(name, None) is not None:
+                var_vertical_types.pop(name, None)
+
+    variables: dict[str, dict[str, Any]] = {}
+    spatial_shape = (nlat, nlon) if (nlat is not None and nlon is not None) else ()
+    for name, lvls in raw_2d_levels.items():
+        if len(lvls) == 1:
+            variables[name] = {
+                "dims": ("lat", "lon") if spatial_shape else (),
+                "shape": spatial_shape,
+                "dtype": "float64",
+                "attrs": {},
+            }
+        elif name not in raw_3d_levels:
+            raw_3d_levels[name] = lvls
+            var_vertical_types[name] = {kind for kind, _ in lvls}
+
+    sigma_vals: list[float] = []
+    nlev: int | None = None
+    for name, lvls in raw_3d_levels.items():
+        vtypes = var_vertical_types.get(name, set())
+        vdim = "sigma" if vtypes == {"sigma"} else "level"
+        count = len(lvls)
+        if nlev is None:
+            nlev = count
+        if vtypes == {"sigma"} and not sigma_vals:
+            sigma_vals = sorted(val for _, val in lvls)
+        variables[name] = {
+            "dims": (vdim, "lat", "lon") if spatial_shape else (vdim,),
+            "shape": (count, *spatial_shape) if spatial_shape else (count,),
+            "dtype": "float64",
+            "attrs": {},
+        }
+
+    all_vtypes: set[str] = (
+        set().union(*var_vertical_types.values()) if var_vertical_types else set()
+    )
+    vertical_coord_type: str | None
+    if not all_vtypes:
+        vertical_coord_type = None
+    elif len(all_vtypes) == 1:
+        vertical_coord_type = next(iter(all_vtypes))
+    else:
+        vertical_coord_type = "mixed"
+
+    sigma_range = [float(min(sigma_vals)), float(max(sigma_vals))] if sigma_vals else None
+    attrs: dict[str, Any] = {"format": "GRIB2"}
+    if vertical_coord_type is not None:
+        attrs["vertical_coord_type"] = vertical_coord_type
+
+    return {
+        "format": "GRIB2",
+        "attrs": attrs,
+        "nlat": nlat,
+        "nlon": nlon,
+        "nlev": nlev,
+        "ntime": None,
+        "extra_dims": {},
+        "sigma_range": sigma_range,
+        "has_sigma_half": False,
+        "vertical_coord_type": vertical_coord_type,
+        "damping_profiles": [],
+        "variables": variables,
+    }
 
 
 _LAZY_OPTIONAL_MODULES: dict[str, str] = {
