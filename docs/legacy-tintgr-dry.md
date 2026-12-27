@@ -5,8 +5,10 @@ Simmons–Burridge vertical scheme, shifted horizontal momentum damping,
 modern time integrators and steady linear solvers are unchanged. The
 optional `LegacyTintgrDry` class composes independently validated dry
 historical time and spatial mechanisms; it is not a steady solver, does
-not use any humidity state, and does not assert that complete old-model
-trajectory agreement has already been established.
+not use any humidity state, and has passed two [measured fixed-case historical
+dry comparisons](../examples/legacy_comparison/measured-historical-dry-e0355b10.md)
+on the tested development snapshot. These results do not establish all-step
+trajectory agreement, old steady-state agreement, or general equivalence.
 
 ## Configure a fixed dry experiment explicitly
 
