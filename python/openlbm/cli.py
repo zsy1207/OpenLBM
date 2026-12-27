@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+import threading
+import time
 import warnings
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import TracebackType
 from typing import Any
 
 import numpy as np
@@ -35,10 +38,96 @@ from .model import (
     _INT32_MAX,
     DryLBM,
     _check_grib_nonroundtrippable_config,
+    _format_sim_time,
     _resolve_selected_sigma,
     _supports_transient_only_native,
     _validate_vertical_coord_types,
 )
+
+_HEARTBEAT_INTERVAL_SEC = 0.5
+
+
+def _cli_formatwarning(
+    message: Warning | str,
+    category: type[Warning],
+    filename: str,
+    lineno: int,
+    line: str | None = None,
+) -> str:
+    del category, filename, lineno, line
+    return f"openlbm: warning: {message}\n"
+
+
+def _stderr_is_tty() -> bool:
+    return bool(getattr(sys.stderr, "isatty", lambda: False)())
+
+
+def _resolve_progress_enabled(args: argparse.Namespace, *, is_tty: bool) -> bool:
+    if getattr(args, "quiet", False):
+        return False
+    mode = getattr(args, "progress", "auto")
+    if mode == "off":
+        return False
+    if mode == "on" or getattr(args, "verbose", False):
+        return True
+    return is_tty
+
+
+class _SolveHeartbeat:
+    """Lightweight daemon heartbeat timer on TTY stderr while a native steady solve runs."""
+
+    def __init__(
+        self,
+        prefix: str,
+        *,
+        enabled: bool,
+        is_tty: bool,
+        interval: float = _HEARTBEAT_INTERVAL_SEC,
+    ) -> None:
+        self._prefix = prefix
+        self._enabled = enabled
+        self._is_tty = is_tty
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._start_time = 0.0
+        self._wrote_heartbeat = False
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            elapsed = time.monotonic() - self._start_time
+            self._wrote_heartbeat = True
+            sys.stderr.write(f"\r{self._prefix} ... elapsed {elapsed:.1f}s\x1b[K")
+            sys.stderr.flush()
+
+    def __enter__(self) -> _SolveHeartbeat:  # noqa: PYI034
+        if not self._enabled:
+            return self
+        self._start_time = time.monotonic()
+        sys.stderr.write(f"{self._prefix}\n")
+        sys.stderr.flush()
+        if self._is_tty and self._interval > 0.0:
+            self._thread = threading.Thread(
+                target=self._run,
+                name="openlbm-solve-heartbeat",
+                daemon=True,
+            )
+            self._thread.start()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        if self._wrote_heartbeat:
+            sys.stderr.write("\r\x1b[K")
+            sys.stderr.flush()
 
 
 def _finite_float(value: str) -> float:
@@ -222,7 +311,13 @@ def _prepare_conversion(data: Mapping[str, Any], to_grib: bool) -> dict[str, Any
     return {**data, **output, "var_attrs": var_attrs}
 
 
-def _write_any(path: Path, data, *, time_index: int | None = None):
+def _write_any(
+    path: Path,
+    data,
+    *,
+    time_index: int | None = None,
+    dropped_attrs: list[str] | None = None,
+) -> bool:
     _validate_io_field_axes(data, tuple(data["fields"]), allow_time_axis=True)
     damping_profiles = data.get("damping_profiles") or {}
     _validate_damping_profile_metadata(
@@ -264,19 +359,24 @@ def _write_any(path: Path, data, *, time_index: int | None = None):
             pi_damping=attrs.get("pi_damping"),
             damping_profiles=damping_profiles,
         )
+        warned = False
         if any(flags.values()):
-            warnings.warn(
+            msg = (
                 "GRIB2 output does not store vertical_scheme, sigma_half interfaces, "
                 "hdiff_momentum_mode, or damping/hyper-diffusion settings; pass these "
                 "options explicitly in Python (e.g. vertical_scheme / sigma_half / "
                 "hdiff_momentum_mode) or in the CLI (--vertical-scheme / "
                 "--hdiff-momentum-mode / --damping-preset / --hdiff-order / "
-                "--hdiff-efold-sec / --pi-damping) when "
-                "importing from GRIB2, "
-                "or use NetCDF4 for lossless configuration round-trips.",
-                UserWarning,
-                stacklevel=2,
+                "--hdiff-efold-sec / --pi-damping) when importing from GRIB2, "
+                "or use NetCDF4 for lossless configuration round-trips."
             )
+            if dropped_attrs:
+                msg = (
+                    f"{msg} GRIB2 format also drops custom global attributes: "
+                    f"{', '.join(dropped_attrs)}."
+                )
+            warnings.warn(msg, UserWarning, stacklevel=2)
+            warned = True
         out_fields: Mapping[str, np.ndarray] = fields
         if time_bearing and ntime is not None:
             idx = -1 if time_index is None else time_index
@@ -309,49 +409,48 @@ def _write_any(path: Path, data, *, time_index: int | None = None):
                 for name, arr in fields.items()
             }
         write_grib(path, out_fields, sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
+        return warned
+    nc_time_origin: str | None = None
+    nc_calendar = "proleptic_gregorian"
+    nc_var_dims: dict[str, tuple[str, ...]] | None = None
+    if time_bearing and ntime is not None and time_index is not None:
+        resolved_idx = time_index + ntime if time_index < 0 else time_index
+        nc_fields: Mapping[str, np.ndarray] = {
+            name: np.ascontiguousarray(arr[resolved_idx]) if name in time_bearing else arr
+            for name, arr in fields.items()
+        }
+        nc_time = None
     else:
-        nc_time_origin: str | None = None
-        nc_calendar = "proleptic_gregorian"
-        nc_var_dims: dict[str, tuple[str, ...]] | None = None
-        if time_bearing and ntime is not None and time_index is not None:
-            resolved_idx = time_index + ntime if time_index < 0 else time_index
-            nc_fields: Mapping[str, np.ndarray] = {
-                name: np.ascontiguousarray(arr[resolved_idx]) if name in time_bearing else arr
-                for name, arr in fields.items()
+        nc_fields = fields
+        if time_bearing:
+            raw_time, raw_time_attrs = _resolve_selected_time_coord(data, time_bearing)
+            nc_time, nc_time_origin, nc_calendar = _normalize_cf_time_for_write(
+                raw_time, raw_time_attrs
+            )
+            nc_var_dims = {
+                name: (("time", "sigma", "lat", "lon") if arr.ndim == 4 else ("time", "lat", "lon"))
+                if name in time_bearing
+                else (("sigma", "lat", "lon") if arr.ndim == 3 else ("lat", "lon"))
+                for name, arr in nc_fields.items()
             }
-            nc_time = None
         else:
-            nc_fields = fields
-            if time_bearing:
-                raw_time, raw_time_attrs = _resolve_selected_time_coord(data, time_bearing)
-                nc_time, nc_time_origin, nc_calendar = _normalize_cf_time_for_write(
-                    raw_time, raw_time_attrs
-                )
-                nc_var_dims = {
-                    name: (
-                        ("time", "sigma", "lat", "lon") if arr.ndim == 4 else ("time", "lat", "lon")
-                    )
-                    if name in time_bearing
-                    else (("sigma", "lat", "lon") if arr.ndim == 3 else ("lat", "lon"))
-                    for name, arr in nc_fields.items()
-                }
-            else:
-                nc_time = None
-        write_netcdf(
-            path,
-            nc_fields,
-            sigma=data["sigma"],
-            sigma_half=data.get("sigma_half"),
-            lat=data["lat"],
-            lon=data["lon"],
-            time=nc_time,
-            time_origin=nc_time_origin,
-            calendar=nc_calendar,
-            attrs=data.get("attrs"),
-            var_attrs=data.get("var_attrs"),
-            var_dims=nc_var_dims,
-            damping_profiles=data.get("damping_profiles"),
-        )
+            nc_time = None
+    write_netcdf(
+        path,
+        nc_fields,
+        sigma=data["sigma"],
+        sigma_half=data.get("sigma_half"),
+        lat=data["lat"],
+        lon=data["lon"],
+        time=nc_time,
+        time_origin=nc_time_origin,
+        calendar=nc_calendar,
+        attrs=data.get("attrs"),
+        var_attrs=data.get("var_attrs"),
+        var_dims=nc_var_dims,
+        damping_profiles=data.get("damping_profiles"),
+    )
+    return False
 
 
 def _write_model_output(
@@ -468,6 +567,26 @@ def _add_model_run_args(
             "for fresh runs; preserved/defaulted from --basic-state metadata when omitted)"
         ),
     )
+    subparser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=False,
+        help="Show progress and status updates on stderr",
+    )
+    subparser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=False,
+        help="Suppress progress and status updates on stderr",
+    )
+    subparser.add_argument(
+        "--progress",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="Progress output on stderr: 'auto' (TTY only), 'on', or 'off' (default: auto)",
+    )
 
 
 def _open_model(
@@ -547,18 +666,25 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "convert":
-        data = _prepare_conversion(_read_any(args.input), is_grib_path(args.output))
-        _write_any(args.output, data, time_index=args.time_index)
-        if not is_grib_path(args.input) and is_grib_path(args.output):
-            custom_attrs = sorted(
-                k for k in (data.get("attrs") or {}) if k not in {"Conventions", "source"}
+        to_grib = is_grib_path(args.output)
+        data = _prepare_conversion(_read_any(args.input), to_grib)
+        dropped_attrs = (
+            sorted(k for k in (data.get("attrs") or {}) if k not in {"Conventions", "source"})
+            if not is_grib_path(args.input) and to_grib
+            else None
+        )
+        warned = _write_any(
+            args.output,
+            data,
+            time_index=args.time_index,
+            dropped_attrs=dropped_attrs,
+        )
+        if not warned and dropped_attrs:
+            print(
+                f"openlbm: warning: GRIB2 format drops custom global attributes: "
+                f"{', '.join(dropped_attrs)}",
+                file=sys.stderr,
             )
-            if custom_attrs:
-                print(
-                    f"openlbm: warning: GRIB2 format drops custom global attributes: "
-                    f"{', '.join(custom_attrs)}",
-                    file=sys.stderr,
-                )
         print(f"Converted {args.input} -> {args.output}")
         return 0
 
@@ -587,20 +713,40 @@ def _run_command(args: argparse.Namespace) -> int:
             spectral_truncate=args.spectral_truncate,
             transient_only=args.cmd == "integrate" and _supports_transient_only_native(),
         ) as model:
+            is_tty = _stderr_is_tty()
+            show_progress = _resolve_progress_enabled(args, is_tty=is_tty)
             forcing = model.read_forcing(args.forcing) if args.forcing is not None else {}
             if args.cmd == "solve":
-                res = model.solve_steady(
-                    forcing_vor=forcing.get("forcing_vor"),
-                    forcing_div=forcing.get("forcing_div"),
-                    forcing_T=forcing.get("forcing_T"),
-                    forcing_ps=forcing.get("forcing_ps"),
-                    tol=args.tol,
-                    max_iter=args.max_iter,
-                    restart=args.restart,
-                    solver=args.solver,
-                    residual_norm=args.residual_norm,
+                start_msg = (
+                    f"openlbm: solving T{model.truncation}L{model.nlev} "
+                    f"({model.nlat}x{model.nlon}, solver={args.solver}, "
+                    f"tol={args.tol:.1e}, max_iter={args.max_iter})"
                 )
+                with _SolveHeartbeat(
+                    start_msg,
+                    enabled=show_progress,
+                    is_tty=is_tty,
+                    interval=_HEARTBEAT_INTERVAL_SEC,
+                ):
+                    res = model.solve_steady(
+                        forcing_vor=forcing.get("forcing_vor"),
+                        forcing_div=forcing.get("forcing_div"),
+                        forcing_T=forcing.get("forcing_T"),
+                        forcing_ps=forcing.get("forcing_ps"),
+                        tol=args.tol,
+                        max_iter=args.max_iter,
+                        restart=args.restart,
+                        solver=args.solver,
+                        residual_norm=args.residual_norm,
+                    )
                 info = res["info"]
+                if show_progress:
+                    state_txt = "converged" if info.converged else "not converged"
+                    print(
+                        f"openlbm: solve {state_txt} in {info.iterations} iters "
+                        f"(rel_res={info.rel_residual:.2e}, elapsed={info.elapsed_sec:.2f}s)",
+                        file=sys.stderr,
+                    )
                 summary = (
                     f"Solved T{model.truncation}L{model.nlev} ({args.solver}): "
                     f"vertical_scheme={model.vertical_scheme.name.lower()}, "
@@ -616,18 +762,45 @@ def _run_command(args: argparse.Namespace) -> int:
                     else None
                 )
                 try:
-                    res = model.integrate(
-                        forcing_vor=forcing.get("forcing_vor"),
-                        forcing_div=forcing.get("forcing_div"),
-                        forcing_T=forcing.get("forcing_T"),
-                        forcing_ps=forcing.get("forcing_ps"),
-                        initial_state=initial_state,
-                        dt=args.dt,
-                        nsteps=args.nsteps,
-                        scheme=args.scheme,
-                        output_interval=args.output_interval,
-                        include_initial=args.include_initial,
-                    )
+                    if args.output_interval is None:
+                        start_msg = (
+                            f"openlbm: integrating ({args.scheme}, dt={args.dt:g}s, "
+                            f"nsteps={args.nsteps}, "
+                            f"total={_format_sim_time(float(args.nsteps * args.dt))})"
+                        )
+                        with _SolveHeartbeat(
+                            start_msg,
+                            enabled=show_progress,
+                            is_tty=is_tty,
+                            interval=_HEARTBEAT_INTERVAL_SEC,
+                        ):
+                            res = model.integrate(
+                                forcing_vor=forcing.get("forcing_vor"),
+                                forcing_div=forcing.get("forcing_div"),
+                                forcing_T=forcing.get("forcing_T"),
+                                forcing_ps=forcing.get("forcing_ps"),
+                                initial_state=initial_state,
+                                dt=args.dt,
+                                nsteps=args.nsteps,
+                                scheme=args.scheme,
+                                output_interval=None,
+                                include_initial=args.include_initial,
+                                progress=False,
+                            )
+                    else:
+                        res = model.integrate(
+                            forcing_vor=forcing.get("forcing_vor"),
+                            forcing_div=forcing.get("forcing_div"),
+                            forcing_T=forcing.get("forcing_T"),
+                            forcing_ps=forcing.get("forcing_ps"),
+                            initial_state=initial_state,
+                            dt=args.dt,
+                            nsteps=args.nsteps,
+                            scheme=args.scheme,
+                            output_interval=args.output_interval,
+                            include_initial=args.include_initial,
+                            progress=show_progress,
+                        )
                 except RuntimeError as exc:
                     if "non-finite" in str(exc).lower():
                         print(
@@ -647,6 +820,13 @@ def _run_command(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     return 2
+                if show_progress and args.output_interval is None:
+                    print(
+                        f"openlbm: integrated {info.iterations}/{args.nsteps} steps "
+                        f"(t={_format_sim_time(float(info.iterations * args.dt))}, "
+                        f"elapsed={info.elapsed_sec:.2f}s)",
+                        file=sys.stderr,
+                    )
                 summary = (
                     f"Integrated T{model.truncation}L{model.nlev} ({args.scheme}, "
                     f"dt={args.dt}s, nsteps={args.nsteps}): "
@@ -669,8 +849,8 @@ def _run_command(args: argparse.Namespace) -> int:
                     else ""
                 )
                 print(
-                    f"Warning: {args.solver} did not converge after {info.iterations} iterations "
-                    f"(rel_res={info.rel_residual:.2e}{extra}).",
+                    f"openlbm: warning: {args.solver} did not converge after {info.iterations} "
+                    f"iterations (rel_res={info.rel_residual:.2e}{extra}).",
                     file=sys.stderr,
                 )
                 if not args.allow_nonconverged:
@@ -781,6 +961,9 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    prev_formatwarning = warnings.formatwarning
+    if not args.debug:
+        warnings.formatwarning = _cli_formatwarning
     try:
         return _run_command(args)
     except KeyboardInterrupt:
@@ -793,6 +976,8 @@ def main(argv: list[str] | None = None) -> int:
             raise
         print(f"openlbm: error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        warnings.formatwarning = prev_formatwarning
 
 
 if __name__ == "__main__":
