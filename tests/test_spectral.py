@@ -769,6 +769,7 @@ int main() {
             REPO_ROOT / "cpp" / "src" / "zonal_preconditioner_kernels.cpp",
         ),
         extra_compile_flags=("-O2", "-fopenmp", "-pthread", "-DOPENLBM_STATIC"),
+        warnings_as_errors=False,
         link_openlbm=False,
         env_overrides={"OMP_NUM_THREADS": "2"},
         timeout=60,

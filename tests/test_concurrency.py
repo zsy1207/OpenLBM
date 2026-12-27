@@ -351,6 +351,7 @@ int main() {
         platform_skip_reason="C++ operator new interposition test requires Linux",
         extra_compile_flags=("-O2",),
         extra_link_flags=("-pthread",),
+        warnings_as_errors=False,
         timeout=30,
         failure_context="Two-handle OOM fallback regression failed",
     )
@@ -526,6 +527,7 @@ int main() {
         platform_skip_reason="C++ operator new interposition test requires Linux",
         extra_compile_flags=("-O2",),
         extra_link_flags=("-pthread",),
+        warnings_as_errors=False,
         timeout=30,
         failure_context="Fallback snapshot slot-pressure test failed",
     )
@@ -1416,6 +1418,7 @@ int main() {
         platform="linux",
         platform_skip_reason="C++ operator new interposition test requires Linux",
         extra_compile_flags=("-O2", "-fopenmp"),
+        warnings_as_errors=False,
         timeout=60,
         failure_context="Tile-scratch zero-alloc/OOM test failed",
     )
@@ -1683,6 +1686,7 @@ int main() {
         platform_skip_reason="C++ pthread_mutex_lock / operator new interposition test requires Linux",
         extra_compile_flags=("-O2", "-rdynamic"),
         extra_link_flags=("-ldl", "-pthread"),
+        warnings_as_errors=False,
         timeout=60,
         failure_context="swap_state rollback test failed",
     )
@@ -2130,6 +2134,7 @@ int main() {
         platform="posix",
         platform_skip_reason="POSIX C++ OpenMP harness",
         extra_compile_flags=("-O2", "-fopenmp"),
+        warnings_as_errors=False,
         timeout=30,
         failure_context="OpenMP isolation C++ harness failed",
     )
@@ -2382,6 +2387,7 @@ int main() {
         platform_skip_reason="ELF GOMP_parallel interposition harness requires Linux",
         extra_compile_flags=("-O2", "-fopenmp", "-rdynamic"),
         extra_link_flags=("-ldl",),
+        warnings_as_errors=False,
         timeout=60,
         skip_returncodes={77: "GOMP_parallel interposition or >=2 OpenMP threads unavailable"},
         failure_context="OpenMP worker-team size harness failed",

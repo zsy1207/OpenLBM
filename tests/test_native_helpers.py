@@ -169,3 +169,37 @@ def test_run_inline_cpp_harness_uses_clang_fallback_when_gxx_absent(
     assert run.returncode == 0
     assert compile_cmds[0][0] == "/usr/bin/clang++"
     assert executed == [tmp_path / "clang_only_run_test"]
+
+
+def test_compile_inline_cpp_harness_warnings_as_errors_toggle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """warnings_as_errors controls whether -Wall -Wextra -Werror are added."""
+    monkeypatch.delenv("CXX", raising=False)
+    monkeypatch.setattr(
+        "_native_helpers.shutil.which", lambda name: "/usr/bin/g++" if name == "g++" else None
+    )
+
+    compile_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        compile_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("_native_helpers.subprocess.run", fake_run)
+
+    compile_inline_cpp_harness(
+        "werror_enabled",
+        "int main() { return 0; }\n",
+        tmp_path,
+        link_openlbm=False,
+    )
+    compile_inline_cpp_harness(
+        "werror_disabled",
+        "int main() { return 0; }\n",
+        tmp_path,
+        warnings_as_errors=False,
+        link_openlbm=False,
+    )
+    assert {"-Wall", "-Wextra", "-Werror"}.issubset(compile_cmds[0])
+    assert not ({"-Wall", "-Wextra", "-Werror"} & set(compile_cmds[1]))
