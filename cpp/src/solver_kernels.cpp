@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <memory>
 
 namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE {
@@ -179,6 +180,331 @@ void float_basis_combine_tile_impl(const FloatSlabBasis& store, const double* c,
         const double ci = c[i];
         for (std::size_t t = 0; t < len; ++t)
             out[t] += ci * static_cast<double>(zi[t]);
+    }
+}
+
+namespace {
+
+inline float safe_unit_to_float(double val) noexcept {
+    constexpr double kMinNormal = static_cast<double>(std::numeric_limits<float>::min());
+    if (!std::isfinite(val)) return 0.0f;
+    if (std::abs(val) < kMinNormal) return 0.0f;
+    return static_cast<float>(val);
+}
+
+inline void update_float_basis_tile_4col(double* OPENLBM_RESTRICT wp,
+                                         const float* OPENLBM_RESTRICT v0,
+                                         const float* OPENLBM_RESTRICT v1,
+                                         const float* OPENLBM_RESTRICT v2,
+                                         const float* OPENLBM_RESTRICT v3, double c0, double c1,
+                                         double c2, double c3, std::size_t len) noexcept {
+    wp = std::assume_aligned<kCacheLineBytes>(wp);
+    v0 = std::assume_aligned<kCacheLineBytes>(v0);
+    v1 = std::assume_aligned<kCacheLineBytes>(v1);
+    v2 = std::assume_aligned<kCacheLineBytes>(v2);
+    v3 = std::assume_aligned<kCacheLineBytes>(v3);
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+    for (std::size_t t = 0; t < len; ++t) {
+        wp[t] = wp[t] - c0 * static_cast<double>(v0[t]) - c1 * static_cast<double>(v1[t]) -
+                c2 * static_cast<double>(v2[t]) - c3 * static_cast<double>(v3[t]);
+    }
+}
+
+} // namespace
+
+void dot_float_basis_tile_s_impl(const FloatSlabBasis& V, int count, double* const* W, int s,
+                                 std::size_t b, std::size_t len,
+                                 double* OPENLBM_RESTRICT out) noexcept {
+    if (s == 4) {
+        const double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+        const double* OPENLBM_RESTRICT w1 = std::assume_aligned<kCacheLineBytes>(W[1] + b);
+        const double* OPENLBM_RESTRICT w2 = std::assume_aligned<kCacheLineBytes>(W[2] + b);
+        const double* OPENLBM_RESTRICT w3 = std::assume_aligned<kCacheLineBytes>(W[3] + b);
+        double* OPENLBM_RESTRICT o0 = out;
+        double* OPENLBM_RESTRICT o1 = out + count;
+        double* OPENLBM_RESTRICT o2 = out + 2 * count;
+        double* OPENLBM_RESTRICT o3 = out + 3 * count;
+        for (int q = 0; q < count; ++q) {
+            const float* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1, s2, s3)
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vd = static_cast<double>(vq[t]);
+                s0 += vd * w0[t];
+                s1 += vd * w1[t];
+                s2 += vd * w2[t];
+                s3 += vd * w3[t];
+            }
+            o0[q] = s0;
+            o1[q] = s1;
+            o2[q] = s2;
+            o3[q] = s3;
+        }
+        return;
+    }
+
+    if (s == 1) {
+        const double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+        int q = 0;
+        for (; q + 4 <= count; q += 4) {
+            const float* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const float* OPENLBM_RESTRICT v1 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+            const float* OPENLBM_RESTRICT v2 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+            const float* OPENLBM_RESTRICT v3 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1, s2, s3)
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double wt = w0[t];
+                s0 += static_cast<double>(v0[t]) * wt;
+                s1 += static_cast<double>(v1[t]) * wt;
+                s2 += static_cast<double>(v2[t]) * wt;
+                s3 += static_cast<double>(v3[t]) * wt;
+            }
+            out[q] = s0;
+            out[q + 1] = s1;
+            out[q + 2] = s2;
+            out[q + 3] = s3;
+        }
+        for (; q < count; ++q) {
+            const float* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            double s0 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0)
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                s0 += static_cast<double>(vq[t]) * w0[t];
+            }
+            out[q] = s0;
+        }
+        return;
+    }
+
+    // s == 2 or s == 3
+    for (int q = 0; q < count; ++q) {
+        const float* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+        if (s == 2) {
+            const double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+            const double* OPENLBM_RESTRICT w1 = std::assume_aligned<kCacheLineBytes>(W[1] + b);
+            double s0 = 0.0, s1 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1)
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vd = static_cast<double>(vq[t]);
+                s0 += vd * w0[t];
+                s1 += vd * w1[t];
+            }
+            out[q] = s0;
+            out[count + q] = s1;
+        } else {
+            const double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+            const double* OPENLBM_RESTRICT w1 = std::assume_aligned<kCacheLineBytes>(W[1] + b);
+            const double* OPENLBM_RESTRICT w2 = std::assume_aligned<kCacheLineBytes>(W[2] + b);
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s0, s1, s2)
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vd = static_cast<double>(vq[t]);
+                s0 += vd * w0[t];
+                s1 += vd * w1[t];
+                s2 += vd * w2[t];
+            }
+            out[q] = s0;
+            out[count + q] = s1;
+            out[2 * count + q] = s2;
+        }
+    }
+}
+
+void update_float_basis_tile_s_impl(const FloatSlabBasis& V, const double* OPENLBM_RESTRICT C,
+                                    int count, double* const* W, int s, std::size_t b,
+                                    std::size_t len) noexcept {
+    if (s == 4) {
+        const std::size_t stride = static_cast<std::size_t>(count);
+        double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+        double* OPENLBM_RESTRICT w1 = std::assume_aligned<kCacheLineBytes>(W[1] + b);
+        double* OPENLBM_RESTRICT w2 = std::assume_aligned<kCacheLineBytes>(W[2] + b);
+        double* OPENLBM_RESTRICT w3 = std::assume_aligned<kCacheLineBytes>(W[3] + b);
+        int q = 0;
+        for (; q + 4 <= count; q += 4) {
+            const float* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const float* OPENLBM_RESTRICT v1 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+            const float* OPENLBM_RESTRICT v2 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+            const float* OPENLBM_RESTRICT v3 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+            const std::size_t qu = static_cast<std::size_t>(q);
+            const double* c0 = C + qu;
+            const double* c1 = C + stride + qu;
+            const double* c2 = C + 2 * stride + qu;
+            const double* c3 = C + 3 * stride + qu;
+            update_float_basis_tile_4col(w0, v0, v1, v2, v3, c0[0], c0[1], c0[2], c0[3], len);
+            update_float_basis_tile_4col(w1, v0, v1, v2, v3, c1[0], c1[1], c1[2], c1[3], len);
+            update_float_basis_tile_4col(w2, v0, v1, v2, v3, c2[0], c2[1], c2[2], c2[3], len);
+            update_float_basis_tile_4col(w3, v0, v1, v2, v3, c3[0], c3[1], c3[2], c3[3], len);
+        }
+        for (; q < count; ++q) {
+            const float* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const std::size_t qu = static_cast<std::size_t>(q);
+            const double cq0 = C[qu];
+            const double cq1 = C[stride + qu];
+            const double cq2 = C[2 * stride + qu];
+            const double cq3 = C[3 * stride + qu];
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vd = static_cast<double>(vq[t]);
+                w0[t] -= cq0 * vd;
+                w1[t] -= cq1 * vd;
+                w2[t] -= cq2 * vd;
+                w3[t] -= cq3 * vd;
+            }
+        }
+        return;
+    }
+
+    if (s == 1) {
+        double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+        int q = 0;
+        for (; q + 4 <= count; q += 4) {
+            const float* OPENLBM_RESTRICT v0 = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const float* OPENLBM_RESTRICT v1 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 1) + b);
+            const float* OPENLBM_RESTRICT v2 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 2) + b);
+            const float* OPENLBM_RESTRICT v3 =
+                std::assume_aligned<kCacheLineBytes>(V.col(q + 3) + b);
+            update_float_basis_tile_4col(w0, v0, v1, v2, v3, C[q], C[q + 1], C[q + 2], C[q + 3],
+                                         len);
+        }
+        for (; q < count; ++q) {
+            const float* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+            const double cq = C[q];
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                w0[t] -= cq * static_cast<double>(vq[t]);
+            }
+        }
+        return;
+    }
+
+    // s == 2 or s == 3
+    for (int q = 0; q < count; ++q) {
+        const float* OPENLBM_RESTRICT vq = std::assume_aligned<kCacheLineBytes>(V.col(q) + b);
+        if (s == 2) {
+            double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+            double* OPENLBM_RESTRICT w1 = std::assume_aligned<kCacheLineBytes>(W[1] + b);
+            const double cq0 = C[q], cq1 = C[count + q];
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vd = static_cast<double>(vq[t]);
+                w0[t] -= cq0 * vd;
+                w1[t] -= cq1 * vd;
+            }
+        } else {
+            double* OPENLBM_RESTRICT w0 = std::assume_aligned<kCacheLineBytes>(W[0] + b);
+            double* OPENLBM_RESTRICT w1 = std::assume_aligned<kCacheLineBytes>(W[1] + b);
+            double* OPENLBM_RESTRICT w2 = std::assume_aligned<kCacheLineBytes>(W[2] + b);
+            const double cq0 = C[q], cq1 = C[count + q], cq2 = C[2 * count + q];
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (std::size_t t = 0; t < len; ++t) {
+                const double vd = static_cast<double>(vq[t]);
+                w0[t] -= cq0 * vd;
+                w1[t] -= cq1 * vd;
+                w2[t] -= cq2 * vd;
+            }
+        }
+    }
+}
+
+double dot_tile_impl(const double* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b,
+                     std::size_t len) noexcept {
+    a = std::assume_aligned<kCacheLineBytes>(a);
+    b = std::assume_aligned<kCacheLineBytes>(b);
+    double s = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s)
+#endif
+    for (std::size_t t = 0; t < len; ++t) {
+        s += a[t] * b[t];
+    }
+    return s;
+}
+
+double dot_float_tile_impl(const float* OPENLBM_RESTRICT a, const double* OPENLBM_RESTRICT b,
+                           std::size_t len) noexcept {
+    a = std::assume_aligned<kCacheLineBytes>(a);
+    b = std::assume_aligned<kCacheLineBytes>(b);
+    double s = 0.0;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd reduction(+ : s)
+#endif
+    for (std::size_t t = 0; t < len; ++t) {
+        s += static_cast<double>(a[t]) * b[t];
+    }
+    return s;
+}
+
+void axpy_tile_impl(double alpha, const double* OPENLBM_RESTRICT x, double* OPENLBM_RESTRICT y,
+                    std::size_t len) noexcept {
+    x = std::assume_aligned<kCacheLineBytes>(x);
+    y = std::assume_aligned<kCacheLineBytes>(y);
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+    for (std::size_t t = 0; t < len; ++t) {
+        y[t] += alpha * x[t];
+    }
+}
+
+void axpy_float_tile_impl(double alpha, const float* OPENLBM_RESTRICT x, double* OPENLBM_RESTRICT y,
+                          std::size_t len) noexcept {
+    x = std::assume_aligned<kCacheLineBytes>(x);
+    y = std::assume_aligned<kCacheLineBytes>(y);
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+    for (std::size_t t = 0; t < len; ++t) {
+        y[t] += alpha * static_cast<double>(x[t]);
+    }
+}
+
+void store_float_unit_tile_impl(const double* OPENLBM_RESTRICT w, double norm, double inv,
+                                bool use_inv, float* OPENLBM_RESTRICT vnext,
+                                std::size_t len) noexcept {
+    vnext = std::assume_aligned<kCacheLineBytes>(vnext);
+    if (use_inv) {
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+        for (std::size_t t = 0; t < len; ++t) {
+            vnext[t] = safe_unit_to_float(w[t] * inv);
+        }
+    } else {
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+        for (std::size_t t = 0; t < len; ++t) {
+            vnext[t] = safe_unit_to_float(w[t] / norm);
+        }
     }
 }
 
