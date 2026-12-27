@@ -42,32 +42,55 @@ bool equals_ignore_case(const char* a, const char* b) noexcept {
     return *a == '\0' && *b == '\0';
 }
 
-bool env_requests_avx2_fma_analysis_panels() noexcept {
-    const char* env_val = nullptr;
-#if defined(_MSC_VER)
-    char env_buf[64] = {};
-    std::size_t env_len = 0;
-    if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OPENLBM_SIMD") == 0 && env_len > 1) {
-        env_val = env_buf;
+bool read_openlbm_simd_env(char* buf, std::size_t buf_size) noexcept {
+    if (buf_size == 0) {
+        return false;
     }
+    buf[0] = '\0';
+#if defined(_MSC_VER)
+    std::size_t env_len = 0;
+    if (getenv_s(&env_len, buf, buf_size, "OPENLBM_SIMD") == 0 && env_len > 1) {
+        return true;
+    }
+    return false;
 #else
-    env_val = std::getenv("OPENLBM_SIMD");
+    const char* env_val = std::getenv("OPENLBM_SIMD");
+    if (env_val == nullptr || env_val[0] == '\0') {
+        return false;
+    }
+    const std::size_t len = std::strlen(env_val);
+    if (len >= buf_size) {
+        return false;
+    }
+    std::memcpy(buf, env_val, len + 1);
+    return true;
 #endif
-    return env_val != nullptr && equals_ignore_case(env_val, "avx2-fma-panels");
+}
+
+bool env_requests_sse2() noexcept {
+    char env_buf[64] = {};
+    if (!read_openlbm_simd_env(env_buf, sizeof(env_buf))) {
+        return false;
+    }
+    return equals_ignore_case(env_buf, "sse2") || equals_ignore_case(env_buf, "baseline") ||
+           equals_ignore_case(env_buf, "off") || equals_ignore_case(env_buf, "0");
 }
 
 bool env_requests_avx2_fma_analysis_packed() noexcept {
-    const char* env_val = nullptr;
-#if defined(_MSC_VER)
     char env_buf[64] = {};
-    std::size_t env_len = 0;
-    if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OPENLBM_SIMD") == 0 && env_len > 1) {
-        env_val = env_buf;
-    }
-#else
-    env_val = std::getenv("OPENLBM_SIMD");
-#endif
-    return env_val != nullptr && equals_ignore_case(env_val, "avx2-fma-packed");
+    return read_openlbm_simd_env(env_buf, sizeof(env_buf)) &&
+           equals_ignore_case(env_buf, "avx2-fma-packed");
+}
+
+bool env_requests_avx2_fma_analysis_legacy() noexcept {
+    char env_buf[64] = {};
+    return read_openlbm_simd_env(env_buf, sizeof(env_buf)) &&
+           equals_ignore_case(env_buf, "avx2-fma-legacy");
+}
+
+bool env_requests_avx2_fma_analysis_panels() noexcept {
+    return !env_requests_sse2() && !env_requests_avx2_fma_analysis_packed() &&
+           !env_requests_avx2_fma_analysis_legacy();
 }
 
 double rel_l2_diff(const std::vector<double>& a, const std::vector<double>& b) {
@@ -332,11 +355,13 @@ void test_gcrodr_restart_tile_kernel_parity() {
         int j_cur;
         int k_new;
     };
-    // Cover k_old == 0, k_old/k_new not divisible by 4, partial tails (len < 8 and len % 8 != 0),
-    // full tile (512), and multi-tile grids with partial tail (515 = 512 + 3, 649 = 512 + 137).
+    // Cover k_old == 0, k_old/k_new/(m+1) not divisible by 4, partial tails (len < 4, len < 8,
+    // and len % 8 != 0), full tile (512), and multi-tile grids with partial tail
+    // (515 = 512 + 3, 649 = 512 + 137).
     const Case cases[] = {
-        {5, 0, 7, 3},  {7, 3, 5, 1},   {19, 0, 9, 5},  {64, 3, 6, 5},  {65, 3, 6, 5},
-        {67, 4, 7, 6}, {137, 7, 6, 5}, {512, 5, 7, 7}, {515, 4, 6, 6}, {649, 9, 8, 11},
+        {3, 2, 1, 1},   {5, 0, 7, 3},   {7, 3, 5, 1},    {9, 1, 2, 1},  {19, 0, 9, 5},
+        {64, 3, 6, 5},  {65, 3, 6, 5},  {66, 6, 5, 4},   {67, 4, 7, 6}, {137, 7, 6, 5},
+        {512, 5, 7, 7}, {515, 4, 6, 6}, {649, 9, 8, 11},
     };
 
     for (const Case& c : cases) {
@@ -396,28 +421,22 @@ void test_gcrodr_restart_tile_kernel_parity() {
             FloatSlabBasis V_tilde(c.n, std::max(c.k_old, c.k_new), std::max(c.k_old, c.k_new));
             make_bases(V, Z, V_tilde);
 
-            cross_out.assign(static_cast<std::size_t>(m + 1) * static_cast<std::size_t>(c.k_old),
-                             0.0);
+            const std::size_t cross_elems =
+                static_cast<std::size_t>(m + 1) * static_cast<std::size_t>(c.k_old);
+            cross_out.assign(cross_elems, 0.0);
+            constexpr double guard = -0x1p82;
             if (c.k_old > 0) {
-                std::vector<double> partial(nblk * static_cast<std::size_t>(c.k_old), 0.0);
-                for (int i = 0; i <= m; ++i) {
-                    for (std::size_t blk = 0; blk < nblk; ++blk) {
-                        const std::size_t b = blk * kBasisTileSize;
-                        const std::size_t len = std::min(kBasisTileSize, c.n - b);
-                        dispatch_gcrodr_cross_dot_tile(V.col(i) + b, V_tilde, c.k_old, b, len,
-                                                       partial.data() +
-                                                           blk * static_cast<std::size_t>(c.k_old));
-                    }
-                    for (int r = 0; r < c.k_old; ++r) {
-                        double s = 0.0;
-                        for (std::size_t blk = 0; blk < nblk; ++blk) {
-                            s += partial[blk * static_cast<std::size_t>(c.k_old) +
-                                         static_cast<std::size_t>(r)];
-                        }
-                        cross_out[static_cast<std::size_t>(i) * static_cast<std::size_t>(c.k_old) +
-                                  static_cast<std::size_t>(r)] = s;
-                    }
+                std::vector<double> cross_buf(cross_elems + 2, 0.0);
+                cross_buf.front() = guard;
+                cross_buf.back() = guard;
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, c.n - b);
+                    dispatch_gcrodr_cross_dot_tile(V, m + 1, V_tilde, c.k_old, b, len,
+                                                   cross_buf.data() + 1);
+                    CHECK(cross_buf.front() == guard && cross_buf.back() == guard);
                 }
+                std::copy(cross_buf.begin() + 1, cross_buf.end() - 1, cross_out.begin());
             }
 
             const std::size_t slot =
@@ -425,7 +444,6 @@ void test_gcrodr_restart_tile_kernel_parity() {
             const std::size_t pack_slot = openlbm::detail::checked_align_up(
                 openlbm::detail::kRecycleSubTileSize * static_cast<std::size_t>(m + 1),
                 openlbm::detail::kAlignDoubles);
-            constexpr double guard = -0x1p82;
             std::vector<double> scratch[3];
             for (auto& panel : scratch)
                 panel.assign(slot + 2, guard);
@@ -729,6 +747,141 @@ void test_float_basis_tile_kernel_parity() {
     }
 }
 
+void test_double_basis_tile_kernel_parity() {
+    using openlbm::detail::alloc_aligned_doubles;
+    using openlbm::detail::dispatch_dot_basis_tile_s;
+    using openlbm::detail::dispatch_update_basis_tile_s;
+    using openlbm::detail::kBasisTileSize;
+    using openlbm::detail::set_force_baseline_for_testing;
+    using openlbm::detail::SlabBasis;
+
+    const std::size_t lengths[] = {1, 7, 17, 64, 65, 512, 513, 1029};
+    const int col_counts[] = {1, 2, 3, 4, 5, 7, 11, 12, 16, 23};
+    constexpr int kMaxCols = 24;
+    constexpr int kMaxS = 4;
+
+    for (const std::size_t n : lengths) {
+        SlabBasis V(n, /*requested_slab_cols=*/4, kMaxCols);
+        for (int q = 0; q < kMaxCols; ++q) {
+            double* col = V.ensure_col(q);
+            for (std::size_t t = 0; t < n; ++t) {
+                col[t] =
+                    std::sin(0.11 * static_cast<double>(t + 1) + 0.47 * static_cast<double>(q + 1));
+            }
+        }
+
+        std::vector<std::vector<double>> W_init(kMaxS, std::vector<double>(n, 0.0));
+        for (int p = 0; p < kMaxS; ++p) {
+            for (std::size_t t = 0; t < n; ++t) {
+                W_init[static_cast<std::size_t>(p)][t] =
+                    std::cos(0.19 * static_cast<double>(t + 1) - 0.61 * static_cast<double>(p + 1));
+            }
+        }
+
+        using AlignedBuf = decltype(alloc_aligned_doubles(0));
+        AlignedBuf w_def_buf[kMaxS];
+        AlignedBuf w_base_buf[kMaxS];
+        double* w_def_ptr[kMaxS]{};
+        double* w_base_ptr[kMaxS]{};
+        for (int p = 0; p < kMaxS; ++p) {
+            w_def_buf[p] = alloc_aligned_doubles(n);
+            w_base_buf[p] = alloc_aligned_doubles(n);
+            w_def_ptr[p] = w_def_buf[p].get();
+            w_base_ptr[p] = w_base_buf[p].get();
+        }
+
+        const std::size_t nblk = (n + kBasisTileSize - 1) / kBasisTileSize;
+
+        for (const int count : col_counts) {
+            for (int s = 1; s <= kMaxS; ++s) {
+                const std::size_t ncols = static_cast<std::size_t>(count);
+                const std::size_t total_c = static_cast<std::size_t>(s) * ncols;
+
+                // 1. dot_basis_tile_s parity (AVX2 vs baseline vs scalar reference)
+                std::vector<double> C_ref(total_c, 0.0);
+                for (int p = 0; p < s; ++p) {
+                    const auto& wp = W_init[static_cast<std::size_t>(p)];
+                    for (int q = 0; q < count; ++q) {
+                        const double* vq = V.col(q);
+                        double acc = 0.0;
+                        for (std::size_t t = 0; t < n; ++t) {
+                            acc += vq[t] * wp[t];
+                        }
+                        C_ref[static_cast<std::size_t>(p) * ncols + static_cast<std::size_t>(q)] =
+                            acc;
+                    }
+                    std::copy(wp.begin(), wp.end(), w_def_ptr[p]);
+                    std::copy(wp.begin(), wp.end(), w_base_ptr[p]);
+                }
+
+                std::vector<double> C_def(total_c, 0.0);
+                std::vector<double> C_base(total_c, 0.0);
+                std::vector<double> tile_c(total_c, 0.0);
+
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_dot_basis_tile_s(V, count, w_def_ptr, s, b0, len, tile_c.data());
+                    for (std::size_t idx = 0; idx < total_c; ++idx) {
+                        C_def[idx] += tile_c[idx];
+                    }
+                }
+
+                set_force_baseline_for_testing(true);
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_dot_basis_tile_s(V, count, w_base_ptr, s, b0, len, tile_c.data());
+                    for (std::size_t idx = 0; idx < total_c; ++idx) {
+                        C_base[idx] += tile_c[idx];
+                    }
+                }
+                set_force_baseline_for_testing(false);
+
+                CHECK(rel_l2_diff(C_def, C_ref) < 1e-13);
+                CHECK(rel_l2_diff(C_base, C_ref) < 1e-13);
+                CHECK(rel_l2_diff(C_def, C_base) < 1e-13);
+
+                // 2. update_basis_tile_s parity (AVX2 vs baseline vs scalar reference)
+                std::vector<std::vector<double>> W_ref(static_cast<std::size_t>(s));
+                for (int p = 0; p < s; ++p) {
+                    W_ref[static_cast<std::size_t>(p)] = W_init[static_cast<std::size_t>(p)];
+                    for (int q = 0; q < count; ++q) {
+                        const double* vq = V.col(q);
+                        const double cpq = C_ref[static_cast<std::size_t>(p) * ncols +
+                                                 static_cast<std::size_t>(q)];
+                        for (std::size_t t = 0; t < n; ++t) {
+                            W_ref[static_cast<std::size_t>(p)][t] -= cpq * vq[t];
+                        }
+                    }
+                }
+
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_update_basis_tile_s(V, C_ref.data(), count, w_def_ptr, s, b0, len);
+                }
+
+                set_force_baseline_for_testing(true);
+                for (std::size_t blk = 0; blk < nblk; ++blk) {
+                    const std::size_t b0 = blk * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, n - b0);
+                    dispatch_update_basis_tile_s(V, C_ref.data(), count, w_base_ptr, s, b0, len);
+                }
+                set_force_baseline_for_testing(false);
+
+                for (int p = 0; p < s; ++p) {
+                    const std::vector<double> out_def(w_def_ptr[p], w_def_ptr[p] + n);
+                    const std::vector<double> out_base(w_base_ptr[p], w_base_ptr[p] + n);
+                    CHECK(rel_l2_diff(out_def, W_ref[static_cast<std::size_t>(p)]) < 1e-13);
+                    CHECK(rel_l2_diff(out_base, W_ref[static_cast<std::size_t>(p)]) < 1e-13);
+                    CHECK(rel_l2_diff(out_def, out_base) < 1e-13);
+                }
+            }
+        }
+    }
+}
+
 void test_imex_schur_kernel_parity() {
     using namespace openlbm;
     using openlbm::detail::set_force_baseline_for_testing;
@@ -943,6 +1096,20 @@ void test_legendre_analysis_level_slices() {
         CHECK(rel_l2_diff(div_packed, div_def) < 1e-13);
         CHECK(rel_l2_diff(s0_packed, s0_def) < 1e-13);
         CHECK(rel_l2_diff(s1_packed, s1_def) < 1e-13);
+
+        openlbm::detail::set_avx2_fma_analysis_legacy_for_testing(true);
+        std::vector<double> curl_legacy, div_legacy, s0_legacy, s1_legacy;
+        run_slice(curl_legacy, div_legacy, s0_legacy, s1_legacy);
+        openlbm::detail::set_avx2_fma_analysis_legacy_for_testing(false);
+
+        CHECK(rel_l2_diff(curl_legacy, curl_base) < 1e-13);
+        CHECK(rel_l2_diff(div_legacy, div_base) < 1e-13);
+        CHECK(rel_l2_diff(s0_legacy, s0_base) < 1e-13);
+        CHECK(rel_l2_diff(s1_legacy, s1_base) < 1e-13);
+        CHECK(rel_l2_diff(curl_legacy, curl_def) < 1e-13);
+        CHECK(rel_l2_diff(div_legacy, div_def) < 1e-13);
+        CHECK(rel_l2_diff(s0_legacy, s0_def) < 1e-13);
+        CHECK(rel_l2_diff(s1_legacy, s1_def) < 1e-13);
 #endif
     }
 }
@@ -1161,6 +1328,7 @@ int main() {
 
     test_gcrodr_restart_tile_kernel_parity();
     test_float_basis_tile_kernel_parity();
+    test_double_basis_tile_kernel_parity();
     test_imex_schur_kernel_parity();
 
     // Exercise the opted-in AVX2+FMA horizontal-reduction analysis panels and verify
@@ -1212,17 +1380,22 @@ int main() {
     // parity against both the default path and forced SSE2 baseline, as well as
     // mutual exclusion with panels.
     openlbm::detail::set_avx2_fma_analysis_packed_for_testing(true);
-    const bool expected_packed_active =
-        openlbm::detail::use_avx2_fma() && !openlbm::detail::use_avx2_fma_analysis_panels();
+    const bool expected_packed_active = openlbm::detail::use_avx2_fma();
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+    CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
     CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_packed_active);
     CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_packed_active ? 1 : 0));
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(true);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == openlbm::detail::use_avx2_fma());
     CHECK(!openlbm::detail::use_avx2_fma_analysis_packed());
     CHECK(openlbm_avx2_analysis_packed_enabled() == 0);
     openlbm::detail::set_avx2_fma_analysis_panels_for_testing(false);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
     CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_packed_active);
     DispatchRunResult packed_res = run_workload();
     openlbm::detail::set_avx2_fma_analysis_packed_for_testing(false);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == expected_initial_panels);
+    CHECK(openlbm_avx2_analysis_panels_enabled() == (expected_initial_panels ? 1 : 0));
     CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_initial_packed);
     CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_initial_packed ? 1 : 0));
 
@@ -1256,6 +1429,51 @@ int main() {
     CHECK(rel_l2_diff(packed_res.gmres_x, default_res.gmres_x) < 1e-9);
     CHECK(rel_l2_diff(packed_res.gcrodr_x, default_res.gcrodr_x) < 1e-9);
     CHECK(rel_l2_diff(packed_res.bicgstab_x, default_res.bicgstab_x) < 1e-9);
+
+    // Exercise the legacy openlbm::kernels::avx2::* analysis path via testing hook
+    // and verify parity against both the default panels path and forced SSE2 baseline.
+    openlbm::detail::set_avx2_fma_analysis_legacy_for_testing(true);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
+    CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
+    CHECK(!openlbm::detail::use_avx2_fma_analysis_packed());
+    CHECK(openlbm_avx2_analysis_packed_enabled() == 0);
+    DispatchRunResult legacy_res = run_workload();
+    openlbm::detail::set_avx2_fma_analysis_legacy_for_testing(false);
+    CHECK(openlbm::detail::use_avx2_fma_analysis_panels() == expected_initial_panels);
+    CHECK(openlbm_avx2_analysis_panels_enabled() == (expected_initial_panels ? 1 : 0));
+    CHECK(openlbm::detail::use_avx2_fma_analysis_packed() == expected_initial_packed);
+    CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_initial_packed ? 1 : 0));
+
+    CHECK(legacy_res.gmres_info.pinned_converged == 1);
+    CHECK(legacy_res.gmres_info.pinned_rel_residual <= 1e-10);
+    CHECK(legacy_res.gcrodr_info.pinned_converged == 1);
+    CHECK(legacy_res.gcrodr_info.pinned_rel_residual <= 1e-10);
+    CHECK(legacy_res.bicgstab_info.pinned_converged == 1);
+    CHECK(legacy_res.bicgstab_info.pinned_rel_residual <= 1e-10);
+
+    CHECK(rel_l2_diff(legacy_res.s2g_out, baseline_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.g2s_out, baseline_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.uv_u, baseline_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.uv_v, baseline_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.curl_out, baseline_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.div_out, baseline_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.op_apply, baseline_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.op_gw, baseline_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.gmres_x, baseline_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(legacy_res.gcrodr_x, baseline_res.gcrodr_x) < 1e-9);
+    CHECK(rel_l2_diff(legacy_res.bicgstab_x, baseline_res.bicgstab_x) < 1e-9);
+
+    CHECK(rel_l2_diff(legacy_res.s2g_out, default_res.s2g_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.g2s_out, default_res.g2s_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.uv_u, default_res.uv_u) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.uv_v, default_res.uv_v) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.curl_out, default_res.curl_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.div_out, default_res.div_out) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.op_apply, default_res.op_apply) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.op_gw, default_res.op_gw) < 1e-12);
+    CHECK(rel_l2_diff(legacy_res.gmres_x, default_res.gmres_x) < 1e-9);
+    CHECK(rel_l2_diff(legacy_res.gcrodr_x, default_res.gcrodr_x) < 1e-9);
+    CHECK(rel_l2_diff(legacy_res.bicgstab_x, default_res.bicgstab_x) < 1e-9);
 
     // Direct coverage of dispatch_float_basis_combine_tile across odd vector lengths and
     // column counts not divisible by 4, verifying both default (AVX2 when available) and

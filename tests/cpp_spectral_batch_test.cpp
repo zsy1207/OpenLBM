@@ -619,8 +619,21 @@ int main() {
 
     // Independent analytical spherical-harmonic synthesis/analysis gate (no 2D reference)
     test_scalar_multi_field_analytical_harmonics(21, 5, 3, 16);
+    test_scalar_multi_field_analytical_harmonics(31, 5, 3, 16);
     test_scalar_multi_field_analytical_harmonics(42, 5, 3, 16);
     test_scalar_multi_field_analytical_harmonics(63, 5, 3, 16);
+    test_scalar_multi_field_analytical_harmonics(106, 2, 2, 0);
+    test_scalar_multi_field_analytical_harmonics(127, 2, 2, 0);
+
+    // Mixed-radix 5-smooth grids: T31 (48x96), T63 (96x192), T106 (160x320), T127 (192x384),
+    // plus small odd/mixed 5-smooth lengths (nlon = 15, 30, 60)
+    test_scalar_multi_field_matches_single_field_grid(5, 8, 15, 5, 2, 0);
+    test_scalar_multi_field_matches_single_field_grid(10, 16, 30, 5, 3, 8);
+    test_scalar_multi_field_matches_single_field_grid(21, 32, 60, 5, 2, 0);
+    test_scalar_multi_field_matches_single_field_grid(31, 48, 96, 5, 3, 16);
+    test_scalar_multi_field_matches_single_field_grid(63, 96, 192, 5, 3, 16);
+    test_scalar_multi_field_matches_single_field_grid(106, 160, 320, 2, 2, 0);
+    test_scalar_multi_field_matches_single_field_grid(127, 192, 384, 2, 2, 0);
 
     // Vector synthesis & analysis (quad/paired synthesis + shared curl/div analysis)
     for (int nlev : {1, 2, 3, 4, 5, 6, 9}) {
@@ -632,12 +645,18 @@ int main() {
         test_vector_batches_match_2d_grid(5, 14, 16, nlev, 8);
     }
     for (int nlev : {2, 3, 5}) {
+        test_vector_batches_match_2d(31, nlev, 16);
         test_vector_batches_match_2d(42, nlev, 16);
         test_vector_batches_match_2d(63, nlev, 16);
     }
+    test_vector_batches_match_2d_grid(5, 8, 15, 3, 0);
+    test_vector_batches_match_2d_grid(10, 16, 30, 4, 8);
+    test_vector_batches_match_2d_grid(106, 160, 320, 2, 0);
+    test_vector_batches_match_2d_grid(127, 192, 384, 2, 0);
 
     // LinearOperator::apply() determinism across 1-thread and 4-thread OpenMP runs
     test_operator_omp_determinism_and_zero_worker_alloc(21, 5);
+    test_operator_omp_determinism_and_zero_worker_alloc(31, 5);
     test_operator_omp_determinism_and_zero_worker_alloc(42, 20);
     test_operator_omp_determinism_and_zero_worker_alloc(63, 20);
 

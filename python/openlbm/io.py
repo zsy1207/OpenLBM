@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import math
 import operator
 import os
 import re
@@ -376,24 +377,50 @@ def _validate_numeric_dtype(obj: Any, *, name: str) -> int:
     return element_bytes
 
 
+def _validate_time_coord_backend_dtype(obj: Any, *, name: str) -> int:
+    """Validate backend storage of a non-numeric time coordinate without materializing data.
+
+    For file-backed lazy time coordinates (``datetime64``, ``timedelta64``, or
+    ``object``/``cftime``), ensures the underlying backend variable uses fixed-width
+    numeric storage (such as ``float64`` or ``int64``) and fails closed with
+    ``ValueError`` on ``S1``, ``str``, ``VLType``, ``CompoundType``, or uninspectable
+    backends. Returns ``max(8, backend_dtype.itemsize)`` for valid file-backed
+    coordinates, or ``8`` for in-memory arrays where no backend datatype is present.
+    """
+    datatype = _extract_backend_datatype(obj, name=name)
+    if datatype is None:
+        return 8
+    resolved_backend = _resolve_numeric_np_dtype(datatype, name=name)
+    return max(8, int(resolved_backend.itemsize))
+
+
 def _checked_var_bytes(
     obj: Any,
     shape: tuple[int, ...],
     *,
     name: str,
     max_bytes: int | None,
+    element_bytes: int | None = None,
 ) -> int:
     """Validate numeric dtype and compute budgeted byte size of ``shape``."""
-    element_bytes = _validate_numeric_dtype(obj, name=name) if obj is not None else 8
+    resolved_element_bytes = (
+        element_bytes
+        if element_bytes is not None
+        else (_validate_numeric_dtype(obj, name=name) if obj is not None else 8)
+    )
     nelem = 1
     for dim in shape:
         d = int(dim)
         if d < 0:
             raise ValueError(f"Variable '{name}' has negative dimension {d} in shape {shape}")
         nelem *= d
-    nbytes = nelem * element_bytes
+    nbytes = nelem * resolved_element_bytes
     if max_bytes is not None and nbytes > max_bytes:
-        unit_desc = "as float64" if element_bytes == 8 else f"at {element_bytes} bytes/element"
+        unit_desc = (
+            "as float64"
+            if resolved_element_bytes == 8
+            else f"at {resolved_element_bytes} bytes/element"
+        )
         raise ValueError(
             f"Variable '{name}' with shape {shape} requires {nbytes} bytes "
             f"({nbytes / (1024**2):.2f} MiB) {unit_desc}, exceeding max_bytes={max_bytes} "
@@ -2150,6 +2177,7 @@ def _validate_and_infer_dims(
             nlon = i
         elif i != nlon:
             raise ValueError(f"Field '{name}' has nlon={i}, expected {nlon}")
+        del a
 
     if nlat is None or nlon is None:
         raise ValueError("Cannot infer horizontal grid dimensions (lat, lon)")
@@ -3109,6 +3137,159 @@ def _prepare_dataset_write(
     return coord_entries, dp_arrays, time_arr is not None
 
 
+def _validate_netcdf_compression_options(
+    *,
+    zlib: bool,
+    complevel: int,
+    shuffle: bool,
+) -> tuple[bool, int, bool]:
+    """Validate NetCDF4 compression filter arguments."""
+    if not isinstance(zlib, bool):
+        raise TypeError(f"zlib must be a bool, got {type(zlib).__name__}")
+    if not isinstance(shuffle, bool):
+        raise TypeError(f"shuffle must be a bool, got {type(shuffle).__name__}")
+    if isinstance(complevel, bool) or not isinstance(complevel, (int, np.integer)):
+        raise TypeError(f"complevel must be an integer in [0, 9], got {type(complevel).__name__}")
+    complevel_int = int(complevel)
+    if complevel_int < 0 or complevel_int > 9:
+        raise ValueError(f"complevel must be between 0 and 9, got {complevel_int}")
+    return zlib, complevel_int, shuffle
+
+
+# NetCDF4/HDF5 enforces a hard < 4 GiB (2**32 - 1 bytes) limit per chunk.
+_NETCDF4_MAX_CHUNK_BYTES = (1 << 32) - 1
+_NETCDF4_FLOAT64_ITEMSIZE = np.dtype(np.float64).itemsize
+
+
+def _validate_var_chunksizes(
+    name: str,
+    raw_chunks: Sequence[int],
+    shape: tuple[int, ...],
+) -> tuple[int, ...]:
+    """Validate an explicit chunk-shape sequence against a variable's array shape."""
+    if isinstance(raw_chunks, (str, bytes)) or not isinstance(raw_chunks, Sequence):
+        raise TypeError(
+            f"chunksizes for '{name}' must be a sequence of positive integers, "
+            f"got {type(raw_chunks).__name__}"
+        )
+    if len(raw_chunks) != len(shape):
+        raise ValueError(
+            f"chunksizes for '{name}' must have length {len(shape)} (matching shape {shape}), "
+            f"got {len(raw_chunks)}"
+        )
+    validated: list[int] = []
+    for axis, (chunk_dim, dim_len) in enumerate(zip(raw_chunks, shape, strict=True)):
+        if isinstance(chunk_dim, bool) or not isinstance(chunk_dim, (int, np.integer)):
+            raise TypeError(
+                f"chunksizes for '{name}' axis {axis} must be an integer, "
+                f"got {type(chunk_dim).__name__}"
+            )
+        chunk_int = int(chunk_dim)
+        if chunk_int <= 0:
+            raise ValueError(
+                f"chunksizes for '{name}' axis {axis} must be positive, got {chunk_int}"
+            )
+        if chunk_int > dim_len:
+            raise ValueError(
+                f"chunksizes for '{name}' axis {axis} ({chunk_int}) exceeds "
+                f"dimension length ({dim_len}) for shape {shape}"
+            )
+        validated.append(chunk_int)
+    chunk_tuple = tuple(validated)
+    chunk_bytes = math.prod(chunk_tuple) * _NETCDF4_FLOAT64_ITEMSIZE
+    if chunk_bytes > _NETCDF4_MAX_CHUNK_BYTES:
+        raise ValueError(
+            f"chunksizes for '{name}' ({chunk_tuple}) requires {chunk_bytes} bytes per chunk, "
+            f"exceeding NetCDF4's maximum chunk size of {_NETCDF4_MAX_CHUNK_BYTES} bytes"
+        )
+    return chunk_tuple
+
+
+def _default_field_chunksizes(
+    dims: tuple[str, ...],
+    shape: tuple[int, ...],
+    *,
+    zlib: bool,
+    itemsize: int = _NETCDF4_FLOAT64_ITEMSIZE,
+) -> tuple[int, ...] | None:
+    """Return time-1 default chunks for compressed 3D/4D trajectories, else None.
+
+    When a full single-timestep spatial slice would exceed NetCDF4's 4 GiB chunk
+    size limit, the largest spatial chunk dimension is repeatedly halved while
+    preserving ``time=1`` chunking.
+    """
+    if (
+        zlib
+        and len(shape) in (3, 4)
+        and dims
+        and dims[0] == "time"
+        and all(dim_len > 0 for dim_len in shape)
+    ):
+        max_elements = _NETCDF4_MAX_CHUNK_BYTES // itemsize
+        chunks = [1, *shape[1:]]
+        while math.prod(chunks) > max_elements:
+            largest_axis = max(range(1, len(chunks)), key=lambda i: chunks[i])
+            chunks[largest_axis] = max(1, chunks[largest_axis] // 2)
+        return tuple(chunks)
+    return None
+
+
+def _resolve_netcdf_chunksizes(
+    chunksizes: Mapping[str, Sequence[int] | None] | Sequence[int] | None,
+    field_specs: Sequence[tuple[str, tuple[str, ...], tuple[int, ...]]],
+    dp_shapes: Mapping[str, tuple[int, ...]],
+    *,
+    zlib: bool,
+) -> tuple[dict[str, tuple[int, ...] | None], dict[str, tuple[int, ...] | None]]:
+    """Validate and resolve per-variable NetCDF4 chunksizes for fields and damping profiles."""
+    field_names = {name for name, _, _ in field_specs}
+    known_names = field_names | set(dp_shapes)
+    explicit_map: dict[str, Sequence[int] | None] = {}
+    global_chunks: Sequence[int] | None = None
+
+    if chunksizes is not None:
+        if isinstance(chunksizes, Mapping):
+            for key, val in chunksizes.items():
+                if not isinstance(key, str):
+                    raise TypeError(
+                        f"chunksizes mapping keys must be strings, got {type(key).__name__}"
+                    )
+                if key not in known_names:
+                    raise ValueError(
+                        f"Unknown variable {key!r} in chunksizes; "
+                        f"expected one of: {', '.join(sorted(known_names))}"
+                    )
+                explicit_map[key] = val
+        elif isinstance(chunksizes, (str, bytes)) or not isinstance(chunksizes, Sequence):
+            raise TypeError(
+                "chunksizes must be None, a sequence of positive integers, or a mapping of "
+                f"variable name to chunk sequence, got {type(chunksizes).__name__}"
+            )
+        else:
+            global_chunks = chunksizes
+
+    field_chunks: dict[str, tuple[int, ...] | None] = {}
+    for name, dims, shape in field_specs:
+        if name in explicit_map:
+            raw = explicit_map[name]
+            field_chunks[name] = (
+                _default_field_chunksizes(dims, shape, zlib=zlib)
+                if raw is None
+                else _validate_var_chunksizes(name, raw, shape)
+            )
+        elif global_chunks is not None:
+            field_chunks[name] = _validate_var_chunksizes(name, global_chunks, shape)
+        else:
+            field_chunks[name] = _default_field_chunksizes(dims, shape, zlib=zlib)
+
+    dp_chunks: dict[str, tuple[int, ...] | None] = {}
+    for pname, pshape in dp_shapes.items():
+        raw = explicit_map.get(pname)
+        dp_chunks[pname] = None if raw is None else _validate_var_chunksizes(pname, raw, pshape)
+
+    return field_chunks, dp_chunks
+
+
 def write_netcdf(
     path: str | Path,
     fields: Mapping[str, np.ndarray],
@@ -3124,6 +3305,10 @@ def write_netcdf(
     var_attrs: Mapping[str, Mapping[str, Any]] | None = None,
     var_dims: Mapping[str, Sequence[str]] | None = None,
     damping_profiles: Mapping[str, np.ndarray] | None = None,
+    zlib: bool = True,
+    complevel: int = 4,
+    shuffle: bool = True,
+    chunksizes: Mapping[str, Sequence[int] | None] | Sequence[int] | None = None,
 ) -> Path:
     """Write dry-LBM fields and coordinates to a NetCDF4 file.
 
@@ -3160,11 +3345,32 @@ def write_netcdf(
         Explicit canonical CF-1.8 dimension tuples per variable (for example
         ``("sigma", "lat", "lon")`` for a static 3D field alongside time-varying
         fields in the same dataset).
+    damping_profiles : Mapping[str, np.ndarray], optional
+        Optional 1D per-level damping profile arrays on ``sigma``.
+    zlib : bool, default True
+        Enable HDF5 deflate (zlib) compression for data variables and 1D
+        damping profiles. When ``False`` and ``chunksizes`` is ``None``, data
+        variables are written as contiguous uncompressed float64 arrays.
+        Coordinate variables are always written uncompressed.
+    complevel : int, default 4
+        HDF5 zlib compression level from ``0`` to ``9`` (used when
+        ``zlib=True``).
+    shuffle : bool, default True
+        Enable the HDF5 byte-shuffle filter alongside zlib compression (used
+        when ``zlib=True``).
+    chunksizes : Sequence[int] or Mapping[str, Sequence[int] | None], optional
+        Explicit HDF5 chunk dimensions, either as a sequence applied to all
+        data fields or as a per-variable mapping. When ``None`` and
+        ``zlib=True``, time-varying 3D ``(time, lat, lon)`` and 4D
+        ``(time, sigma, lat, lon)`` variables default to time-1 chunking
+        ``(1, *shape[1:])`` for fast single-step reads.
     """
+    zlib_flag, complevel_int, shuffle_flag = _validate_netcdf_compression_options(
+        zlib=zlib,
+        complevel=complevel,
+        shuffle=shuffle,
+    )
     nc = _import_netcdf4()
-
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
 
     coord_entries, dp_arrays, has_time = _prepare_dataset_write(
         fields,
@@ -3178,6 +3384,33 @@ def write_netcdf(
         damping_profiles,
         var_dims=var_dims,
     )
+
+    field_meta: list[tuple[str, tuple[str, ...], tuple[int, ...], dict[str, Any]]] = []
+    for name, arr in fields.items():
+        shape = tuple(
+            int(dim_len)
+            for dim_len in (arr.shape if isinstance(arr, np.ndarray) else np.shape(arr))
+        )
+        ndim = len(shape)
+        field_dims = _resolve_output_field_dims(name, ndim, has_time=has_time, var_dims=var_dims)
+        dims, vattrs = _resolve_field_var_attrs(
+            name, ndim, var_attrs, has_time=has_time, dims=field_dims, sanitize_nc=True
+        )
+        field_meta.append((name, dims, shape, vattrs))
+
+    field_chunks, dp_chunks = _resolve_netcdf_chunksizes(
+        chunksizes,
+        [(name, dims, shape) for name, dims, shape, _ in field_meta],
+        {pname: parr.shape for pname, parr in dp_arrays.items()},
+        zlib=zlib_flag,
+    )
+
+    compression_kwargs: dict[str, Any] = (
+        {"zlib": True, "complevel": complevel_int, "shuffle": shuffle_flag} if zlib_flag else {}
+    )
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
 
     with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
         with nc.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
@@ -3195,21 +3428,22 @@ def write_netcdf(
                     setattr(cvar, attr_k, attr_v)
                 cvar[:] = cvals
 
-            for name, arr in fields.items():
-                a = _unmask_float64(arr)
-                field_dims = _resolve_output_field_dims(
-                    name, a.ndim, has_time=has_time, var_dims=var_dims
-                )
-                dims, vattrs = _resolve_field_var_attrs(
-                    name, a.ndim, var_attrs, has_time=has_time, dims=field_dims, sanitize_nc=True
-                )
-                var = ds.createVariable(name, "f8", dims, zlib=True, complevel=4)
+            for name, dims, _shape, vattrs in field_meta:
+                var_kwargs = dict(compression_kwargs)
+                var_chunk = field_chunks[name]
+                if var_chunk is not None:
+                    var_kwargs["chunksizes"] = var_chunk
+                var = ds.createVariable(name, "f8", dims, **var_kwargs)
                 for attr_k, attr_v in vattrs.items():
                     setattr(var, attr_k, attr_v)
-                var[:] = a
+                var[:] = _unmask_float64(fields[name])
 
             for pname, parr in dp_arrays.items():
-                pvar = ds.createVariable(pname, "f8", ("sigma",), zlib=True, complevel=4)
+                dp_kwargs = dict(compression_kwargs)
+                dp_chunk = dp_chunks[pname]
+                if dp_chunk is not None:
+                    dp_kwargs["chunksizes"] = dp_chunk
+                pvar = ds.createVariable(pname, "f8", ("sigma",), **dp_kwargs)
                 for attr_k, attr_v in _DAMPING_PROFILE_META[pname].items():
                     setattr(pvar, attr_k, attr_v)
                 pvar[:] = parr
@@ -3258,11 +3492,18 @@ class _DatasetByteBudget:
         var: Any = None,
         *,
         shape: tuple[int, ...] | None = None,
+        element_bytes: int | None = None,
     ) -> None:
         resolved_shape = (
             tuple(int(d) for d in getattr(var, "shape", ())) if shape is None else shape
         )
-        nbytes = _checked_var_bytes(var, resolved_shape, name=name, max_bytes=self._max_bytes)
+        nbytes = _checked_var_bytes(
+            var,
+            resolved_shape,
+            name=name,
+            max_bytes=self._max_bytes,
+            element_bytes=element_bytes,
+        )
         if self._max_bytes is not None and self.total_bytes + nbytes > self._max_bytes:
             raise ValueError(
                 f"Cumulative {self._backend} dataset size ({self.total_bytes + nbytes} bytes, "
@@ -3495,7 +3736,12 @@ def _budget_dataset_variables(
         if time_var_is_numeric:
             budget.charge("time", time_var)
         else:
-            budget.charge("time", shape=tuple(int(d) for d in getattr(time_var, "shape", ())))
+            time_element_bytes = _validate_time_coord_backend_dtype(time_var, name="time")
+            budget.charge(
+                "time",
+                shape=tuple(int(d) for d in getattr(time_var, "shape", ())),
+                element_bytes=time_element_bytes,
+            )
         charged.add("time")
     for pname, pvar in damping_profile_vars.items():
         budget.charge(pname, pvar)
@@ -4278,6 +4524,7 @@ def read_netcdf(
     *,
     max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
     variables: Collection[str] | None = None,
+    time_slices: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Read dry-LBM fields and coordinates from a NetCDF4 file.
 
@@ -4299,11 +4546,22 @@ def read_netcdf(
         (``sigma_half`` and persisted damping profiles), and the requested data
         variables (plus any alternate 1D vertical coordinate referenced by a
         selected 3D variable) are validated, budgeted, and materialized.
+    time_slices : Mapping[str, int] or None, default None
+        Optional mapping from selected data-variable name to an integer index
+        along its leading time dimension. When provided, each mapped variable
+        is validated, budgeted at its post-slice shape, and read as a single
+        contiguous time slice.
     """
     limit_bytes = _validate_max_bytes(max_bytes)
     selected_vars = _normalize_variable_allowlist(variables)
+    raw_time_slices = _normalize_time_slices(time_slices)
     with _open_netcdf_dataset(path) as ds:
-        return _read_netcdf_dataset(ds, max_bytes=limit_bytes, variables=selected_vars)
+        return _read_netcdf_dataset(
+            ds,
+            max_bytes=limit_bytes,
+            variables=selected_vars,
+            time_slices=raw_time_slices,
+        )
 
 
 def to_xarray(
@@ -4448,6 +4706,7 @@ def from_xarray(
                 or np.issubdtype(raw_time_dtype, np.timedelta64)
                 or np.dtype(raw_time_dtype).kind == "O"
             ):
+                _validate_time_coord_backend_dtype(cand_time, name="time")
                 time_da = cand_time
 
     damping_profile_das = {
@@ -4580,9 +4839,10 @@ def from_xarray(
                 or np.issubdtype(raw_dtype, np.timedelta64)
                 or np.dtype(raw_dtype).kind == "O"
             ):
+                t_element_bytes = _validate_time_coord_backend_dtype(tvar, name=tkey)
                 if tkey not in already_budgeted:
                     tshape = tuple(int(d) for d in getattr(tvar, "shape", ()))
-                    budget.charge(tkey, shape=tshape)
+                    budget.charge(tkey, shape=tshape, element_bytes=t_element_bytes)
                     already_budgeted.add(tkey)
                 time_coord_das[tkey] = tvar
             elif _has_numeric_dtype(tvar):

@@ -826,6 +826,8 @@ else()
             set_tests_properties(cpp_spectral_batch_test_avx2_fma_panels PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-panels")
             add_test(NAME cpp_spectral_batch_test_avx2_fma_packed COMMAND cpp_spectral_batch_test)
             set_tests_properties(cpp_spectral_batch_test_avx2_fma_packed PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-packed")
+            add_test(NAME cpp_spectral_batch_test_avx2_fma_legacy COMMAND cpp_spectral_batch_test)
+            set_tests_properties(cpp_spectral_batch_test_avx2_fma_legacy PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-legacy")
         endif()
         _openlbm_add_cpp_test(
             cpp_c_api_abi_test
@@ -854,6 +856,8 @@ else()
             set_tests_properties(cpp_simd_dispatch_test_avx2_fma_panels PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-panels")
             add_test(NAME cpp_simd_dispatch_test_avx2_fma_packed COMMAND cpp_simd_dispatch_test)
             set_tests_properties(cpp_simd_dispatch_test_avx2_fma_packed PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-packed")
+            add_test(NAME cpp_simd_dispatch_test_avx2_fma_legacy COMMAND cpp_simd_dispatch_test)
+            set_tests_properties(cpp_simd_dispatch_test_avx2_fma_legacy PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-legacy")
         endif()
         _openlbm_add_cpp_test(
             cpp_packed_basic_state_test

@@ -104,26 +104,33 @@ def _run_worker(simd_env: str | None) -> dict:
 
 
 def test_simd_dispatch_auto_vs_sse2_parity():
-    """Default AVX2+FMA+F16C path, opt-in panels/packed, and forced sse2/baseline must agree tightly."""
+    """Default AVX2+FMA+F16C panels path, explicit overrides, and forced sse2/baseline must agree tightly."""
     res_default = _run_worker(None)
     res_auto = _run_worker("auto")
     res_sse2 = _run_worker("sse2")
     res_baseline = _run_worker("baseline")
     res_panels = _run_worker("avx2-fma-panels")
     res_packed = _run_worker("avx2-fma-packed")
+    res_legacy = _run_worker("avx2-fma-legacy")
 
-    assert not res_default["avx2_analysis_panels_enabled"]
-    assert not res_auto["avx2_analysis_panels_enabled"]
+    assert (
+        res_default["avx2_analysis_panels_enabled"]
+        == res_auto["avx2_analysis_panels_enabled"]
+        == res_panels["avx2_analysis_panels_enabled"]
+    )
     assert not res_sse2["avx2_analysis_panels_enabled"]
     assert not res_baseline["avx2_analysis_panels_enabled"]
     assert not res_packed["avx2_analysis_panels_enabled"]
+    assert not res_legacy["avx2_analysis_panels_enabled"]
     assert not res_default["avx2_analysis_packed_enabled"]
     assert not res_auto["avx2_analysis_packed_enabled"]
     assert not res_sse2["avx2_analysis_packed_enabled"]
     assert not res_baseline["avx2_analysis_packed_enabled"]
     assert not res_panels["avx2_analysis_packed_enabled"]
+    assert not res_legacy["avx2_analysis_packed_enabled"]
+    assert res_packed["avx2_analysis_packed_enabled"] == res_panels["avx2_analysis_panels_enabled"]
 
-    for res in (res_default, res_auto, res_sse2, res_baseline, res_panels, res_packed):
+    for res in (res_default, res_auto, res_sse2, res_baseline, res_panels, res_packed, res_legacy):
         assert res["gmres_converged"]
         assert res["gmres_rel_residual"] <= 1e-10
         assert res["bicg_converged"]
@@ -138,11 +145,16 @@ def test_simd_dispatch_auto_vs_sse2_parity():
             np.asarray(res_sse2[key], dtype=np.float64),
             np.asarray(res_baseline[key], dtype=np.float64),
         ), f"OPENLBM_SIMD=sse2 differed from OPENLBM_SIMD=baseline on {key}"
+        assert np.array_equal(
+            np.asarray(res_default[key], dtype=np.float64),
+            np.asarray(res_panels[key], dtype=np.float64),
+        ), f"unset default differed from OPENLBM_SIMD=avx2-fma-panels on {key}"
 
     for label, candidate in (
         ("auto", res_auto),
         ("avx2-fma-panels", res_panels),
         ("avx2-fma-packed", res_packed),
+        ("avx2-fma-legacy", res_legacy),
     ):
         for key, rtol in [
             ("gmres_T", 1e-9),
@@ -154,6 +166,12 @@ def test_simd_dispatch_auto_vs_sse2_parity():
             b = np.asarray(res_sse2[key], dtype=np.float64)
             rel_l2 = float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
             assert rel_l2 < rtol, f"{label} {key} relative L2 diff {rel_l2:.3e} >= {rtol:.3e}"
+            if label != "auto":
+                c = np.asarray(res_default[key], dtype=np.float64)
+                rel_l2_def = float(np.linalg.norm(a - c) / max(np.linalg.norm(c), 1e-30))
+                assert rel_l2_def < rtol, (
+                    f"{label} {key} relative L2 diff vs default {rel_l2_def:.3e} >= {rtol:.3e}"
+                )
 
 
 _AVX2_SECTION_NAME = ".text.openlbm.avx2"

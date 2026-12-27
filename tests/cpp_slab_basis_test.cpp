@@ -437,11 +437,15 @@ int main() {
                                  static_cast<std::size_t>(lgmres_aug_depth(
                                      std::min(100, b_r100.m_mem_cap + 1)))) > kMaxKrylovBytes);
 
-        // Small restart (< 10) has k_aug == 0 and incurs zero augmentation reservation overhead
+        // Small restart (< 10) has k_aug == 0 and incurs zero augmentation reservation overhead.
+        // Flexible FP64 at N >= kArnoldiBlockMinN also budgets 7 aligned FP64 block scratch
+        // vectors and expanded 4-vector partial_ workspace, capping m_mem_cap at 50 (<= 640 MiB).
         const GmresBudget b_r5 = compute_gmres_budget(kT127L20N, /*restart=*/5, true);
         CHECK(b_r5.k_aug == 0);
-        CHECK(b_r5.m_mem_cap == 55);
+        CHECK(b_r5.m_mem_cap == 50);
         CHECK(gmres_krylov_bytes(kT127L20N, static_cast<std::size_t>(b_r5.m_mem_cap), true, 0) <=
+              kMaxKrylovBytes);
+        CHECK(gmres_krylov_bytes(kT127L20N, static_cast<std::size_t>(b_r5.m_mem_cap) + 1, true, 0) >
               kMaxKrylovBytes);
 
         // Boundary transition at m_init = 10 where k_aug jumps from 0 to 2:
@@ -622,24 +626,35 @@ int main() {
         CHECK(openlbm::detail::gcrodr_use_packed_recycle_panels(40, k40_max));
         const std::size_t pack40_elems = openlbm::detail::checked_align_up(
             openlbm::detail::kRecycleSubTileSize * 41, openlbm::detail::kAlignDoubles);
-        CHECK(bytes_8t - bytes_1t ==
-              7 * (3 * openlbm::detail::kRecycleSubTileSize * k40_max + pack40_elems) *
-                  sizeof(double));
+        const std::size_t cross40_elems =
+            openlbm::detail::checked_align_up(41 * k40_max, openlbm::detail::kAlignDoubles);
+        CHECK(bytes_8t - bytes_1t == 7 *
+                                         (3 * openlbm::detail::kRecycleSubTileSize * k40_max +
+                                          pack40_elems + cross40_elems) *
+                                         sizeof(double));
 
         // When m + 1 > 21 * k_max, worker scratch falls back to compact unpacked 64-row panels.
         CHECK(!openlbm::detail::gcrodr_use_packed_recycle_panels(1000, 37));
         const std::size_t fb_1t = gcrodr_krylov_bytes(kSmallN, 1000, true, 37, 1);
         const std::size_t fb_8t = gcrodr_krylov_bytes(kSmallN, 1000, true, 37, 8);
-        CHECK(fb_8t - fb_1t == 7 * 3 * openlbm::detail::kRecycleSubTileSize * 37 * sizeof(double));
+        const std::size_t cross_fb_elems =
+            openlbm::detail::checked_align_up(1001 * 37, openlbm::detail::kAlignDoubles);
+        CHECK(fb_8t - fb_1t ==
+              7 * (3 * openlbm::detail::kRecycleSubTileSize * 37 + cross_fb_elems) *
+                  sizeof(double));
         CHECK(fb_8t <= openlbm::detail::gcrodr_restart_plan_bytes(kSmallN, 1000, true, 37, 8));
 
         // A tight limit must not silently spend the saved worker memory on a different
         // numerical restart. Freeze the previous planning boundary using its old 512-wide slots.
         constexpr std::size_t kBoundaryN = 8192, kBoundaryThreads = 4, kBoundaryM = 40;
+        const std::size_t boundary_nblk = (kBoundaryN + kBasisTileSize - 1) / kBasisTileSize;
         const std::size_t compact =
             gcrodr_krylov_bytes(kBoundaryN, kBoundaryM, true, k40_max, kBoundaryThreads);
         const std::size_t old_plan =
-            compact + kBoundaryThreads * (3 * (512 - 64) * k40_max - pack40_elems) * sizeof(double);
+            compact +
+            (k40_max * boundary_nblk +
+             kBoundaryThreads * (3 * (512 - 64) * k40_max - pack40_elems - cross40_elems)) *
+                sizeof(double);
         CHECK(old_plan == openlbm::detail::gcrodr_restart_plan_bytes(kBoundaryN, kBoundaryM, true,
                                                                      k40_max, kBoundaryThreads));
         const auto exact = compute_gcrodr_budget(kBoundaryN, 30, true, old_plan, kBoundaryThreads);
@@ -1076,6 +1091,9 @@ int main() {
         const std::size_t k_max = static_cast<std::size_t>(b_rec.k_max_allowed);
         const std::size_t nblk = (kRecN + kBasisTileSize - 1) / kBasisTileSize;
         const std::size_t expected_proj_elems = k_max * nblk;
+        const std::size_t expected_cross_slice =
+            openlbm::detail::checked_align_up((m_max + 1) * k_max, openlbm::detail::kAlignDoubles);
+        const std::size_t expected_cross_elems = kRecThreads * expected_cross_slice;
         const std::size_t expected_worker_elems =
             3 * kRecThreads * openlbm::detail::kRecycleSubTileSize * k_max;
         const std::size_t expected_pack_slice = openlbm::detail::checked_align_up(
@@ -1088,8 +1106,8 @@ int main() {
         CHECK(scratch.proj_partial.capacity() == expected_proj_elems);
         CHECK(scratch.proj_tile_sq.size() == nblk);
         CHECK(scratch.proj_tile_sq.capacity() == nblk);
-        CHECK(scratch.cross_partial.size() == expected_proj_elems);
-        CHECK(scratch.cross_partial.capacity() == expected_proj_elems);
+        CHECK(scratch.cross_partial.size() == expected_cross_elems);
+        CHECK(scratch.cross_partial.capacity() == expected_cross_elems);
         CHECK(scratch.recycle_scratch.size() == expected_worker_elems);
         CHECK(scratch.recycle_scratch.capacity() == expected_worker_elems);
         CHECK(scratch.pack_scratch != nullptr);
@@ -1102,7 +1120,8 @@ int main() {
         // Exact byte total matches budgeted rec_partial_doubles (excluding D_k) +
         // worker_scratch_doubles (output tiles + pack_scratch) in gcrodr_krylov_bytes.
         const std::size_t expected_scratch_bytes =
-            (2 * k_max * nblk + nblk + 2 * k_max + expected_worker_elems + expected_pack_elems) *
+            (expected_proj_elems + expected_cross_elems + nblk + 2 * k_max + expected_worker_elems +
+             expected_pack_elems) *
             sizeof(double);
         CHECK(scratch.memory_bytes() == expected_scratch_bytes);
 
@@ -1117,7 +1136,7 @@ int main() {
             scratch.c_proj.assign(k_max, 3.0);
             scratch.c_step.assign(k_max, 4.0);
             scratch.proj_partial[expected_proj_elems - 1] = 5.0;
-            scratch.cross_partial[expected_proj_elems - 1] = 6.0;
+            scratch.cross_partial[expected_cross_elems - 1] = 6.0;
             scratch.proj_tile_sq[nblk - 1] = 7.0;
             scratch.recycle_scratch[expected_worker_elems - 1] = 8.0;
             scratch.pack_scratch[expected_pack_elems - 1] = 9.0;
@@ -1127,11 +1146,14 @@ int main() {
         }
         CHECK(scratch.c_proj.capacity() == k_max);
         CHECK(scratch.c_step.capacity() == k_max);
+        CHECK(scratch.cross_partial.capacity() == expected_cross_elems);
         CHECK(scratch.recycle_scratch.capacity() == expected_worker_elems);
         CHECK(scratch.pack_scratch_bytes == expected_pack_bytes);
 
         // 12c. Small-N (n < 4096) caps worker scratch to 1 thread (strictly <= budgeted nthreads).
         GcroDrRecycleScratch small_scratch(512, m_max, k_max, kRecThreads);
+        CHECK(small_scratch.cross_partial.size() == expected_cross_slice);
+        CHECK(small_scratch.cross_partial.capacity() == expected_cross_slice);
         CHECK(small_scratch.recycle_scratch.size() ==
               3 * openlbm::detail::kRecycleSubTileSize * k_max);
         CHECK(small_scratch.recycle_scratch.capacity() ==
@@ -1328,6 +1350,124 @@ int main() {
         const GmresBudget lm_overflow =
             compute_gmres_lowmem_budget(std::numeric_limits<std::size_t>::max(), 30, true);
         CHECK(lm_overflow.m_mem_cap == 1 && lm_overflow.k_aug == 0);
+    }
+
+    // 10. Blocked s-step FP64 (s=4) memory budget enforcement for flexible N >= kArnoldiBlockMinN.
+    {
+        using openlbm::detail::alloc_aligned_doubles;
+        using openlbm::detail::compute_gmres_budget;
+        using openlbm::detail::FloatSlabBasis;
+        using openlbm::detail::gmres_krylov_bytes;
+        using openlbm::detail::GmresBudget;
+        using openlbm::detail::kArnoldiBlockMinN;
+        using openlbm::detail::kArnoldiBlockSize;
+        using openlbm::detail::kBasisTileSize;
+        using openlbm::detail::kMaxKrylovBytes;
+        using openlbm::detail::lgmres_aug_depth;
+
+        // Representative large grids (T42L20, T63L20, T85L20) stay strictly within kMaxKrylovBytes.
+        const std::size_t large_grids[] = {110948, 249856, 451156};
+        for (const std::size_t n : large_grids) {
+            const GmresBudget b = compute_gmres_budget(n, /*restart=*/60, true);
+            CHECK(b.m_mem_cap >= 1);
+            CHECK(gmres_krylov_bytes(n, static_cast<std::size_t>(b.m_mem_cap), true,
+                                     static_cast<std::size_t>(b.k_aug)) <= kMaxKrylovBytes);
+            CHECK(gmres_krylov_bytes(n, static_cast<std::size_t>(b.m_mem_cap) + 1, true,
+                                     static_cast<std::size_t>(lgmres_aug_depth(
+                                         std::min(60, b.m_mem_cap + 1)))) > kMaxKrylovBytes);
+        }
+
+        // Below kArnoldiBlockMinN, blocked FP64 scratch is not allocated, so bytes jump at
+        // threshold.
+        const std::size_t b_below = gmres_krylov_bytes(kArnoldiBlockMinN - 1, 20, true, 0);
+        const std::size_t b_at = gmres_krylov_bytes(kArnoldiBlockMinN, 20, true, 0);
+        CHECK(b_at > b_below + (2 * kArnoldiBlockSize - 1) * kArnoldiBlockMinN * sizeof(double));
+
+        // Multi-cycle allocation accounting at N = kArnoldiBlockMinN (exact blocked FP64
+        // threshold).
+        constexpr std::size_t kBlkN = kArnoldiBlockMinN;
+        constexpr std::size_t kBlkBudgetBytes = 8ULL << 20; // 8 MiB
+        constexpr int kBlkRestart = 15;
+        const GmresBudget b_blk = compute_gmres_budget(kBlkN, kBlkRestart, true, kBlkBudgetBytes);
+        CHECK(b_blk.m_mem_cap >= kBlkRestart);
+        CHECK(b_blk.k_aug == 3);
+        const std::size_t predicted =
+            gmres_krylov_bytes(kBlkN, static_cast<std::size_t>(b_blk.m_mem_cap), true,
+                               static_cast<std::size_t>(b_blk.k_aug));
+        CHECK(predicted <= kBlkBudgetBytes);
+
+        {
+            ScopedTracker scope;
+            const int m_cap = b_blk.m_mem_cap;
+            const int m_init = std::min(kBlkRestart, m_cap);
+            SlabBasis V(kBlkN, m_init, m_cap);
+            FloatSlabBasis Z(kBlkN, m_init, m_cap);
+            std::vector<decltype(alloc_aligned_doubles(0))> blk_vecs;
+            for (int p = 0; p < 2 * kArnoldiBlockSize - 1; ++p) {
+                blk_vecs.push_back(alloc_aligned_doubles(kBlkN));
+            }
+            std::vector<std::vector<double>> Z_aug, W_aug, H, gram;
+            std::vector<double> partial, corr, block_C;
+            const std::size_t nblk = (kBlkN + kBasisTileSize - 1) / kBasisTileSize;
+            std::vector<double> tile_sq0(static_cast<std::size_t>(kArnoldiBlockSize) * nblk, 0.0);
+            std::vector<double> tile_sq(static_cast<std::size_t>(kArnoldiBlockSize) * nblk, 0.0);
+            std::vector<double> tile_dot(nblk, 0.0);
+            int n_aug = 0;
+
+            for (int cycle = 0; cycle < b_blk.k_aug + 2; ++cycle) {
+                H.clear();
+                const int m_arnoldi = std::max(1, m_cap - n_aug);
+                for (int j = 0; j < m_cap; ++j) {
+                    (void)V.ensure_col(j);
+                    if (j < m_arnoldi) {
+                        (void)Z.ensure_col(j);
+                    }
+                    H.emplace_back(static_cast<std::size_t>(j) + 2, 0.0);
+                    const std::size_t ncols = static_cast<std::size_t>(j) + 1;
+                    if (gram.size() < ncols) gram.resize(ncols);
+                    gram[static_cast<std::size_t>(j)].resize(static_cast<std::size_t>(j));
+                    const std::size_t entries = static_cast<std::size_t>(kArnoldiBlockSize) * ncols;
+                    if (partial.size() < entries * nblk) {
+                        partial.resize(std::max<std::size_t>(256, 2 * entries) * nblk);
+                    }
+                    corr.assign(entries, 0.0);
+                    block_C.assign(entries, 0.0);
+                }
+                if (b_blk.k_aug > 0) {
+                    if (n_aug == b_blk.k_aug) {
+                        std::rotate(Z_aug.begin(), Z_aug.begin() + 1, Z_aug.end());
+                        std::rotate(W_aug.begin(), W_aug.begin() + 1, W_aug.end());
+                        --n_aug;
+                    }
+                    if (static_cast<int>(Z_aug.size()) <= n_aug) {
+                        Z_aug.emplace_back(kBlkN, 0.0);
+                        W_aug.emplace_back(kBlkN, 0.0);
+                    }
+                    ++n_aug;
+                }
+
+                std::size_t h_elems = 0;
+                for (const auto& col : H)
+                    h_elems += col.size();
+                std::size_t gram_elems = 0;
+                for (const auto& row : gram)
+                    gram_elems += row.size();
+                std::size_t aug_elems = 0;
+                for (const auto& v : Z_aug)
+                    aug_elems += v.size();
+                for (const auto& v : W_aug)
+                    aug_elems += v.size();
+
+                const std::size_t retained_bytes =
+                    g_tracker.live_aligned_bytes +
+                    (h_elems + gram_elems + partial.size() + corr.size() + block_C.size() +
+                     tile_sq0.size() + tile_sq.size() + tile_dot.size() + aug_elems) *
+                        sizeof(double);
+                CHECK(retained_bytes <= predicted);
+                CHECK(retained_bytes <= kBlkBudgetBytes);
+            }
+        }
+        CHECK(g_tracker.live_aligned_bytes == 0);
     }
 
     if (g_failures > 0) {

@@ -330,7 +330,9 @@ def test_fake_pe_rejected_by_real_parser_when_available(tmp_path: Path):
 
 
 # Deliberate reviewed inventory; future C ABI additions require explicit review.
-EXPECTED_C_EXPORTS = frozenset(
+# Preserve the exact 61-symbol pre-grid_sizing_mode inventory alongside the
+# 62-symbol current inventory so the additive C ABI transition is audited.
+EXPECTED_C_EXPORTS_PRE_GRID_SIZING = frozenset(
     """openlbm_apply_operator
 openlbm_avx2_analysis_packed_enabled
 openlbm_avx2_analysis_panels_enabled
@@ -394,9 +396,18 @@ openlbm_version
 openlbm_vordiv_to_uv""".split()
 )
 
+EXPECTED_C_EXPORTS = EXPECTED_C_EXPORTS_PRE_GRID_SIZING | frozenset(
+    {"openlbm_get_grid_sizing_mode"}
+)
+
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 61
+    assert len(EXPECTED_C_EXPORTS_PRE_GRID_SIZING) == 61
+    assert "openlbm_get_grid_sizing_mode" not in EXPECTED_C_EXPORTS_PRE_GRID_SIZING
+    assert len(EXPECTED_C_EXPORTS) == 62
+    assert EXPECTED_C_EXPORTS - EXPECTED_C_EXPORTS_PRE_GRID_SIZING == {
+        "openlbm_get_grid_sizing_mode"
+    }
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 
