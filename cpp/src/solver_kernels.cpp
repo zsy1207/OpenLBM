@@ -416,7 +416,7 @@ void gcrodr_update_recycled_tile_impl(
     // c_tile, u_tile, and vt_tile stay in L1/L2 cache across all source columns.
     // 64 elements is a multiple of both kAlignDoubles (8) and kAlignFloats (16),
     // preserving 64-byte alignment of V/Z/V_tilde offsets b + sub_off.
-    constexpr std::size_t kRecycleSubTileSize = 64;
+    using detail::kRecycleSubTileSize;
     const std::size_t qc_stride = static_cast<std::size_t>(qc_cols);
     const std::size_t pk_stride = static_cast<std::size_t>(pk_cols);
 
