@@ -8,7 +8,7 @@ description: Run and validate zsy1207/OpenLBM, the strictly dry linear baroclini
 Use [zsy1207/OpenLBM](https://github.com/zsy1207/OpenLBM). Choose the actual task: strict linear steady/transient, native-sigma data, independent operator verification, or explicit historical dry comparison.
 
 ## Start
-- Use a verified published version or exact reviewed source/native build, not an arbitrary library or version-like Git label. v0.2.0 is published; verify current registry availability and do not confuse a development snapshot with a released package. In isolated Linux/Windows x86-64 Python: `python -m pip install --only-binary=:all: openlbm==0.2.0`; `python -m pip check`. Verify registry availability first. Check `openlbm.__version__`, `openlbm.find_library()` and `m.version` inside a managed `with DryLBM(...) as m:` session. Do not claim conda publication before verifying it.
+- Use a verified published version or exact reviewed source/native build, not an arbitrary library or version-like Git label. Check actual registry availability and use the documentation for that exact version; do not confuse a development snapshot or version tag with a published package. For a published v0.3.0, in isolated Linux (x86-64 glibc 2.28+) or Windows x86-64 Python: `python -m pip install --only-binary=:all: openlbm==0.3.0`; `python -m pip check`. If it is not yet available, use a verified build of the matching source instead. Check `openlbm.__version__`, `openlbm.find_library()` and `m.version` inside a managed `with DryLBM(...) as m:` session. Do not claim conda publication before verifying it.
 - `openlbm info -T 7 -L 5 -j 1` checks loading. Then run a nonzero calculation. Example:
 
 ~~~python

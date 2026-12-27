@@ -662,10 +662,13 @@ class LegacyTintgrDry:
                 state = self.advance(state)
             x = (xsum / count).reshape(3 * self._nlev + 1, self._nmodes)
             u, v = self._model.vordiv_to_uv(x[: self._nlev], x[self._nlev : 2 * self._nlev])
+            # The temperature diagnostic may reuse writable storage behind the wind views.
+            u = _readonly(_copy_f64(u, "daily u"))
+            v = _readonly(_copy_f64(v, "daily v"))
             T = self._model.spec_to_grid_3d(x[2 * self._nlev : 3 * self._nlev])
             arrays = (
-                _readonly(_copy_f64(u, "daily u")),
-                _readonly(_copy_f64(v, "daily v")),
+                u,
+                v,
                 _readonly(_copy_f64(T, "daily T")),
                 _readonly(_copy_f64(ps_sum / count, "daily pressure")),
             )

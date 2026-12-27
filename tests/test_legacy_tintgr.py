@@ -243,6 +243,47 @@ def test_daily_weighting_and_pa(native):
     np.testing.assert_array_equal(second.ps_Pa, continued.ps_Pa)
 
 
+@pytest.mark.parametrize("invalid_wind", [False, True])
+def test_daily_wind_is_snapshotted_before_temperature(native, monkeypatch, invalid_wind):
+    """The next diagnostic may overwrite scratch underlying both read-only winds."""
+    stepper = _stepper(native, ke=False)
+    shape = (native.nlev, native.nlat, native.nlon)
+    source = np.arange(np.prod(shape), dtype=np.float64).reshape(shape)
+    scratch = np.empty_like(source)
+    calls = []
+
+    def wind(*_):
+        calls.append("wind")
+        scratch[:] = source
+        if invalid_wind:
+            scratch.flat[0] = np.nan
+        u, v = scratch.view(), scratch[..., ::-1]
+        u.flags.writeable = v.flags.writeable = False
+        return u, v
+
+    def temperature(*_):
+        calls.append("temperature")
+        scratch.fill(-17.0)
+        return scratch
+
+    monkeypatch.setattr(native, "vordiv_to_uv", wind)
+    monkeypatch.setattr(native, "spec_to_grid_3d", temperature)
+    days = stepper.days(total_days=1)
+    if invalid_wind:
+        with pytest.raises(ValueError, match="daily u"):
+            next(days)
+        assert calls == ["wind"]
+        return
+    day = next(days)
+    assert calls == ["wind", "temperature"]
+    np.testing.assert_array_equal(day.u, source)
+    np.testing.assert_array_equal(day.v, source[..., ::-1])
+    np.testing.assert_array_equal(day.T, np.full(shape, -17.0))
+    for field in (day.u, day.v, day.T):
+        assert not np.shares_memory(field, scratch)
+        assert not field.flags.writeable
+
+
 @pytest.mark.parametrize("kind", ["readonly-strided", "mixed-broadcast", "integer"])
 def test_historical_ke_keeps_wind_buffers_and_promotion(native, monkeypatch, kind):
     """An overridden wind diagnostic can return borrowed, read-only, or mixed arrays."""
