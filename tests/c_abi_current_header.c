@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
+size_t v01_sizeof_config(void);
 size_t v01_sizeof_solve_info(void);
 size_t v01_offset_converged(void);
 size_t v01_offset_iterations(void);
@@ -15,6 +16,11 @@ size_t v01_offset_elapsed_sec(void);
 int run_v01_caller_checks(void);
 
 int main(void) {
+    if (sizeof(OpenLBMConfig) != v01_sizeof_config()) {
+        fprintf(stderr, "FAIL: sizeof(OpenLBMConfig)=%zu != v0.1 %zu\n", sizeof(OpenLBMConfig),
+                v01_sizeof_config());
+        return 1;
+    }
     if (sizeof(OpenLBMSolveInfo) != v01_sizeof_solve_info()) {
         fprintf(stderr, "FAIL: sizeof(OpenLBMSolveInfo)=%zu != v0.1 %zu\n",
                 sizeof(OpenLBMSolveInfo), v01_sizeof_solve_info());
