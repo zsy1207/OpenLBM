@@ -1,6 +1,7 @@
 """Synthetic tests for the explicitly experimental, NEW same-Z AIM equation."""
 
 import builtins
+import warnings
 import weakref
 from contextlib import contextmanager
 
@@ -188,9 +189,12 @@ def test_solver_strict_source_and_budget_guards(monkeypatch):
         bad[-1] = 1e-9
         with pytest.raises(ValueError, match="pressure forcing"):
             solver.solve(bad)
-        for bad in (f[:-1], f.astype(complex), np.full(f.shape, np.nan)):
-            with pytest.raises(ValueError, match="finite real"):
-                solver.solve(bad)
+        with pytest.raises(ValueError, match="wrong shape"):
+            solver.solve(f[:-1])
+        with pytest.raises(ValueError, match="complex dtype"):
+            solver.solve(f.astype(complex))
+        with pytest.raises(ValueError, match="finite values"):
+            solver.solve(np.full(f.shape, np.nan))
         if np.finfo(np.longdouble).tiny < np.finfo(np.float64).tiny:
             bad = np.zeros(f.shape, dtype=np.longdouble)
             bad[1] = np.longdouble(np.finfo(np.float64).smallest_subnormal) / np.longdouble(4)
@@ -593,3 +597,350 @@ def test_ensure_factors_falls_back_for_zonal_subclass():
         solver = LegacyAIMSteadyDry(F, Z_sub)
         solver._ensure_factors()
         assert len(subclass_calls) == solver._setup_calls > 0
+
+
+@pytest.mark.parametrize("reverse,classic", [(False, True), (True, False)])
+def test_from_model_bit_identical_to_manual_setup(reverse, classic):
+    pytest.importorskip("scipy")
+    K, T = 2, 3
+    half = np.linspace(1, 0, K + 1)
+    sigma = (half[:-1] + half[1:]) / 2
+    if reverse:
+        sigma, half = sigma[::-1], half[::-1]
+    custom_constants = dict(
+        radius=6.37e6,
+        omega=7.29e-5,
+        gravity=9.8,
+        r_gas=287.0,
+        cp=1004.5,
+        p_ref=100000.0,
+    )
+    cfg = dict(
+        truncation=T,
+        nlev=K,
+        sigma=sigma,
+        sigma_half=half,
+        vertical_scheme="ARAKAWA_SUAREZ",
+        hdiff_momentum_mode="historical_shifted",
+        hdiff_order=2,
+        hdiff_efold_sec=86400,
+        pi_damping=0.0,
+        num_threads=1,
+        transient_only=True,
+        rayleigh_vor=np.full(K, 3e-6),
+        rayleigh_div=np.full(K, 2e-6),
+        newtonian_T=np.full(K, 5e-6),
+        physical_constants=custom_constants,
+    )
+    aim_flags = dict(
+        delta=2400,
+        classic_omit_cross_ke=classic,
+        subtract_arithmetic_temperature_mean=classic,
+        vor_tau_days=1000,
+        div_tau_days=1000,
+        temperature_tau_days=1000,
+    )
+    with DryLBM(**cfg) as full_model, DryLBM(**cfg) as zone_model:
+        lat, lon = np.meshgrid(
+            np.deg2rad(full_model.lat), np.deg2rad(full_model.lon), indexing="ij"
+        )
+        bs = dict(
+            u=np.broadcast_to(8 * np.cos(lat) + 1.5 * np.cos(lon), (K, *lat.shape)).copy(),
+            v=np.broadcast_to(0.75 * np.sin(lon), (K, *lat.shape)).copy(),
+            T=220 + 60 * sigma[:, None, None] + 3 * np.sin(lat) + 4 * np.cos(lon),
+            ps=100000 + 700 * np.sin(lat) ** 2 + 500 * np.cos(lon),
+        )
+        full_model.set_basic_state(**bs, warn_subtruncation=False)
+        zone_model.set_basic_state(
+            **scalar_zonal_basic_state(full_model),
+            spectral_truncate=False,
+            warn_subtruncation=False,
+        )
+        F = LegacyAIMDry(full_model, **aim_flags)
+        Z = LegacyAIMDry(
+            zone_model, fast_reference_temperature=F.reference_temperature, **aim_flags
+        )
+        raw_forcing = _sample(F)
+        raw_forcing[0] = 1e-9  # verify explicit project removes n=0 identically
+        with LegacyAIMSteadyDry(F, Z) as manual_solver:
+            f_manual = F.project(raw_forcing)
+            r_manual = manual_solver.solve(f_manual, tol=1e-10, restart=32, max_iter=180)
+            g_manual = F.grid_response(r_manual.state_spec)
+
+        with LegacyAIMSteadyDry.from_model(full_model, **aim_flags) as factory_solver:
+            # Explicit projection guardrail: unprojected forcing is still rejected.
+            with pytest.raises(ValueError, match="degree-zero"):
+                factory_solver.solve(raw_forcing)
+            f_factory = factory_solver.project(raw_forcing)
+            np.testing.assert_array_equal(f_factory.view(np.uint64), f_manual.view(np.uint64))
+            r_factory = factory_solver.solve(f_factory, tol=1e-10, restart=32, max_iter=180)
+            g_factory = factory_solver.grid_response(r_factory.state_spec)
+
+        assert r_factory.converged and r_manual.converged
+        for field in (
+            "state_spec",
+            "supplied_forcing_spec",
+            "modified_forcing_spec",
+            "projected_discrete_residual_spec",
+            "projected_full_stage_residual_spec",
+            "unprojected_modern_residual_spec",
+        ):
+            np.testing.assert_array_equal(
+                getattr(r_factory, field).view(np.uint64),
+                getattr(r_manual, field).view(np.uint64),
+            )
+        for key in ("u", "v", "T", "ps_Pa"):
+            np.testing.assert_array_equal(
+                g_factory[key].view(np.uint64),
+                g_manual[key].view(np.uint64),
+            )
+        # Caller-owned full_model remains open and unmodified after context exit.
+        assert full_model._handle is not None
+        assert full_model.basic_state_revision == 1
+
+
+def test_from_model_and_manual_close_ownership_lifecycle():
+    pytest.importorskip("scipy")
+    with _pair() as (F, Z):
+        full_model = F._model
+        zone_model = Z._model
+        f = _sample(F)
+
+        # Manual constructor: close() releases factors and leaves both caller models open.
+        with LegacyAIMSteadyDry(F, Z) as manual_solver:
+            r = manual_solver.solve(f, tol=1e-10, restart=32, max_iter=180)
+            assert r.converged and manual_solver._factors is not None
+        assert manual_solver._factors is None
+        assert manual_solver._factor_bytes == 0
+        assert full_model._handle is not None
+        assert zone_model._handle is not None
+        # Idempotent close; closed solver rejects further operations.
+        manual_solver.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            manual_solver.solve(f)
+        with pytest.raises(RuntimeError, match="closed"):
+            manual_solver.project(f)
+        with pytest.raises(RuntimeError, match="closed"):
+            manual_solver.grid_response(r.state_spec)
+        with pytest.raises(RuntimeError, match="closed"):
+            manual_solver.__enter__()
+
+        # from_model: close() closes owned zonal DryLBM and leaves full_model open.
+        aim_flags = dict(
+            delta=2400,
+            classic_omit_cross_ke=True,
+            subtract_arithmetic_temperature_mean=True,
+            vor_tau_days=1000,
+            div_tau_days=1000,
+            temperature_tau_days=1000,
+        )
+        solver = LegacyAIMSteadyDry.from_model(full_model, **aim_flags)
+        owned_zonal = solver._owned_zonal_model
+        assert owned_zonal is not None and owned_zonal is not full_model
+        assert owned_zonal._handle is not None
+        # Concurrent close while solve lock is held raises RuntimeError.
+        assert solver._lock.acquire(blocking=False)
+        try:
+            with pytest.raises(RuntimeError, match="during an AIM solve"):
+                solver.close()
+        finally:
+            solver._lock.release()
+        res = solver.solve(f, tol=1e-10, restart=32, max_iter=180)
+        assert res.converged and solver._factors is not None
+        solver.close()
+        assert solver._factors is None
+        assert solver._owned_zonal_model is None
+        assert owned_zonal._handle is None
+        assert full_model._handle is not None
+        # Idempotent second close.
+        solver.close()
+
+
+def test_from_model_midway_failure_closes_internal_zonal_model(monkeypatch):
+    with _pair() as (F, _):
+        full_model = F._model
+        created = []
+        orig_init = DryLBM.__init__
+
+        def tracked_init(self, *args, **kwargs):
+            orig_init(self, *args, **kwargs)
+            created.append(self)
+
+        def fail_set_basic_state(self, *args, **kwargs):
+            raise RuntimeError("injected midway set_basic_state failure")
+
+        monkeypatch.setattr(DryLBM, "__init__", tracked_init)
+        monkeypatch.setattr(DryLBM, "set_basic_state", fail_set_basic_state)
+        aim_flags = dict(
+            delta=2400,
+            classic_omit_cross_ke=True,
+            subtract_arithmetic_temperature_mean=True,
+        )
+        # Failure after cloning zonal DryLBM closes the internal handle cleanly.
+        with pytest.raises(RuntimeError, match="injected midway"):
+            LegacyAIMSteadyDry.from_model(full_model, **aim_flags)
+        assert len(created) == 1
+        assert created[0]._handle is None
+        assert full_model._handle is not None
+
+        # Non-DryLBM argument rejected before creating any model.
+        with pytest.raises(TypeError, match="DryLBM"):
+            LegacyAIMSteadyDry.from_model("not_a_model", **aim_flags)  # type: ignore[arg-type]
+
+
+def test_from_model_budget_guard_rejects_before_mapping_or_allocation(monkeypatch):
+    import openlbm.legacy_aim_steady as aim_steady_mod
+
+    aim_flags = dict(
+        delta=2400,
+        classic_omit_cross_ke=True,
+        subtract_arithmetic_temperature_mean=True,
+    )
+
+    def forbidden(label):
+        def _fail(*args, **kwargs):
+            raise AssertionError(f"{label} must not run before max_block_bytes budget guard")
+
+        return _fail
+
+    # 1. Tiny 1-byte cap rejected before mapping, DryLBM clone, LegacyAIMDry, or array allocation.
+    with _pair(T=3, K=2) as (F, Z):
+        ref = LegacyAIMSteadyDry(F, Z)
+        full_model = F._model
+        with monkeypatch.context() as ctx:
+            ctx.setattr(aim_steady_mod, "scalar_zonal_basic_state", forbidden("mapper"))
+            ctx.setattr(DryLBM, "get_basic_state", forbidden("get_basic_state"))
+            ctx.setattr(DryLBM, "__init__", forbidden("DryLBM.__init__"))
+            ctx.setattr(LegacyAIMDry, "__init__", forbidden("LegacyAIMDry.__init__"))
+            ctx.setattr(np, "empty", forbidden("np.empty"))
+            ctx.setattr(np, "zeros", forbidden("np.zeros"))
+            ctx.setattr(np, "arange", forbidden("np.arange"))
+            with pytest.raises(ValueError) as exc_map:
+                LegacyAIMSteadyDry.from_model(full_model, max_block_bytes=1, **aim_flags)
+        msg_map = str(exc_map.value)
+        assert "max_block_bytes" in msg_map
+        assert str(ref._mapping_estimate) in msg_map
+        assert full_model._handle is not None
+
+    # 2. Factor-build cap (mapping passes, build fails) also rejected before mapping/allocation.
+    with _pair(T=5, K=3) as (F, Z):
+        ref = LegacyAIMSteadyDry(F, Z, degree_band=5)
+        assert ref._build_estimate > ref._mapping_estimate
+        cap = ref._mapping_estimate
+        full_model = F._model
+        with monkeypatch.context() as ctx:
+            ctx.setattr(aim_steady_mod, "scalar_zonal_basic_state", forbidden("mapper"))
+            ctx.setattr(DryLBM, "get_basic_state", forbidden("get_basic_state"))
+            ctx.setattr(DryLBM, "__init__", forbidden("DryLBM.__init__"))
+            ctx.setattr(LegacyAIMDry, "__init__", forbidden("LegacyAIMDry.__init__"))
+            ctx.setattr(np, "empty", forbidden("np.empty"))
+            ctx.setattr(np, "zeros", forbidden("np.zeros"))
+            ctx.setattr(np, "arange", forbidden("np.arange"))
+            with pytest.raises(ValueError) as exc_build:
+                LegacyAIMSteadyDry.from_model(
+                    full_model, degree_band=5, max_block_bytes=cap, **aim_flags
+                )
+        msg_build = str(exc_build.value)
+        assert "max_block_bytes" in msg_build
+        assert "degree_band=5" in msg_build
+        assert str(ref._build_estimate) in msg_build
+        assert full_model._handle is not None
+
+
+def test_memory_cap_errors_name_parameters_values_and_recovery():
+    with _pair(T=5, K=3) as (F, Z):
+        ref = LegacyAIMSteadyDry(F, Z, degree_band=5)
+        f = _sample(F)
+        # 1. Mapping estimate exceeds max_block_bytes.
+        with pytest.raises(ValueError) as exc_map:
+            LegacyAIMSteadyDry(F, Z, max_block_bytes=1)
+        msg_map = str(exc_map.value)
+        assert "max_block_bytes" in msg_map
+        assert str(ref._mapping_estimate) in msg_map
+        assert "1" in msg_map
+        assert "increase max_block_bytes" in msg_map
+
+        # 2. Banded factor-build estimate exceeds max_block_bytes (mapping passes).
+        assert ref._build_estimate > ref._mapping_estimate
+        cap = ref._mapping_estimate
+        with pytest.raises(ValueError) as exc_build:
+            LegacyAIMSteadyDry(F, Z, degree_band=5, max_block_bytes=cap)
+        msg_build = str(exc_build.value)
+        assert "max_block_bytes" in msg_build
+        assert "degree_band=5" in msg_build
+        assert str(ref._build_estimate) in msg_build
+        assert str(cap) in msg_build
+        assert "reduce degree_band" in msg_build
+
+        # 3. Workspace estimate exceeds max_workspace_bytes.
+        tight = LegacyAIMSteadyDry(F, Z, max_workspace_bytes=1)
+        with pytest.raises(ValueError) as exc_work:
+            tight.solve(f, restart=16, max_iter=32)
+        msg_work = str(exc_work.value)
+        assert "max_workspace_bytes" in msg_work
+        assert "restart=16" in msg_work
+        assert "1" in msg_work
+        assert "reduce restart" in msg_work
+
+
+def test_from_model_and_helpers_canonical_and_legacy_aliases():
+    with _pair(T=3, K=2) as (F, _):
+        full_model = F._model
+        f_spec = _sample(F)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with LegacyAIMSteadyDry.from_model(
+                full_model,
+                dt=1800.0,
+                classic_omit_cross_ke=True,
+                subtract_arithmetic_temperature_mean=True,
+            ) as solver:
+                res_can = solver.solve(f_spec=f_spec, tol=1e-6, restart=16, max_iter=32)
+                gr_can = solver.grid_response(x_spec=res_can.state_spec)
+                assert list(gr_can) == ["u", "v", "T", "ps"]
+                assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+
+                with pytest.warns(DeprecationWarning, match="f_spec"):
+                    res_alias = solver.solve(forcing_spec=f_spec, tol=1e-6, restart=16, max_iter=32)
+                np.testing.assert_array_equal(res_alias.state_spec, res_can.state_spec)
+
+                with pytest.warns(DeprecationWarning, match="x_spec"):
+                    gr_alias = solver.grid_response(state_spec=res_can.state_spec)
+                np.testing.assert_array_equal(gr_alias["ps"], gr_can["ps"])
+                with pytest.warns(DeprecationWarning, match="ps"):
+                    np.testing.assert_array_equal(gr_can["ps_Pa"], gr_can["ps"])
+
+                with pytest.raises(TypeError):
+                    solver.grid_response(res_can.state_spec, state_spec=res_can.state_spec)
+                with pytest.raises(TypeError):
+                    solver.grid_response()
+                with pytest.raises(TypeError):
+                    solver.solve(f_spec, forcing_spec=f_spec)
+                with pytest.raises(TypeError):
+                    solver.solve()
+
+        with pytest.warns(DeprecationWarning, match="dt"):
+            with LegacyAIMSteadyDry.from_model(
+                full_model,
+                delta=1800.0,
+                classic_omit_cross_ke=True,
+                subtract_arithmetic_temperature_mean=True,
+            ) as solver_alias:
+                res_delta = solver_alias.solve(f_spec=f_spec, tol=1e-6, restart=16, max_iter=32)
+        np.testing.assert_array_equal(res_delta.state_spec, res_can.state_spec)
+
+        with pytest.raises(TypeError):
+            LegacyAIMSteadyDry.from_model(
+                full_model,
+                dt=1800.0,
+                delta=1800.0,
+                classic_omit_cross_ke=True,
+                subtract_arithmetic_temperature_mean=True,
+            )
+        with pytest.raises(TypeError):
+            LegacyAIMSteadyDry.from_model(
+                full_model,
+                classic_omit_cross_ke=True,
+                subtract_arithmetic_temperature_mean=True,
+            )

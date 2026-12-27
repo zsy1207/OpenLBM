@@ -41,14 +41,37 @@ _StagePlan = _InversePlan | _LUPlan
 
 def _copy_f64(value, name, shape=None):
     a = np.asarray(value)
-    if (
-        (np.ma.isMaskedArray(value) and np.ma.getmaskarray(value).any())
-        or not np.isrealobj(a)
-        or not np.issubdtype(a.dtype, np.number)
-        or not np.isfinite(a).all()
-        or (shape is not None and a.shape != shape)
-    ):
-        raise ValueError(f"{name} must be a finite real unmasked array of the expected shape")
+    if np.ma.isMaskedArray(value) and np.ma.getmaskarray(value).any():
+        masked_count = int(np.ma.getmaskarray(value).sum())
+        raise ValueError(
+            f"{name} must be an unmasked array, got {masked_count} masked "
+            f"{'entry' if masked_count == 1 else 'entries'} "
+            f"(shape={a.shape}, dtype={a.dtype}); "
+            "fill or unmask missing entries before passing the array"
+        )
+    if not np.isrealobj(a):
+        raise ValueError(
+            f"{name} must have a real numeric dtype, got complex dtype {a.dtype} "
+            f"(shape={a.shape}); pass a real float64-compatible array"
+        )
+    if not np.issubdtype(a.dtype, np.number):
+        raise ValueError(
+            f"{name} must have a real numeric dtype, got non-numeric dtype {a.dtype} "
+            f"(shape={a.shape}); convert to a real numeric array (e.g. np.float64)"
+        )
+    if shape is not None and a.shape != shape:
+        raise ValueError(
+            f"{name} has wrong shape: expected {shape}, got {a.shape} (dtype={a.dtype}); "
+            f"provide an array with shape {shape}"
+        )
+    if not np.isfinite(a).all():
+        nonfinite_count = int(np.count_nonzero(~np.isfinite(a)))
+        raise ValueError(
+            f"{name} must contain only finite values, got {nonfinite_count} non-finite "
+            f"{'value' if nonfinite_count == 1 else 'values'} "
+            f"(shape={a.shape}, dtype={a.dtype}); "
+            "replace NaN or Inf entries before passing the array"
+        )
     if (
         a.dtype.kind == "f"
         and a.dtype.itemsize > 8

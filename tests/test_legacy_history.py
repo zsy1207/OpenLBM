@@ -597,3 +597,50 @@ def test_high_level_t31l192_peak_scratch_stays_bounded():
     out_bytes = out.nbytes
     assert peak - out_bytes < 2.5 * 1024 * 1024
     assert peak < 8.0 * 1024 * 1024
+
+
+def test_copy_f64_actionable_errors_for_all_branches():
+    from openlbm.legacy_history import _copy_f64
+
+    # 1. Masked entries
+    masked = np.ma.array([1.0, 2.0, 3.0], mask=[False, True, True])
+    with pytest.raises(ValueError) as exc:
+        _copy_f64(masked, "forcing_spec", (3,))
+    msg = str(exc.value)
+    assert "forcing_spec" in msg and "unmasked" in msg and "2 masked entries" in msg
+    assert "(3,)" in msg and "float64" in msg and "fill or unmask" in msg
+
+    # 2. Complex dtype
+    complex_arr = np.array([1.0 + 2.0j, 3.0 + 0.0j], dtype=np.complex128)
+    with pytest.raises(ValueError) as exc:
+        _copy_f64(complex_arr, "forcing_spec", (2,))
+    msg = str(exc.value)
+    assert "forcing_spec" in msg and "complex dtype" in msg and "complex128" in msg
+    assert "(2,)" in msg and "real" in msg
+
+    # 3. Non-numeric dtype (bool and string)
+    for arr, expected_dtype in (
+        (np.array([True, False]), "bool"),
+        (np.array(["a", "b"]), "<U1"),
+    ):
+        with pytest.raises(ValueError) as exc:
+            _copy_f64(arr, "forcing_spec", (2,))
+        msg = str(exc.value)
+        assert "forcing_spec" in msg and "non-numeric dtype" in msg
+        assert expected_dtype in msg and "(2,)" in msg and "convert" in msg
+
+    # 4. Shape mismatch
+    wrong_shape = np.zeros((2, 3), dtype=np.float32)
+    with pytest.raises(ValueError) as exc:
+        _copy_f64(wrong_shape, "forcing_spec", (2, 4))
+    msg = str(exc.value)
+    assert "forcing_spec" in msg and "wrong shape" in msg
+    assert "expected (2, 4)" in msg and "got (2, 3)" in msg and "float32" in msg
+
+    # 5. Non-finite values
+    nonfinite = np.array([1.0, np.nan, np.inf], dtype=np.float64)
+    with pytest.raises(ValueError) as exc:
+        _copy_f64(nonfinite, "forcing_spec", (3,))
+    msg = str(exc.value)
+    assert "forcing_spec" in msg and "finite values" in msg and "2 non-finite values" in msg
+    assert "(3,)" in msg and "float64" in msg and "NaN or Inf" in msg

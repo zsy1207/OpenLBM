@@ -1,8 +1,10 @@
-#include "openlbm/solver.hpp"
+#include "baseline_isa_guard.hpp"
+
 #include "harmonic_ritz.hpp"
 #include "krylov_workspace.hpp"
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
+#include "openlbm/solver.hpp"
 #include "slab_basis.hpp"
 #include "solve_info_detail.hpp"
 #include "solver_kernels.hpp"

@@ -25,6 +25,7 @@ from verify_windows_wheel_runtime import (
     RUNTIME_MODE,
     RUNTIMES,
     actual_c_exports,
+    audit_pe_x86_64_isa_isolation,
     parse_pe_evidence,
     require,
     sha,
@@ -175,6 +176,7 @@ def repair(wheel, dest):
             "native Windows wheel must import only dynamic OpenMP, not a dynamic CRT",
         )
         exports = actual_c_exports(native)
+        isa_isolation = audit_pe_x86_64_isa_isolation(native)
     omp, sources, info, compilers = discover_redist(linker)
     omp_iat, omp_version = parse_pe_evidence(
         sources["vcomp140.dll"].read_bytes(), native=False, expected_name="vcomp140.dll"
@@ -260,6 +262,7 @@ def repair(wheel, dest):
         "notice_sha256": notice_sha,
         "redist": info,
         "iat": iat,
+        "isa_isolation": isa_isolation,
         "vendored_redist_bytes": "exact unmodified",
     }
     print(json.dumps(result, indent=2))
@@ -272,12 +275,18 @@ def main():
     p.add_argument("--dest-dir", type=Path, required=True)
     p.add_argument("--proof", type=Path, default=os.environ.get("OPENLBM_WINDOWS_REPAIR_PROOF"))
     a = p.parse_args()
-    require(a.proof is not None, "a Windows repair proof output is mandatory")
-    require(not a.proof.exists(), "refusing to overwrite Windows repair proof")
-    r = repair(a.wheel, a.dest_dir)
-    with a.proof.open("x", encoding="utf-8") as f:
-        json.dump(r, f, indent=2)
-        f.write("\n")
+    try:
+        require(a.proof is not None, "a Windows repair proof output is mandatory")
+        require(not a.proof.exists(), "refusing to overwrite Windows repair proof")
+        r = repair(a.wheel, a.dest_dir)
+        with a.proof.open("x", encoding="utf-8") as f:
+            json.dump(r, f, indent=2)
+            f.write("\n")
+    except Exception as exc:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            msg = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::error title=Windows wheel repair failed::{msg}", flush=True)
+        raise
 
 
 if __name__ == "__main__":

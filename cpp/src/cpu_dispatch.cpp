@@ -1,3 +1,5 @@
+#include "baseline_isa_guard.hpp"
+
 #include "cpu_dispatch.hpp"
 
 #include <atomic>

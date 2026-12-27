@@ -292,13 +292,23 @@ typedef struct OpenLBMResidualDiagnostics {
  * are borrowed, read-only strings; callers must never free them. No CRT
  * allocation ownership crosses this ABI (including the Windows wheel DLL). */
 
-/** Populate v0.1 cfg with standard dry-LBM defaults for given (truncation, nlev). */
+/**
+ * Populate v0.1 cfg with standard dry-LBM defaults for given (truncation, nlev).
+ * Intended for legacy v0.1 callers of openlbm_create(). New callers should prefer
+ * openlbm_default_config_v2() with openlbm_create_v2().
+ */
 OPENLBM_C_API void openlbm_default_config(OpenLBMConfig* cfg, int truncation, int nlev);
 
 /**
- * Create a dry-LBM handle using the frozen v0.1 ABI configuration (preserves v0.1
- * legacy midpoint vertical discretization and legacy unshifted momentum
- * hyper-diffusion). Returns NULL on invalid configuration.
+ * Create a dry-LBM handle using the frozen v0.1 ABI configuration.
+ * Intentionally preserves v0.1 legacy physics defaults:
+ * - OPENLBM_VERTICAL_LEGACY_MIDPOINT vertical discretization
+ * - OPENLBM_HDIFF_MOMENTUM_LEGACY unshifted momentum hyper-diffusion
+ * These legacy defaults diverge from the modern defaults used by
+ * openlbm_create_v2() / openlbm_create_v2_transient()
+ * (OPENLBM_VERTICAL_SIMMONS_BURRIDGE and OPENLBM_HDIFF_MOMENTUM_SHIFTED) and
+ * the Python DryLBM API. New callers should prefer openlbm_create_v2().
+ * Returns NULL on invalid configuration.
  */
 OPENLBM_C_API OpenLBMHandle* openlbm_create(const OpenLBMConfig* cfg);
 
@@ -348,8 +358,26 @@ OPENLBM_C_API void openlbm_destroy(OpenLBMHandle* handle);
  * other threads cannot overwrite or race with a previously returned pointer.
  *
  * When handle is NULL, returns the thread-local error from the most recent
- * failed openlbm_create() / openlbm_create_v2() call on the calling thread,
- * or "null handle" if none.
+ * handleless or null-handle API failure on the calling thread, or "null handle"
+ * if none is recorded. Specifically:
+ * - Updated/cleared by handleless failable APIs (openlbm_create(),
+ *   openlbm_create_v2(), openlbm_create_v2_transient(),
+ *   openlbm_default_config_v2(), openlbm_experimental_weak_ft_damping_profiles()),
+ *   which clear the slot on entry and record a diagnostic message on failure.
+ * - Updated to "null handle" by every handle-taking API invoked with a NULL
+ *   handle, including both -1-returning functions and 0-returning size,
+ *   dimension, and capability queries (openlbm_memory_bytes(),
+ *   openlbm_get_precond_max_bytes(), openlbm_get_truncation(),
+ *   openlbm_get_nlat(), openlbm_get_nlon(), openlbm_get_nlev(),
+ *   openlbm_get_nmodes(), openlbm_get_state_size(), openlbm_is_grid_quadratic(),
+ *   openlbm_get_num_threads()).
+ * - Left unchanged by openlbm_last_error(), no-op destructors
+ *   (openlbm_destroy(NULL), openlbm_free_prepared_basic_state(NULL)),
+ *   openlbm_default_config(), pure process-wide metadata queries
+ *   (openlbm_version(), openlbm_supports_solver_type(),
+ *   openlbm_integrate_skips_null_info(), openlbm_avx2_analysis_panels_enabled(),
+ *   openlbm_avx2_analysis_packed_enabled()),
+ *   and API calls on non-NULL handles (which use that handle's own error slot).
  */
 OPENLBM_C_API const char* openlbm_last_error(const OpenLBMHandle* handle);
 
@@ -460,6 +488,45 @@ OPENLBM_C_API int openlbm_get_hdiff_momentum_mode(const OpenLBMHandle* handle);
 /** Copy active damping profiles [s^-1] of length nlev (any pointer may be NULL). */
 OPENLBM_C_API int openlbm_get_damping_profiles(const OpenLBMHandle* handle, double* rayleigh_vor,
                                                double* rayleigh_div, double* newtonian_T);
+
+/**
+ * Copy the active scalar configuration of this handle into a caller-sized
+ * OpenLBMConfigV2 struct.
+ * - out_cfg: required output pointer (must not be NULL). The caller MUST set
+ *   out_cfg->struct_size = sizeof(*out_cfg) (>= OPENLBM_CONFIG_V2_MIN_SIZE)
+ *   before calling.
+ * - Respects prefix sizing: at most min(out_cfg->struct_size, sizeof(OpenLBMConfigV2))
+ *   bytes are populated. If out_cfg->struct_size exceeds sizeof(OpenLBMConfigV2),
+ *   trailing bytes are zero-filled and out_cfg->struct_size is updated to the
+ *   number of bytes populated.
+ * - All scalar configuration fields are populated with the active effective
+ *   values of this handle (with abi_version = OPENLBM_CONFIG_V2_ABI_VERSION and
+ *   allow_aliased_grid = 0). In particular, nlat, nlon, and num_threads report
+ *   the effective resolved values matching openlbm_get_nlat(), openlbm_get_nlon(),
+ *   and openlbm_get_num_threads() rather than raw 0 ("auto") request sentinels.
+ * - All array pointer fields (sigma, sigma_half, rayleigh_vor, rayleigh_div,
+ *   newtonian_T) are always set to NULL; callers should fetch arrays via
+ *   openlbm_get_grid(), openlbm_get_vertical_grid(), and
+ *   openlbm_get_damping_profiles().
+ * Returns 0 on success, -1 on error (e.g. NULL handle, NULL out_cfg, or
+ * out_cfg->struct_size < OPENLBM_CONFIG_V2_MIN_SIZE).
+ */
+OPENLBM_C_API int openlbm_get_config_v2(const OpenLBMHandle* handle, OpenLBMConfigV2* out_cfg);
+
+/**
+ * Return 1 if this handle was created in transient-only mode
+ * (openlbm_create_v2_transient()), 0 for a full steady+transient handle,
+ * or -1 if handle is NULL.
+ */
+OPENLBM_C_API int openlbm_is_transient_only(const OpenLBMHandle* handle);
+
+/**
+ * Return 1 if the active basic state is horizontally uniform resting
+ * (set via openlbm_set_basic_state_rest() or initial handle creation),
+ * 0 if a general 3D/grid basic state is active, or -1 if handle is NULL
+ * (or basic state is uninitialized).
+ */
+OPENLBM_C_API int openlbm_is_basic_state_rest(const OpenLBMHandle* handle);
 
 /**
  * Populate experimental weak free-tropospheric linear damping profiles [s^-1]
@@ -795,6 +862,8 @@ OPENLBM_C_API int openlbm_integrate_spec(const OpenLBMHandle* handle, const doub
 /**
  * Convenience grid-to-grid time integration starting from zero perturbation
  * with constant forcing (f_vor, f_div, f_T, f_ps).
+ * For non-zero initial grid states or multi-chunk restarts, use
+ * openlbm_integrate_grid_from_state_ex().
  */
 OPENLBM_C_API int openlbm_integrate_grid(const OpenLBMHandle* handle, const double* f_vor,
                                          const double* f_div, const double* f_T, const double* f_ps,
@@ -806,6 +875,10 @@ OPENLBM_C_API int openlbm_integrate_grid(const OpenLBMHandle* handle, const doub
 /**
  * Extended steady-state spectral solver returning sized OpenLBMSolveInfoEx diagnostics
  * (including physical vs. gauge-pinned residual fields) directly in the same call.
+ * Intentionally preserves the legacy v0.1 OPENLBM_NORM_UNSCALED convergence-gating
+ * norm for backward compatibility; use openlbm_solve_steady_spec_with_norm() with
+ * OPENLBM_NORM_ENERGY_SCALED for physically balanced energy-scaled convergence gating
+ * (matching the Python DryLBM default).
  * - info_ex: optional extended diagnostic output struct (may be NULL). When non-NULL,
  *   the caller MUST initialize info_ex->struct_size = sizeof(OpenLBMSolveInfoEx) before
  *   calling. At most min(info_ex->struct_size, sizeof(OpenLBMSolveInfoEx)) bytes are
@@ -821,6 +894,10 @@ OPENLBM_C_API int openlbm_solve_steady_spec_ex(const OpenLBMHandle* handle, cons
 /**
  * Extended grid-to-grid steady solver returning sized OpenLBMSolveInfoEx diagnostics
  * directly in the same call (see openlbm_solve_steady_spec_ex() for info_ex rules).
+ * Intentionally preserves the legacy v0.1 OPENLBM_NORM_UNSCALED convergence-gating
+ * norm for backward compatibility; use openlbm_solve_steady_grid_with_norm() with
+ * OPENLBM_NORM_ENERGY_SCALED for physically balanced energy-scaled convergence gating
+ * (matching the Python DryLBM default).
  */
 OPENLBM_C_API int openlbm_solve_steady_grid_ex(const OpenLBMHandle* handle, const double* f_vor,
                                                const double* f_div, const double* f_T,
@@ -839,8 +916,11 @@ OPENLBM_C_API int openlbm_integrate_spec_ex(const OpenLBMHandle* handle, const d
                                             double* x_out_spec, OpenLBMSolveInfoEx* info_ex);
 
 /**
- * Extended grid-to-grid time integration returning sized OpenLBMSolveInfoEx diagnostics
- * directly in the same call (see openlbm_solve_steady_spec_ex() for info_ex rules).
+ * Extended grid-to-grid time integration starting from zero perturbation,
+ * returning sized OpenLBMSolveInfoEx diagnostics directly in the same call
+ * (see openlbm_solve_steady_spec_ex() for info_ex rules).
+ * For non-zero initial grid states or multi-chunk restarts, use
+ * openlbm_integrate_grid_from_state_ex().
  */
 OPENLBM_C_API int openlbm_integrate_grid_ex(const OpenLBMHandle* handle, const double* f_vor,
                                             const double* f_div, const double* f_T,
@@ -848,6 +928,29 @@ OPENLBM_C_API int openlbm_integrate_grid_ex(const OpenLBMHandle* handle, const d
                                             int nsteps, int scheme, double* out_u, double* out_v,
                                             double* out_vor, double* out_div, double* out_T,
                                             double* out_ps, OpenLBMSolveInfoEx* info_ex);
+
+/**
+ * Extended grid-to-grid time integration starting from an optional initial grid
+ * perturbation (x0_vor, x0_div, x0_T, x0_ps) with optional constant forcing
+ * (f_vor, f_div, f_T, f_ps), returning grid outputs and sized OpenLBMSolveInfoEx
+ * diagnostics in one call.
+ * - Any initial state pointer (x0_vor, x0_div, x0_T, x0_ps) may be NULL (treated
+ *   as zero). When at least one is non-NULL, the initial state is packed into
+ *   spectral space via openlbm_state_grid_to_spec() (with x0_ps_is_pa != 0
+ *   interpreting x0_ps in Pa and dividing by basic-state ps_bar, else ln(ps)).
+ * - Any forcing pointer (f_vor, f_div, f_T, f_ps) may be NULL (treated as zero).
+ * - Any output pointer (out_u, out_v, out_vor, out_div, out_T, out_ps) may be NULL.
+ * - Output buffers may alias input buffers (e.g. out_vor == x0_vor) for in-place
+ *   multi-chunk restarts because inputs are transformed before outputs are written.
+ * - info_ex: optional extended diagnostic struct (may be NULL; see
+ *   openlbm_solve_steady_spec_ex() for info_ex->struct_size rules).
+ */
+OPENLBM_C_API int openlbm_integrate_grid_from_state_ex(
+    const OpenLBMHandle* handle, const double* x0_vor, const double* x0_div, const double* x0_T,
+    const double* x0_ps, int x0_ps_is_pa, const double* f_vor, const double* f_div,
+    const double* f_T, const double* f_ps, int f_ps_is_pa, double dt, int nsteps, int scheme,
+    double* out_u, double* out_v, double* out_vor, double* out_div, double* out_T, double* out_ps,
+    OpenLBMSolveInfoEx* info_ex);
 
 #ifdef __cplusplus
 }

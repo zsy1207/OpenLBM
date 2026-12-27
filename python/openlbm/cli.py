@@ -36,8 +36,19 @@ from .model import (
     DryLBM,
     _check_grib_nonroundtrippable_config,
     _resolve_selected_sigma,
+    _supports_transient_only_native,
     _validate_vertical_coord_types,
 )
+
+
+def _finite_float(value: str) -> float:
+    try:
+        val = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {value!r}") from exc
+    if not math.isfinite(val):
+        raise argparse.ArgumentTypeError(f"must be a finite number, got {value!r}")
+    return val
 
 
 def _positive_finite_float(value: str) -> float:
@@ -259,7 +270,8 @@ def _write_any(path: Path, data, *, time_index: int | None = None):
                 "hdiff_momentum_mode, or damping/hyper-diffusion settings; pass these "
                 "options explicitly in Python (e.g. vertical_scheme / sigma_half / "
                 "hdiff_momentum_mode) or in the CLI (--vertical-scheme / "
-                "--hdiff-momentum-mode / --damping-preset / --pi-damping) when "
+                "--hdiff-momentum-mode / --damping-preset / --hdiff-order / "
+                "--hdiff-efold-sec / --pi-damping) when "
                 "importing from GRIB2, "
                 "or use NetCDF4 for lossless configuration round-trips.",
                 UserWarning,
@@ -342,11 +354,22 @@ def _write_any(path: Path, data, *, time_index: int | None = None):
         )
 
 
-def _write_model_output(model: DryLBM, path: Path, result: Mapping[str, Any]) -> None:
+def _write_model_output(
+    model: DryLBM,
+    path: Path,
+    result: Mapping[str, Any],
+    *,
+    time_origin: str | None = None,
+) -> None:
     if is_grib_path(path):
+        if time_origin is not None:
+            raise ValueError(
+                "--time-origin is only supported for NetCDF4 output; "
+                "GRIB2 output does not support time_origin"
+            )
         model.to_grib(path, result)
     else:
-        model.to_netcdf(path, result)
+        model.to_netcdf(path, result, time_origin=time_origin)
 
 
 def _add_model_run_args(
@@ -419,10 +442,22 @@ def _add_model_run_args(
         ),
     )
     subparser.add_argument(
-        "--precond-max-bytes",
-        type=int,
+        "--hdiff-order",
+        type=_c_int_range(0),
         default=None,
-        help="Maximum byte budget for steady-state preconditioner tables (default: 1 GiB)",
+        help=(
+            "Hyper-diffusion order p (integer >= 0, default: 2 for nabla^4; "
+            "preserved/defaulted from --basic-state metadata when omitted)"
+        ),
+    )
+    subparser.add_argument(
+        "--hdiff-efold-sec",
+        type=_finite_float,
+        default=None,
+        help=(
+            "Hyper-diffusion e-folding time [s] at wavenumber T (finite float; "
+            "<= 0 disables; preserved/defaulted from --basic-state metadata when omitted)"
+        ),
     )
     subparser.add_argument(
         "--pi-damping",
@@ -444,9 +479,12 @@ def _open_model(
     hdiff_momentum_mode: str | None = None,
     *,
     vertical_scheme: str | None = None,
+    hdiff_order: int | None = None,
+    hdiff_efold_sec: float | None = None,
     precond_max_bytes: int | None = None,
     pi_damping: float | None = None,
     spectral_truncate: bool = False,
+    transient_only: bool = False,
 ) -> DryLBM:
     extra_kwargs: dict[str, Any] = {}
     if damping_preset is not None:
@@ -455,10 +493,16 @@ def _open_model(
         extra_kwargs["vertical_scheme"] = vertical_scheme
     if hdiff_momentum_mode is not None:
         extra_kwargs["hdiff_momentum_mode"] = hdiff_momentum_mode
+    if hdiff_order is not None:
+        extra_kwargs["hdiff_order"] = hdiff_order
+    if hdiff_efold_sec is not None:
+        extra_kwargs["hdiff_efold_sec"] = hdiff_efold_sec
     if precond_max_bytes is not None:
         extra_kwargs["precond_max_bytes"] = precond_max_bytes
     if pi_damping is not None:
         extra_kwargs["pi_damping"] = pi_damping
+    if transient_only:
+        extra_kwargs["transient_only"] = True
 
     if basic_state is not None:
         if nlev is not None:
@@ -523,6 +567,11 @@ def _run_command(args: argparse.Namespace) -> int:
             raise ValueError(
                 "openlbm integrate requires at least one of --forcing or --initial-state"
             )
+        if args.cmd == "integrate" and args.time_origin is not None and is_grib_path(args.output):
+            raise ValueError(
+                "--time-origin is only supported for NetCDF4 output; "
+                "GRIB2 output does not support time_origin"
+            )
         with _open_model(
             args.basic_state,
             args.truncation,
@@ -531,9 +580,12 @@ def _run_command(args: argparse.Namespace) -> int:
             damping_preset=args.damping_preset,
             hdiff_momentum_mode=args.hdiff_momentum_mode,
             vertical_scheme=args.vertical_scheme,
-            precond_max_bytes=args.precond_max_bytes,
+            hdiff_order=args.hdiff_order,
+            hdiff_efold_sec=args.hdiff_efold_sec,
+            precond_max_bytes=args.precond_max_bytes if args.cmd == "solve" else None,
             pi_damping=args.pi_damping,
             spectral_truncate=args.spectral_truncate,
+            transient_only=args.cmd == "integrate" and _supports_transient_only_native(),
         ) as model:
             forcing = model.read_forcing(args.forcing) if args.forcing is not None else {}
             if args.cmd == "solve":
@@ -574,6 +626,7 @@ def _run_command(args: argparse.Namespace) -> int:
                         nsteps=args.nsteps,
                         scheme=args.scheme,
                         output_interval=args.output_interval,
+                        include_initial=args.include_initial,
                     )
                 except RuntimeError as exc:
                     if "non-finite" in str(exc).lower():
@@ -601,7 +654,12 @@ def _run_command(args: argparse.Namespace) -> int:
                     f"hdiff_momentum_mode={model.hdiff_momentum_mode.name.lower()}, "
                     f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
                 )
-            _write_model_output(model, args.output, res)
+            _write_model_output(
+                model,
+                args.output,
+                res,
+                time_origin=args.time_origin if args.cmd == "integrate" else None,
+            )
             print(summary)
             if args.cmd == "solve" and not info.converged:
                 extra = (
@@ -657,6 +715,12 @@ def main(argv: list[str] | None = None) -> int:
         "--restart", type=_c_int_range(1), default=30, help="GMRES Krylov restart size"
     )
     p_solve.add_argument(
+        "--precond-max-bytes",
+        type=int,
+        default=None,
+        help="Maximum byte budget for steady-state preconditioner tables (default: 1 GiB)",
+    )
+    p_solve.add_argument(
         "--allow-nonconverged",
         action="store_true",
         default=False,
@@ -683,6 +747,21 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Save trajectory every N steps (default: final snapshot only)",
     )
+    p_int.add_argument(
+        "--include-initial",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include t=0 initial snapshot in multi-step trajectory output (default: True)",
+    )
+    p_int.add_argument(
+        "--time-origin",
+        type=str,
+        default=None,
+        help=(
+            "CF-1.8 reference time origin for NetCDF4 trajectory output "
+            "(e.g. '2000-01-01 00:00:00')"
+        ),
+    )
     p_int.add_argument("--dt", type=_positive_finite_float, default=1800.0, help="Time step [s]")
     p_int.add_argument("--nsteps", type=_c_int_range(0), default=48, help="Number of time steps")
     p_int.add_argument("--scheme", choices=["semi_implicit", "rk4"], default="semi_implicit")
@@ -704,7 +783,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return _run_command(args)
-    except (ValueError, OSError, RuntimeError, ImportError, KeyError) as exc:
+    except KeyboardInterrupt:
+        if args.debug:
+            raise
+        print("openlbm: interrupted", file=sys.stderr)
+        return 130
+    except (ValueError, OSError, RuntimeError, ImportError, KeyError, TypeError) as exc:
         if args.debug:
             raise
         print(f"openlbm: error: {exc}", file=sys.stderr)

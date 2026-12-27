@@ -22,7 +22,9 @@ def test_all_workflows_yaml_and_release_gate():
         )  # preserve the YAML 1.2 'on' key
         assert "on" in docs[path.name] and docs[path.name]["jobs"]
     assert {"ci.yml", "lint.yml", "release.yml"} <= docs.keys()
-    proof_install = "python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26"
+    proof_install = (
+        "python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26 capstone==5.0.9"
+    )
     for doc in (docs["ci.yml"], docs["release.yml"]):
         steps = [step for job in doc["jobs"].values() for step in job.get("steps", [])]
         validators = [
