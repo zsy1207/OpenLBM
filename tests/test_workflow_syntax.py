@@ -644,10 +644,19 @@ def test_workflow_and_shell_lint_parity():
     assert lint_doc["permissions"] == {"contents": "read"}
     lint_steps = lint_doc["jobs"]["lint"]["steps"]
 
-    pip_step = next(s for s in lint_steps if "python -m pip install" in s.get("run", ""))
-    assert "shellcheck-py==0.12.0.1" in pip_step["run"]
+    py_cpp_pip_step = next(
+        s for s in lint_steps if s.get("name") == "Install Ruff, clang-format, and mypy"
+    )
+    for pinned_pkg in ("ruff==0.17.6", "clang-format==18.1.8", "mypy==2.4.1"):
+        assert pinned_pkg in py_cpp_pip_step["run"]
 
-    actionlint_step = next(s for s in lint_steps if s.get("name") == "Install actionlint")
+    actionlint_step = next(
+        s for s in lint_steps if s.get("name") == "Install actionlint and ShellCheck"
+    )
+    assert (
+        "python -m pip install --no-cache-dir --only-binary=:all: shellcheck-py==0.12.0.1"
+        in actionlint_step["run"]
+    )
     assert actionlint_step["env"]["ACTIONLINT_VERSION"] == "1.7.12"
     assert re.fullmatch(r"[0-9a-f]{64}", actionlint_step["env"]["ACTIONLINT_SHA256"])
     assert "sha256sum -c -" in actionlint_step["run"]
