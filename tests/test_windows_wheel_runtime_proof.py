@@ -332,6 +332,7 @@ def test_fake_pe_rejected_by_real_parser_when_available(tmp_path: Path):
 # Deliberate reviewed inventory; future C ABI additions require explicit review.
 EXPECTED_C_EXPORTS = frozenset(
     """openlbm_apply_operator
+openlbm_avx2_analysis_packed_enabled
 openlbm_avx2_analysis_panels_enabled
 openlbm_commit_prepared_basic_state
 openlbm_compute_residual_diagnostics
@@ -391,7 +392,7 @@ openlbm_vordiv_to_uv""".split()
 
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 56
+    assert len(EXPECTED_C_EXPORTS) == 57
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 

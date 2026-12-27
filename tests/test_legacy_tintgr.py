@@ -478,6 +478,10 @@ with DryLBM(
                     model._core.has_avx2_analysis_panels_enabled
                     and model._lib.openlbm_avx2_analysis_panels_enabled()
                 ),
+                "packed_enabled": bool(
+                    model._core.has_avx2_analysis_packed_enabled
+                    and model._lib.openlbm_avx2_analysis_packed_enabled()
+                ),
                 "sha256": stepper.configuration_sha256,
                 "same_mode_exact": same_mode_exact,
                 "curl_div_exact": curl_div_exact,
@@ -518,18 +522,26 @@ with DryLBM(
     res_auto = run_mode("auto")
     res_sse2 = run_mode("sse2")
     res_panels = run_mode("avx2-fma-panels", peer=res_default)
+    res_packed = run_mode("avx2-fma-packed", peer=res_default)
 
     assert not res_default["enabled"]
     assert not res_auto["enabled"]
     assert not res_sse2["enabled"]
+    assert not res_default["packed_enabled"]
+    assert not res_auto["packed_enabled"]
+    assert not res_sse2["packed_enabled"]
+    assert not res_panels["packed_enabled"]
+    assert not res_packed["enabled"]
     assert res_default["same_mode_exact"]
     assert res_auto["same_mode_exact"]
     assert res_sse2["same_mode_exact"]
     assert res_panels["same_mode_exact"]
+    assert res_packed["same_mode_exact"]
     assert res_default["curl_div_exact"]
     assert res_auto["curl_div_exact"]
     assert res_sse2["curl_div_exact"]
     assert res_panels["curl_div_exact"]
+    assert res_packed["curl_div_exact"]
     assert res_default["sha256"] == res_auto["sha256"] == res_sse2["sha256"]
     for key in ("current_spec", "previous_spec", "cur_p", "prev_p"):
         assert np.array_equal(
@@ -549,15 +561,33 @@ with DryLBM(
     else:
         assert res_panels["sha256"] == res_default["sha256"]
 
-    # Older native libraries lacking openlbm_avx2_analysis_panels_enabled must
-    # report disabled and retain the exact default configuration_sha256.
-    from openlbm.legacy_tintgr import _avx2_analysis_panels_enabled
+    if res_packed["packed_enabled"]:
+        assert res_packed["sha256"] != res_default["sha256"]
+        assert res_packed["sha256"] != res_panels["sha256"]
+        assert res_packed["peer_rejected"] is True
+        res_default_vs_packed = run_mode(None, peer=res_packed)
+        assert res_default_vs_packed["peer_rejected"] is True
+        res_packed_vs_panels = run_mode("avx2-fma-packed", peer=res_panels)
+        assert res_packed_vs_panels["peer_rejected"] is True
+        a = np.asarray(res_packed["current_spec"], dtype=np.float64)
+        b = np.asarray(res_default["current_spec"], dtype=np.float64)
+        rel_l2 = float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
+        assert rel_l2 < 1e-13
+    else:
+        assert res_packed["sha256"] == res_default["sha256"]
+
+    # Older native libraries lacking openlbm_avx2_analysis_panels_enabled or
+    # openlbm_avx2_analysis_packed_enabled must report disabled and retain the
+    # exact default configuration_sha256.
+    from openlbm.legacy_tintgr import _avx2_analysis_packed_enabled, _avx2_analysis_panels_enabled
 
     class _OldCore:
         has_avx2_analysis_panels_enabled = False
+        has_avx2_analysis_packed_enabled = False
 
     class _OldModel:
         _core = _OldCore()
         _lib = object()
 
     assert _avx2_analysis_panels_enabled(_OldModel()) is False
+    assert _avx2_analysis_packed_enabled(_OldModel()) is False

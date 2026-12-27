@@ -443,6 +443,12 @@ def test_registered_default_simd_receipt(driver, monkeypatch, selector):
     core.avx2_analysis_panels_enabled = lambda: True
     with pytest.raises(ValueError, match="opt-in native analysis panels active"):
         driver.default_simd_receipt(model, recorded)
+    core.avx2_analysis_panels_enabled = lambda: False
+    core.has_avx2_analysis_packed_enabled = True
+    core.avx2_analysis_packed_enabled = lambda: True
+    with pytest.raises(ValueError, match="opt-in native packed analysis active"):
+        driver.default_simd_receipt(model, recorded)
+    core.avx2_analysis_packed_enabled = lambda: False
     # The general loader's legacy fallback False is not an observation.
     core.has_avx2_analysis_panels_enabled = False
     core.avx2_analysis_panels_enabled = lambda: False
@@ -456,7 +462,9 @@ def test_registered_default_simd_receipt(driver, monkeypatch, selector):
         driver.default_simd_receipt(model, recorded)
 
 
-@pytest.mark.parametrize("setting", ["", "AUTO", "sse2", "avx2-fma-panels", "typo"])
+@pytest.mark.parametrize(
+    "setting", ["", "AUTO", "sse2", "avx2-fma-panels", "avx2-fma-packed", "typo"]
+)
 def test_formal_run_rejects_nondefault_simd_before_import(driver, monkeypatch, setting):
     monkeypatch.setenv("OPENLBM_SIMD", setting)
     with pytest.raises(ValueError, match="unset or auto"):

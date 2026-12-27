@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <type_traits>
@@ -374,6 +375,7 @@ void ZonalPreconditioner::build_zonal_profiles(const SpectralTransform& spec,
     const int nthreads = SpectralTransform::active_team_size(K_, in.cfg.num_threads);
     SpectralTransform::TeamScratchLease lease(spec, nthreads);
     std::vector<double> coeff_all(usz(nthreads) * nm);
+    std::vector<double> field_all(usz(nthreads) * n2d);
     std::vector<double> deta_all(usz(nthreads) * n2d);
     std::vector<double> dT_all(usz(nthreads) * n2d);
 
@@ -386,22 +388,39 @@ void ZonalPreconditioner::build_zonal_profiles(const SpectralTransform& spec,
         const std::size_t tid = 0;
 #endif
         double* coeff = coeff_all.data() + tid * nm;
+        double* field = field_all.data() + tid * n2d;
         double* deta_dy = deta_all.data() + tid * n2d;
         double* dT_dy = dT_all.data() + tid * n2d;
 
-        const std::size_t stride = in.bs.level_stride;
+        const std::size_t tile_size = in.bs.tile_size;
+        const std::size_t ntiles = in.bs.ntiles;
+        const std::size_t level_tile_stride = 7 * tile_size;
+        const std::size_t tile_stride = usz(K_) * level_tile_stride;
+        auto unpack_field = [&](int p, std::size_t field_idx, double* dst) noexcept {
+            const std::size_t level_field_off = usz(p) * level_tile_stride + field_idx * tile_size;
+            for (std::size_t tile = 0; tile < ntiles; ++tile) {
+                const std::size_t i0 = tile * tile_size;
+                const std::size_t len = std::min(tile_size, n2d - i0);
+                std::memcpy(dst + i0, in.bs.packed + tile * tile_stride + level_field_off,
+                            len * sizeof(double));
+            }
+        };
+
 #pragma omp for schedule(static)
-        for (int k = 0; k < K_; ++k) {
-            const double* uk = in.bs.u + usz(k) * stride;
-            spec.g2s_2d(in.bs.abs_vor + usz(k) * stride, coeff);
+        for (int p = 0; p < K_; ++p) {
+            const int k = grid_.top_to_bot[usz(p)];
+            unpack_field(p, 2, field); // abs_vor
+            spec.g2s_2d(field, coeff);
             spec.grad_2d(coeff, nullptr, deta_dy);
-            spec.g2s_2d(in.bs.T + usz(k) * stride, coeff);
+            unpack_field(p, 4, field); // T
+            spec.g2s_2d(field, coeff);
             spec.grad_2d(coeff, nullptr, dT_dy);
+            unpack_field(p, 0, field); // u
             for (int j = 0; j < nlat; ++j) {
                 const std::size_t row = usz(j) * usz(nlon);
                 double usum = 0.0, esum = 0.0, tsum = 0.0;
                 for (int i = 0; i < nlon; ++i) {
-                    usum += uk[row + usz(i)];
+                    usum += field[row + usz(i)];
                     esum += deta_dy[row + usz(i)];
                     tsum += dT_dy[row + usz(i)];
                 }

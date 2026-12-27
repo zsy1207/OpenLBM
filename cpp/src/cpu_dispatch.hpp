@@ -37,12 +37,23 @@ bool use_avx2_fma() noexcept;
 // override hook. Disabled by default to preserve established checkpoint identity.
 bool use_avx2_fma_analysis_panels() noexcept;
 
+// Returns true when the opted-in AVX2+FMA exact-order packed forward Legendre
+// analysis kernels should be used. Requires use_avx2_fma() == true,
+// use_avx2_fma_analysis_panels() == false, AND either
+// OPENLBM_SIMD="avx2-fma-packed" (case-insensitive) or the internal testing
+// override hook. Disabled by default to preserve established checkpoint identity.
+bool use_avx2_fma_analysis_packed() noexcept;
+
 // Internal hook for unit tests to force the baseline SSE2 path on AVX2 hardware.
 void set_force_baseline_for_testing(bool force_baseline) noexcept;
 
 // Internal hook for unit tests to enable/disable the opted-in AVX2+FMA
 // horizontal-reduction analysis panels on AVX2 hardware.
 void set_avx2_fma_analysis_panels_for_testing(bool enable) noexcept;
+
+// Internal hook for unit tests to enable/disable the opted-in AVX2+FMA
+// exact-order packed analysis kernels on AVX2 hardware.
+void set_avx2_fma_analysis_packed_for_testing(bool enable) noexcept;
 
 } // namespace openlbm::detail
 
@@ -61,16 +72,21 @@ void set_avx2_fma_analysis_panels_for_testing(bool enable) noexcept;
 #define OPENLBM_DETAIL_DISPATCH_CALL(kernel_name, args)                                            \
     return ::openlbm::detail::use_avx2_fma() ? ::openlbm::kernels::avx2::kernel_name args          \
                                              : ::openlbm::kernels::baseline::kernel_name args
-#define OPENLBM_DETAIL_DISPATCH_PANEL_CALL(kernel_name, panel_kernel_name, args)                   \
+#define OPENLBM_DETAIL_DISPATCH_PANEL_CALL(kernel_name, panel_kernel_name, packed_kernel_name,     \
+                                           args)                                                   \
     if (::openlbm::detail::use_avx2_fma_analysis_panels()) {                                       \
         return ::openlbm::kernels::avx2::panel_kernel_name args;                                   \
+    }                                                                                              \
+    if (::openlbm::detail::use_avx2_fma_analysis_packed()) {                                       \
+        return ::openlbm::kernels::avx2::packed_kernel_name args;                                  \
     }                                                                                              \
     OPENLBM_DETAIL_DISPATCH_CALL(kernel_name, args)
 #else
 #define OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(ret_type, kernel_name, params, qualifiers)
 #define OPENLBM_DETAIL_DISPATCH_CALL(kernel_name, args)                                            \
     return ::openlbm::kernels::baseline::kernel_name args
-#define OPENLBM_DETAIL_DISPATCH_PANEL_CALL(kernel_name, panel_kernel_name, args)                   \
+#define OPENLBM_DETAIL_DISPATCH_PANEL_CALL(kernel_name, panel_kernel_name, packed_kernel_name,     \
+                                           args)                                                   \
     return ::openlbm::kernels::baseline::kernel_name args
 #endif
 
@@ -108,24 +124,27 @@ void set_avx2_fma_analysis_panels_for_testing(bool enable) noexcept;
 #define OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(ret_type, dispatch_name, kernel_name, params, args)       \
     OPENLBM_DETAIL_DUAL_ISA_KERNEL(ret_type, dispatch_name, kernel_name, params, args, noexcept)
 
-// Declares a dual-ISA kernel plus an opt-in AVX2+FMA analysis-panel variant in
-// openlbm::kernels::avx2 (under OPENLBM_ENABLE_AVX2_DISPATCH) and defines its
-// inline runtime-dispatch wrapper in openlbm::detail. Must be invoked at global
-// namespace scope and terminated with a semicolon.
+// Declares a dual-ISA kernel plus opt-in AVX2+FMA analysis-panel and packed
+// variants in openlbm::kernels::avx2 (under OPENLBM_ENABLE_AVX2_DISPATCH) and
+// defines its inline runtime-dispatch wrapper in openlbm::detail. Must be
+// invoked at global namespace scope and terminated with a semicolon.
 #define OPENLBM_DETAIL_DUAL_ISA_PANEL_KERNEL(ret_type, dispatch_name, kernel_name,                 \
-                                             panel_kernel_name, params, args, qualifiers)          \
+                                             panel_kernel_name, packed_kernel_name, params, args,  \
+                                             qualifiers)                                           \
     OPENLBM_DETAIL_DECLARE_DUAL_ISA_KERNEL(ret_type, kernel_name, params, qualifiers)              \
     OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(ret_type, panel_kernel_name, params, qualifiers)            \
+    OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(ret_type, packed_kernel_name, params, qualifiers)           \
     namespace openlbm::detail {                                                                    \
     inline ret_type dispatch_name params qualifiers {                                              \
-        OPENLBM_DETAIL_DISPATCH_PANEL_CALL(kernel_name, panel_kernel_name, args);                  \
+        OPENLBM_DETAIL_DISPATCH_PANEL_CALL(kernel_name, panel_kernel_name, packed_kernel_name,     \
+                                           args);                                                  \
     }                                                                                              \
     }                                                                                              \
     static_assert(true)
 
-#define OPENLBM_DUAL_ISA_PANEL_KERNEL_NOEXCEPT(ret_type, dispatch_name, kernel_name,               \
-                                               panel_kernel_name, params, args)                    \
+#define OPENLBM_DUAL_ISA_PANEL_KERNEL_NOEXCEPT(                                                    \
+    ret_type, dispatch_name, kernel_name, panel_kernel_name, packed_kernel_name, params, args)     \
     OPENLBM_DETAIL_DUAL_ISA_PANEL_KERNEL(ret_type, dispatch_name, kernel_name, panel_kernel_name,  \
-                                         params, args, noexcept)
+                                         packed_kernel_name, params, args, noexcept)
 
 #endif // OPENLBM_CPU_DISPATCH_HPP

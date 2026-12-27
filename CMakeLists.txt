@@ -127,6 +127,7 @@ if(_openlbm_enable_avx2_dispatch)
     set(_openlbm_avx2_sources
         cpp/src/spectral_kernels_avx2.cpp
         cpp/src/spectral_panels_avx2.cpp
+        cpp/src/spectral_packed_avx2.cpp
         cpp/src/zonal_preconditioner_kernels_avx2.cpp
         cpp/src/operator_kernels_avx2.cpp
         cpp/src/solver_kernels_avx2.cpp
@@ -813,6 +814,8 @@ else()
             endif()
             add_test(NAME cpp_spectral_batch_test_avx2_fma_panels COMMAND cpp_spectral_batch_test)
             set_tests_properties(cpp_spectral_batch_test_avx2_fma_panels PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-panels")
+            add_test(NAME cpp_spectral_batch_test_avx2_fma_packed COMMAND cpp_spectral_batch_test)
+            set_tests_properties(cpp_spectral_batch_test_avx2_fma_packed PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-packed")
         endif()
         _openlbm_add_cpp_test(
             cpp_c_api_abi_test
@@ -839,6 +842,22 @@ else()
             set_tests_properties(cpp_simd_dispatch_test_sse2 PROPERTIES ENVIRONMENT "OPENLBM_SIMD=sse2")
             add_test(NAME cpp_simd_dispatch_test_avx2_fma_panels COMMAND cpp_simd_dispatch_test)
             set_tests_properties(cpp_simd_dispatch_test_avx2_fma_panels PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-panels")
+            add_test(NAME cpp_simd_dispatch_test_avx2_fma_packed COMMAND cpp_simd_dispatch_test)
+            set_tests_properties(cpp_simd_dispatch_test_avx2_fma_packed PROPERTIES ENVIRONMENT "OPENLBM_SIMD=avx2-fma-packed")
+        endif()
+        _openlbm_add_cpp_test(
+            cpp_packed_basic_state_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_packed_basic_state_test.cpp"
+            openlbm
+        )
+        if(TARGET cpp_packed_basic_state_test)
+            if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+                set_tests_properties(cpp_packed_basic_state_test PROPERTIES ENVIRONMENT_MODIFICATION "OPENLBM_SIMD=unset:")
+            else()
+                set_tests_properties(cpp_packed_basic_state_test PROPERTIES ENVIRONMENT "OPENLBM_SIMD=")
+            endif()
+            add_test(NAME cpp_packed_basic_state_test_sse2 COMMAND cpp_packed_basic_state_test)
+            set_tests_properties(cpp_packed_basic_state_test_sse2 PROPERTIES ENVIRONMENT "OPENLBM_SIMD=sse2")
         endif()
         if(TARGET openlbm_static)
             _openlbm_add_cpp_test(
