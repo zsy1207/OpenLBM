@@ -131,7 +131,7 @@ with DryLBM(truncation=3, nlev=3, num_threads=1) as model:
     zero_rates = np.zeros((k, t + 1))
     stepper = LegacyTwoLevelTime.from_model(
         model,
-        delta=600,
+        dt=600,
         radius=6.371e6,
         hydro=np.eye(k) * 100.0,
         temperature_divergence=np.eye(k) * 50.0,
@@ -164,6 +164,9 @@ with DryLBM(truncation=3, nlev=3, num_threads=1) as model:
     assert duration == 86400 - 600
     mean_pressure_anomaly_pa = weighted_pressure / duration
 ```
+
+*(Post-`0.2.0`, `main`)*: `dt` is the canonical stage-interval parameter name
+(`delta` remains accepted as a backward-compatible alias emitting `DeprecationWarning`).
 
 Keep the model's grid, coefficients, forcing and basic state fixed throughout
 a trajectory. A history belongs to the stepper that created it; caller
