@@ -1075,7 +1075,7 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatSlabBasis& Z, Float
 
     const int nthreads = (N >= 4096) ? std::max(1, budgeted_nthreads) : 1;
     const std::size_t slot_elems =
-        detail::checked_mul_size(kBasisTileSize, static_cast<std::size_t>(k_new));
+        detail::checked_mul_size(detail::kRecycleSubTileSize, static_cast<std::size_t>(k_new));
     const std::size_t per_thread_elems = detail::checked_mul_size(3, slot_elems);
     const std::size_t total_scratch_elems =
         detail::checked_mul_size(static_cast<std::size_t>(nthreads), per_thread_elems);

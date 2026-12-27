@@ -619,7 +619,17 @@ int main() {
             kSmallN, 40, true, static_cast<std::size_t>(gcrodr_max_recycle_depth(40, true)), 8);
         CHECK(bytes_8t > bytes_1t);
         const std::size_t k40_max = static_cast<std::size_t>(gcrodr_max_recycle_depth(40, true));
-        CHECK(bytes_8t - bytes_1t == 7 * 3 * kBasisTileSize * k40_max * sizeof(double));
+        CHECK(bytes_8t - bytes_1t ==
+              7 * 3 * openlbm::detail::kRecycleSubTileSize * k40_max * sizeof(double));
+
+        // A tight limit must not silently spend the saved worker memory on a different
+        // numerical restart. Freeze the previous planning boundary using its old 512-wide slots.
+        constexpr std::size_t n = 8192, nt = 4, m = 40;
+        const std::size_t compact = gcrodr_krylov_bytes(n, m, true, k40_max, nt);
+        const std::size_t old_plan = compact + 3 * nt * (512 - 64) * k40_max * sizeof(double);
+        const auto exact = compute_gcrodr_budget(n, 30, true, old_plan, nt);
+        CHECK(exact.m_mem_cap == static_cast<int>(m) && exact.peak_bytes == compact);
+        CHECK(compute_gcrodr_budget(n, 30, true, old_plan - 1, nt).m_mem_cap < static_cast<int>(m));
 
         // T42L20 grid: N = (3*20 + 1) * (42 + 1)^2 = 112789
         constexpr std::size_t kT42L20N = 112789;
@@ -631,9 +641,10 @@ int main() {
         CHECK(b_t42.k_max_allowed == gcrodr_max_recycle_depth(b_t42.m_mem_cap, true));
         CHECK(b_t42.peak_bytes <= kMaxGcroDrKrylovBytes);
         const int next_m = b_t42.m_mem_cap + 1;
-        CHECK(gcrodr_krylov_bytes(kT42L20N, static_cast<std::size_t>(next_m), true,
-                                  static_cast<std::size_t>(gcrodr_max_recycle_depth(next_m, true)),
-                                  4) > kMaxGcroDrKrylovBytes);
+        CHECK(openlbm::detail::gcrodr_restart_plan_bytes(
+                  kT42L20N, static_cast<std::size_t>(next_m), true,
+                  static_cast<std::size_t>(gcrodr_max_recycle_depth(next_m, true)),
+                  4) > kMaxGcroDrKrylovBytes);
 
         // Non-flexible (resting) has k_recycle == 0 and allows a wider subspace
         const GcroDrBudget b_t42_rest = compute_gcrodr_budget(kT42L20N, 60, false);
@@ -680,7 +691,7 @@ int main() {
             const std::size_t ritz_bytes =
                 (3 * (m + 1) * m + 5 * m * m + (2 * m + 1) * km + 3 * (m + 1)) * sizeof(double);
             const std::size_t worker_scratch_bytes =
-                3 * kPeakThreads * kBasisTileSize * km * sizeof(double);
+                3 * kPeakThreads * openlbm::detail::kRecycleSubTileSize * km * sizeof(double);
 
             const std::size_t actual_peak = ws.memory_bytes() + eq_scale_bytes + ortho_bytes +
                                             rec_partial_bytes + hess_bytes + ritz_bytes +
@@ -1026,7 +1037,8 @@ int main() {
         const std::size_t k_max = static_cast<std::size_t>(b_rec.k_max_allowed);
         const std::size_t nblk = (kRecN + kBasisTileSize - 1) / kBasisTileSize;
         const std::size_t expected_proj_elems = k_max * nblk;
-        const std::size_t expected_worker_elems = 3 * kRecThreads * kBasisTileSize * k_max;
+        const std::size_t expected_worker_elems =
+            3 * kRecThreads * openlbm::detail::kRecycleSubTileSize * k_max;
 
         GcroDrRecycleScratch scratch(kRecN, k_max, kRecThreads);
         CHECK(scratch.proj_partial.size() == expected_proj_elems);
@@ -1068,8 +1080,10 @@ int main() {
 
         // 12c. Small-N (n < 4096) caps worker scratch to 1 thread (strictly <= budgeted nthreads).
         GcroDrRecycleScratch small_scratch(512, k_max, kRecThreads);
-        CHECK(small_scratch.recycle_scratch.size() == 3 * kBasisTileSize * k_max);
-        CHECK(small_scratch.recycle_scratch.capacity() == 3 * kBasisTileSize * k_max);
+        CHECK(small_scratch.recycle_scratch.size() ==
+              3 * openlbm::detail::kRecycleSubTileSize * k_max);
+        CHECK(small_scratch.recycle_scratch.capacity() ==
+              3 * openlbm::detail::kRecycleSubTileSize * k_max);
         CHECK(small_scratch.memory_bytes() <= expected_scratch_bytes);
     }
 

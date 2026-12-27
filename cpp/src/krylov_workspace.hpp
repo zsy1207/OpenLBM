@@ -129,7 +129,7 @@ struct GcroDrRecycleScratch {
         const std::size_t nblk = (n == 0) ? 0 : (1 + (n - 1) / kBasisTileSize);
         const std::size_t nt = (n >= 4096) ? std::max<std::size_t>(1, nthreads) : 1;
         const std::size_t proj_elems = checked_mul_size(k_max_allowed, nblk);
-        const std::size_t worker_slot = checked_mul_size(kBasisTileSize, k_max_allowed);
+        const std::size_t worker_slot = checked_mul_size(kRecycleSubTileSize, k_max_allowed);
         const std::size_t worker_per_thread = checked_mul_size(3, worker_slot);
         const std::size_t worker_elems = checked_mul_size(nt, worker_per_thread);
 

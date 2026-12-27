@@ -313,10 +313,8 @@ void test_gcrodr_restart_tile_kernel_parity() {
     // Cover k_old == 0, k_old/k_new not divisible by 4, full tile (512), multi-subtile
     // with partial tail (649 = 512 + 137), and single partial sub-tile (19 < 64).
     const Case cases[] = {
-        {19, 0, 9, 5},
-        {137, 7, 6, 5},
-        {512, 5, 7, 7},
-        {649, 9, 8, 11},
+        {19, 0, 9, 5},  {64, 3, 6, 5},  {65, 3, 6, 5},
+        {137, 7, 6, 5}, {512, 5, 7, 7}, {649, 9, 8, 11},
     };
 
     for (const Case& c : cases) {
@@ -400,14 +398,21 @@ void test_gcrodr_restart_tile_kernel_parity() {
                 }
             }
 
-            const std::size_t slot = kBasisTileSize * static_cast<std::size_t>(c.k_new);
-            std::vector<double> scratch(3 * slot, 0.0);
+            const std::size_t slot =
+                openlbm::detail::kRecycleSubTileSize * static_cast<std::size_t>(c.k_new);
+            constexpr double guard = -0x1p82;
+            std::vector<double> scratch[3];
+            for (auto& panel : scratch)
+                panel.assign(slot + 2, guard);
             for (std::size_t blk = 0; blk < nblk; ++blk) {
                 const std::size_t b = blk * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, c.n - b);
                 dispatch_gcrodr_update_recycled_tile(
                     V, Z, V_tilde, c.k_old, m, c.k_new, Q_C.data(), c.k_new, P_k.data(), c.k_new, b,
-                    len, scratch.data(), scratch.data() + slot, scratch.data() + 2 * slot);
+                    len, scratch[0].data() + 1, scratch[1].data() + 1, scratch[2].data() + 1);
+                for (const auto& panel : scratch) {
+                    CHECK(panel.front() == guard && panel.back() == guard);
+                }
             }
 
             v_out.resize(c.n * static_cast<std::size_t>(c.k_new));
