@@ -3343,7 +3343,7 @@ def test_prepare_basic_state_rejects_over_budget_before_read_with_spies(
         v_lon.units = "degrees_east"
         v_lon[:] = lon
 
-        for name, units, fill in (
+        for name, units, val in (
             ("u", "m s-1", 10.0),
             ("v", "m s-1", 0.0),
             ("t", "K", 260.0),
@@ -3353,33 +3353,33 @@ def test_prepare_basic_state_rejects_over_budget_before_read_with_spies(
                 "f4",
                 ("level", "latitude", "longitude"),
                 zlib=True,
-                fill_value=fill,
             )
             v.units = units
-            v[:] = fill
+            v[:] = val
 
         v_ps = ds.createVariable(
             "sp",
             "f4",
             ("latitude", "longitude"),
             zlib=True,
-            fill_value=101325.0,
         )
         v_ps.units = "Pa"
         v_ps[:] = 101325.0
 
     # Cumulative float64 size of u, v, t is 3 * (4 * 8 * 16 * 8) = 12,288 bytes (+ sp = 13,312 B).
+    from xarray.backends.netCDF4_ import NetCDF4ArrayWrapper
+
     single_3d_bytes = nlev_in * nlat_in * nlon_in * 8
     nc_reads: list[str] = []
-    real_getitem = netCDF4.Variable.__getitem__
+    real_getitem = NetCDF4ArrayWrapper.__getitem__
 
-    def _spy_getitem(self, elem):
-        nc_reads.append(self.name)
-        return real_getitem(self, elem)
+    def _spy_getitem(self, key):
+        nc_reads.append(self.variable_name)
+        return real_getitem(self, key)
 
     # Budget fits two 3D fields but not the full request (late-stage sp / 3rd field pushes over):
     # whole-request preflight must deny before reading ANY data variable.
-    with mock.patch.object(netCDF4.Variable, "__getitem__", _spy_getitem):
+    with mock.patch.object(NetCDF4ArrayWrapper, "__getitem__", _spy_getitem):
         with pytest.raises(ValueError, match="max_bytes"):
             openlbm.prepare_basic_state(
                 nc_path, truncation=7, nlev=5, max_bytes=2 * single_3d_bytes
@@ -3390,7 +3390,7 @@ def test_prepare_basic_state_rejects_over_budget_before_read_with_spies(
     # whole-request preflight must still deny before reading ANY of u/v/t/sp.
     nc_reads.clear()
     coords_bytes = (nlev_in + nlat_in + nlon_in) * 8
-    with mock.patch.object(netCDF4.Variable, "__getitem__", _spy_getitem):
+    with mock.patch.object(NetCDF4ArrayWrapper, "__getitem__", _spy_getitem):
         with pytest.raises(ValueError, match="max_bytes"):
             openlbm.prepare_basic_state(
                 nc_path,
@@ -3399,6 +3399,12 @@ def test_prepare_basic_state_rejects_over_budget_before_read_with_spies(
                 max_bytes=3 * single_3d_bytes + coords_bytes + 64,
             )
     assert not ({"u", "v", "t", "sp"} & set(nc_reads))
+
+    # Sanity-check that the spy observes reads when the budget is sufficient.
+    nc_reads.clear()
+    with mock.patch.object(NetCDF4ArrayWrapper, "__getitem__", _spy_getitem):
+        openlbm.prepare_basic_state(nc_path, truncation=7, nlev=5, max_bytes=64 * 1024)
+    assert {"u", "v", "t", "sp"}.issubset(set(nc_reads))
 
     with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
         openlbm.prepare_basic_state(nc_path, truncation=7, nlev=5, max_bytes=0)
@@ -3485,13 +3491,14 @@ def test_prepare_basic_state_rejects_vlen_compound_and_non_numeric_before_read(
     """prepare_basic_state rejects VLType, CompoundType, and non-numeric variables pre-read."""
     import openlbm
     import xarray as xr
+    from xarray.backends.netCDF4_ import NetCDF4ArrayWrapper
 
     nc_reads: list[str] = []
-    real_getitem = netCDF4.Variable.__getitem__
+    real_getitem = NetCDF4ArrayWrapper.__getitem__
 
-    def _spy_getitem(self, elem):
-        nc_reads.append(self.name)
-        return real_getitem(self, elem)
+    def _spy_getitem(self, key):
+        nc_reads.append(self.variable_name)
+        return real_getitem(self, key)
 
     # 1. NetCDF4 VLType variable 'u'
     vlen_path = tmp_path / "reanalysis_vlen.nc"
@@ -3518,7 +3525,7 @@ def test_prepare_basic_state_rejects_vlen_compound_and_non_numeric_before_read(
         v_ps.units = "Pa"
         v_ps[:] = 101325.0
 
-    with mock.patch.object(netCDF4.Variable, "__getitem__", _spy_getitem):
+    with mock.patch.object(NetCDF4ArrayWrapper, "__getitem__", _spy_getitem):
         with pytest.raises(ValueError, match="variable-length"):
             openlbm.prepare_basic_state(vlen_path, truncation=7, nlev=5)
     assert not ({"u", "v", "t", "sp"} & set(nc_reads))
@@ -3550,7 +3557,7 @@ def test_prepare_basic_state_rejects_vlen_compound_and_non_numeric_before_read(
         v_ps[:] = np.zeros((4, 4), dtype=comp_dtype)
 
     nc_reads.clear()
-    with mock.patch.object(netCDF4.Variable, "__getitem__", _spy_getitem):
+    with mock.patch.object(NetCDF4ArrayWrapper, "__getitem__", _spy_getitem):
         with pytest.raises(ValueError, match="compound"):
             openlbm.prepare_basic_state(compound_path, truncation=7, nlev=5)
     assert not ({"u", "v", "t", "sp"} & set(nc_reads))
