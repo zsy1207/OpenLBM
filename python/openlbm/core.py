@@ -68,6 +68,13 @@ class VerticalScheme(IntEnum):
     ARAKAWA_SUAREZ = 2
 
 
+class GridSizingMode(IntEnum):
+    """Automatic default Gaussian grid sizing policy when ``nlat=0`` or ``nlon=0``."""
+
+    SMOOTH = 0
+    LEGACY_POW2 = 1
+
+
 OPENLBM_CONFIG_V2_ABI_VERSION = 2
 
 
@@ -124,16 +131,27 @@ class OpenLBMConfigV2(ctypes.Structure):
         ("vertical_scheme", ctypes.c_int),
         ("allow_aliased_grid", ctypes.c_int),
         ("hdiff_momentum_mode", ctypes.c_int),
+        ("_reserved_grid_sizing_pad", ctypes.c_int),
+        ("grid_sizing_mode", ctypes.c_int),
     ]
 
 
 class _OpenLBMConfigV2PreHdiff(ctypes.Structure):
     """Pre-``hdiff_momentum_mode`` (#34/#35, 160-byte on 64-bit) prefix of ``OpenLBMConfigV2``."""
 
-    _fields_ = OpenLBMConfigV2._fields_[:-1]
+    _fields_ = OpenLBMConfigV2._fields_[:-3]
 
 
 OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE = ctypes.sizeof(_OpenLBMConfigV2PreHdiff)
+
+
+class _OpenLBMConfigV2PreGridSizing(ctypes.Structure):
+    """Pre-``grid_sizing_mode`` (168-byte on 64-bit) prefix of ``OpenLBMConfigV2``."""
+
+    _fields_ = OpenLBMConfigV2._fields_[:-2]
+
+
+OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE = ctypes.sizeof(_OpenLBMConfigV2PreGridSizing)
 
 
 class OpenLBMSolveInfo(ctypes.Structure):
@@ -331,6 +349,7 @@ class OpenLBMLib:
         self.has_create_v2_transient: bool = False
         self.has_vertical_grid: bool = False
         self.has_hdiff_momentum_mode: bool = False
+        self.has_grid_sizing_mode: bool = False
         self.has_avx2_analysis_panels_enabled: bool = False
         self.has_avx2_analysis_packed_enabled: bool = False
         self.has_get_num_threads: bool = False
@@ -558,6 +577,8 @@ class OpenLBMLib:
         self.has_hdiff_momentum_mode = self._bind_optional(
             "openlbm_get_hdiff_momentum_mode", [c_vp], c_i
         )
+
+        self.has_grid_sizing_mode = self._bind_optional("openlbm_get_grid_sizing_mode", [c_vp], c_i)
 
         self.has_get_num_threads = self._bind_optional("openlbm_get_num_threads", [c_vp], c_i)
 

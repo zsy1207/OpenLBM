@@ -99,6 +99,9 @@ static int check_guards(const GuardedSolveInfo* g, const char* label) {
     return 0;
 }
 
+size_t v01_sizeof_config(void) {
+    return sizeof(OpenLBMConfig);
+}
 size_t v01_sizeof_solve_info(void) {
     return sizeof(OpenLBMSolveInfo);
 }
@@ -243,6 +246,26 @@ int run_v01_caller_checks(void) {
         fprintf(stderr, "FAIL: integrate_grid unexpected info\n");
         rc = 1;
         goto cleanup;
+    }
+
+    /* 6. v0.1 openlbm_create preserves legacy power-of-two default grid sizing (T63 -> 128x256) */
+    {
+        OpenLBMConfig cfg63;
+        openlbm_default_config(&cfg63, 63, 2);
+        OpenLBMHandle* h63 = openlbm_create(&cfg63);
+        if (!h63) {
+            fprintf(stderr, "FAIL: v0.1 openlbm_create T63L2 returned NULL\n");
+            rc = 1;
+            goto cleanup;
+        }
+        const int lat63 = openlbm_get_nlat(h63);
+        const int lon63 = openlbm_get_nlon(h63);
+        openlbm_destroy(h63);
+        if (lat63 != 128 || lon63 != 256) {
+            fprintf(stderr, "FAIL: v0.1 T63 expected legacy 128x256, got %dx%d\n", lat63, lon63);
+            rc = 1;
+            goto cleanup;
+        }
     }
 
 cleanup:

@@ -34,14 +34,13 @@ from .io import (
     _GRID_RELATIVE_WIND_STANDARD_NAMES,
     DEFAULT_MAX_IO_BYTES,
     _DatasetByteBudget,
-    _extract_backend_datatype,
     _grid_relative_wind_reason,
     _has_numeric_dtype,
     _import_xarray,
     _parse_unit,
-    _resolve_numeric_np_dtype,
     _validate_max_bytes,
     _validate_numeric_dtype,
+    _validate_time_coord_backend_dtype,
     to_xarray,
     write_netcdf,
 )
@@ -401,19 +400,18 @@ def _preflight_time_coord(
 ) -> None:
     """Validate time-coordinate dtype/shape and charge ``budget`` before reading ``.values``."""
     shape = tuple(int(d) for d in getattr(tcoord, "shape", ()))
-    backend_dt = _extract_backend_datatype(tcoord, name=tdim)
-    if backend_dt is not None:
-        _resolve_numeric_np_dtype(backend_dt, name=tdim)
-
     is_numeric = _has_numeric_dtype(tcoord)
-    if not is_numeric:
+    time_element_bytes: int | None = None
+    if is_numeric:
+        _validate_numeric_dtype(tcoord, name=tdim)
+    else:
         raw_dtype = getattr(tcoord, "dtype", None)
         if raw_dtype is not None and (
             np.issubdtype(raw_dtype, np.datetime64)
             or np.issubdtype(raw_dtype, np.timedelta64)
             or np.dtype(raw_dtype).kind == "O"
         ):
-            pass
+            time_element_bytes = _validate_time_coord_backend_dtype(tcoord, name=tdim)
         else:
             _validate_numeric_dtype(tcoord, name=tdim)
 
@@ -427,7 +425,7 @@ def _preflight_time_coord(
             if is_numeric:
                 budget.charge(tdim, tcoord, shape=shape)
             else:
-                budget.charge(tdim, shape=shape)
+                budget.charge(tdim, shape=shape, element_bytes=time_element_bytes)
             if key is not None and charged is not None:
                 charged.add(key)
 
@@ -3263,6 +3261,32 @@ def _prepare_basic_state_with_diagnostics(
                 "levels match the atmosphere."
             )
 
+        # Preflight all selected 3D variables, surface pressure(s), coordinates,
+        # hybrid coefficients, and optional surface anchors against numeric dtype
+        # rules and the shared cumulative byte budget BEFORE any `.values` array
+        # is materialized or decompressed.
+        for ds_3d, vname in ((ds_u, resolved_u), (ds_v, resolved_v), (ds_t, resolved_t)):
+            _preflight_3d_field(
+                ds_3d,
+                vname,
+                time_index=time_index,
+                is_hybrid=is_hybrid,
+                ap_var=ap_var,
+                a_var=a_var,
+                b_var=b_var,
+                p0_var=p0_var,
+                p0=p0,
+                budget=budget,
+                charged=charged,
+            )
+        for _, ds_d, ps_term in declared_ps_to_extract:
+            _preflight_2d_field(
+                ds_d, ps_term, time_index=time_index, budget=budget, charged=charged
+            )
+        _preflight_2d_field(
+            ds_ps, resolved_ps, time_index=time_index, budget=budget, charged=charged
+        )
+
         sfc_ds: xr.Dataset | None = None
         resolved_t2m: str | None = None
         resolved_u10: str | None = None
@@ -3327,37 +3351,6 @@ def _prepare_basic_state_with_diagnostics(
             _reject_grid_relative_wind(resolved_u10, dict(sfc_ds[resolved_u10].attrs))
             _reject_grid_relative_wind(resolved_v10, dict(sfc_ds[resolved_v10].attrs))
 
-        # Preflight all selected variables, coordinates, anchors, and hybrid coefficients
-        # against numeric dtype rules and the shared cumulative byte budget BEFORE any
-        # `.values` array is materialized or decompressed.
-        for ds_3d, vname in ((ds_u, resolved_u), (ds_v, resolved_v), (ds_t, resolved_t)):
-            _preflight_3d_field(
-                ds_3d,
-                vname,
-                time_index=time_index,
-                is_hybrid=is_hybrid,
-                ap_var=ap_var,
-                a_var=a_var,
-                b_var=b_var,
-                p0_var=p0_var,
-                p0=p0,
-                budget=budget,
-                charged=charged,
-            )
-        for _, ds_d, ps_term in declared_ps_to_extract:
-            _preflight_2d_field(
-                ds_d, ps_term, time_index=time_index, budget=budget, charged=charged
-            )
-        _preflight_2d_field(
-            ds_ps, resolved_ps, time_index=time_index, budget=budget, charged=charged
-        )
-        if effective_use_surface_anchors:
-            assert (  # noqa: S101
-                sfc_ds is not None
-                and resolved_t2m is not None
-                and resolved_u10 is not None
-                and resolved_v10 is not None
-            )
             for anchor_name in (resolved_t2m, resolved_u10, resolved_v10):
                 _preflight_2d_field(
                     sfc_ds, anchor_name, time_index=time_index, budget=budget, charged=charged

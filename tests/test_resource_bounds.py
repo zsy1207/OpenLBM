@@ -2862,14 +2862,309 @@ with DryLBM(truncation=42, nlev=20, num_threads=4) as model:
     )
 
 
-def test_prepare_basic_state_rejects_oversized_compressed_netcdf_before_read(
+def test_integrate_trajectory_rejects_over_budget_before_allocation() -> None:
+    """Over-budget multi-step trajectories raise ValueError in O(1) before any allocation."""
+    with DryLBM(truncation=21, nlev=20, num_threads=1) as model:
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        progress_events: list[dict[str, object]] = []
+
+        with (
+            mock.patch.object(
+                model, "_initial_state_to_spec", side_effect=AssertionError("must not run")
+            ),
+            mock.patch.object(
+                model, "state_grid_to_spec", side_effect=AssertionError("must not run")
+            ),
+        ):
+            # 2,000,001 snapshots on T21L20 (~610 GiB) must raise ValueError, not MemoryError
+            with pytest.raises(ValueError, match="exceeding max_bytes"):
+                model.integrate(
+                    forcing_T=forcing_T,
+                    nsteps=2_000_000,
+                    output_interval=1,
+                    progress=progress_events.append,
+                )
+
+            # INT32_MAX steps with output_interval=1 must fail in O(1) without building a list
+            with pytest.raises(ValueError, match="exceeding max_bytes"):
+                model.integrate(
+                    forcing_T=forcing_T,
+                    nsteps=2_147_483_647,
+                    output_interval=1,
+                    progress=progress_events.append,
+                )
+
+        assert progress_events == []
+
+
+def test_integrate_trajectory_max_bytes_boundary_and_edge_cases() -> None:
+    """Verify exact trajectory byte accounting, max_bytes=None opt-out, and edge cases."""
+    with DryLBM(truncation=7, nlev=5, num_threads=1) as model:
+        forcing_T = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T[2, model.nlat // 2, 0] = 1e-5
+        per_snap_bytes = (((5 * model.nlev + 1) * model.nlat * model.nlon) + 1) * 8
+
+        # Uneven final chunk: nsteps=10, output_interval=4 -> chunks 4, 4, 2 (nchunks=3, ntime=4)
+        exact_bytes_incl = 4 * per_snap_bytes
+        with pytest.raises(ValueError, match="exceeding max_bytes"):
+            model.integrate(
+                forcing_T=forcing_T,
+                dt=1800.0,
+                nsteps=10,
+                output_interval=4,
+                include_initial=True,
+                max_bytes=exact_bytes_incl - 1,
+            )
+
+        res_exact = model.integrate(
+            forcing_T=forcing_T,
+            dt=1800.0,
+            nsteps=10,
+            output_interval=4,
+            include_initial=True,
+            max_bytes=exact_bytes_incl,
+        )
+        res_unbounded = model.integrate(
+            forcing_T=forcing_T,
+            dt=1800.0,
+            nsteps=10,
+            output_interval=4,
+            include_initial=True,
+            max_bytes=None,
+        )
+        assert res_exact["u"].shape == (4, model.nlev, model.nlat, model.nlon)
+        np.testing.assert_array_equal(res_exact["time"], np.array([0.0, 7200.0, 14400.0, 18000.0]))
+        for key in ("u", "v", "vor", "div", "T", "ps", "time"):
+            np.testing.assert_array_equal(res_exact[key], res_unbounded[key])
+        actual_nbytes = sum(
+            res_exact[k].nbytes for k in ("u", "v", "vor", "div", "T", "ps", "time")
+        )
+        assert actual_nbytes == exact_bytes_incl
+
+        # include_initial=False -> ntime=3
+        exact_bytes_excl = 3 * per_snap_bytes
+        with pytest.raises(ValueError, match="exceeding max_bytes"):
+            model.integrate(
+                forcing_T=forcing_T,
+                dt=1800.0,
+                nsteps=10,
+                output_interval=4,
+                include_initial=False,
+                max_bytes=exact_bytes_excl - 1,
+            )
+        res_excl = model.integrate(
+            forcing_T=forcing_T,
+            dt=1800.0,
+            nsteps=10,
+            output_interval=4,
+            include_initial=False,
+            max_bytes=exact_bytes_excl,
+        )
+        assert res_excl["u"].shape == (3, model.nlev, model.nlat, model.nlon)
+        np.testing.assert_array_equal(res_excl["time"], np.array([7200.0, 14400.0, 18000.0]))
+
+        # nsteps=0 edge cases
+        with pytest.raises(ValueError, match="exceeding max_bytes"):
+            model.integrate(
+                forcing_T=forcing_T,
+                dt=1800.0,
+                nsteps=0,
+                output_interval=4,
+                include_initial=True,
+                max_bytes=per_snap_bytes - 1,
+            )
+        res_zero = model.integrate(
+            forcing_T=forcing_T,
+            dt=1800.0,
+            nsteps=0,
+            output_interval=4,
+            include_initial=True,
+            max_bytes=per_snap_bytes,
+        )
+        assert res_zero["u"].shape == (1, model.nlev, model.nlat, model.nlon)
+        np.testing.assert_array_equal(res_zero["time"], np.array([0.0]))
+
+        with pytest.raises(ValueError, match="nsteps must be >= 1"):
+            model.integrate(
+                forcing_T=forcing_T,
+                dt=1800.0,
+                nsteps=0,
+                output_interval=4,
+                include_initial=False,
+            )
+
+        # Single-snapshot mode (output_interval=None) is unaffected by trajectory max_bytes
+        res_single = model.integrate(
+            forcing_T=forcing_T,
+            dt=1800.0,
+            nsteps=2,
+            output_interval=None,
+            max_bytes=1,
+        )
+        assert res_single["u"].shape == (model.nlev, model.nlat, model.nlon)
+
+        # Invalid max_bytes values are rejected
+        for bad_limit in (0, -1, True, False, 1.5, "100"):
+            with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+                model.integrate(
+                    forcing_T=forcing_T,
+                    dt=1800.0,
+                    nsteps=2,
+                    output_interval=1,
+                    max_bytes=bad_limit,  # type: ignore[arg-type]
+                )
+
+
+def test_cli_integrate_trajectory_memory_budget(tmp_path: Path) -> None:
+    """CLI `openlbm integrate` rejects over-budget trajectories cleanly and supports --max-bytes."""
+    cli = resolve_openlbm_cli()
+
+    # 1) T21L20 proof check: nsteps=2_000_000, output_interval=1 exits 1 without MemoryError
+    forcing_t21 = tmp_path / "forcing_t21l20.nc"
+    with DryLBM(truncation=21, nlev=20, num_threads=1) as m21:
+        q21 = np.zeros((m21.nlev, m21.nlat, m21.nlon), dtype=np.float64)
+        write_netcdf(forcing_t21, {"forcing_T": q21}, sigma=m21.sigma, lat=m21.lat, lon=m21.lon)
+
+    out_big = tmp_path / "out_big.nc"
+    proc_big = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "21",
+            "-L",
+            "20",
+            "-j",
+            "1",
+            "--forcing",
+            str(forcing_t21),
+            "--nsteps",
+            "2000000",
+            "--output-interval",
+            "1",
+            "--output",
+            str(out_big),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_big.returncode == 1
+    assert "openlbm: error:" in proc_big.stderr
+    assert "max_bytes" in proc_big.stderr
+    assert "MemoryError" not in proc_big.stderr
+    assert "Traceback" not in proc_big.stderr
+    assert not out_big.exists()
+
+    # 2) T7L5 --max-bytes override: too small fails, exact succeeds, invalid <= 0 fails
+    forcing_t7 = tmp_path / "forcing_t7l5.nc"
+    with DryLBM(truncation=7, nlev=5, num_threads=1) as m7:
+        q7 = np.zeros((m7.nlev, m7.nlat, m7.nlon), dtype=np.float64)
+        q7[2, m7.nlat // 2, 0] = 1e-5
+        write_netcdf(forcing_t7, {"forcing_T": q7}, sigma=m7.sigma, lat=m7.lat, lon=m7.lon)
+        per_snap_bytes = (((5 * m7.nlev + 1) * m7.nlat * m7.nlon) + 1) * 8
+
+    # nsteps=4, output_interval=2, include_initial=True -> 3 snapshots
+    exact_bytes = 3 * per_snap_bytes
+    out_small_fail = tmp_path / "out_small_fail.nc"
+    proc_too_small = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "7",
+            "-L",
+            "5",
+            "-j",
+            "1",
+            "--forcing",
+            str(forcing_t7),
+            "--nsteps",
+            "4",
+            "--output-interval",
+            "2",
+            "--max-bytes",
+            str(exact_bytes - 1),
+            "--output",
+            str(out_small_fail),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_too_small.returncode == 1
+    assert "openlbm: error:" in proc_too_small.stderr
+    assert "max_bytes" in proc_too_small.stderr
+    assert not out_small_fail.exists()
+
+    out_ok = tmp_path / "out_ok.nc"
+    proc_ok = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "-T",
+            "7",
+            "-L",
+            "5",
+            "-j",
+            "1",
+            "--forcing",
+            str(forcing_t7),
+            "--nsteps",
+            "4",
+            "--output-interval",
+            "2",
+            "--max-bytes",
+            str(exact_bytes),
+            "--output",
+            str(out_ok),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, f"stderr:\n{proc_ok.stderr}\nstdout:\n{proc_ok.stdout}"
+    assert out_ok.exists()
+
+    for bad_flag in ("0", "-1"):
+        proc_bad = subprocess.run(
+            [
+                *cli,
+                "integrate",
+                "-T",
+                "7",
+                "-L",
+                "5",
+                "-j",
+                "1",
+                "--forcing",
+                str(forcing_t7),
+                "--nsteps",
+                "2",
+                "--max-bytes",
+                bad_flag,
+                "--output",
+                str(tmp_path / f"out_bad_{bad_flag}.nc"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_bad.returncode == 1
+        assert "openlbm: error:" in proc_bad.stderr
+        assert "max_bytes" in proc_bad.stderr
+
+
+def test_prepare_basic_state_rejects_over_budget_before_read_with_spies(
     tmp_path: Path,
 ) -> None:
-    """prepare_basic_state rejects a compressed NetCDF4 bomb (>512 MiB float64) before reading."""
+    """prepare_basic_state rejects over-budget inputs pre-read using small files and metadata spies."""
     import openlbm
+    import xarray as xr
 
-    nc_path = tmp_path / "reanalysis_bomb.nc"
-    nlev_in, nlat_in, nlon_in = 12, 1024, 2048
+    # 1. Small controlled compressed NetCDF4 file with a test-local budget and NetCDF4 read spy.
+    nc_path = tmp_path / "reanalysis_small_compressed.nc"
+    nlev_in, nlat_in, nlon_in = 4, 8, 16
     plev = np.linspace(100.0, 1000.0, nlev_in, dtype=np.float64)
     lat = np.linspace(90.0, -90.0, nlat_in, dtype=np.float64)
     lon = np.linspace(0.0, 360.0, nlon_in, endpoint=False, dtype=np.float64)
@@ -2899,26 +3194,23 @@ def test_prepare_basic_state_rejects_oversized_compressed_netcdf_before_read(
                 "f4",
                 ("level", "latitude", "longitude"),
                 zlib=True,
-                complevel=9,
                 fill_value=fill,
             )
             v.units = units
-            v[0, 0, 0] = fill
+            v[:] = fill
 
         v_ps = ds.createVariable(
             "sp",
             "f4",
             ("latitude", "longitude"),
             zlib=True,
-            complevel=9,
             fill_value=101325.0,
         )
         v_ps.units = "Pa"
-        v_ps[0, 0] = 101325.0
+        v_ps[:] = 101325.0
 
-    # Compressed file on disk is tiny, while uncompressed float64 total is 592 MiB > 512 MiB.
-    assert nc_path.stat().st_size < 5 * 1024 * 1024
-
+    # Cumulative float64 size of u, v, t is 3 * (4 * 8 * 16 * 8) = 12,288 bytes (+ sp = 13,312 B).
+    single_3d_bytes = nlev_in * nlat_in * nlon_in * 8
     nc_reads: list[str] = []
     real_getitem = netCDF4.Variable.__getitem__
 
@@ -2926,16 +3218,85 @@ def test_prepare_basic_state_rejects_oversized_compressed_netcdf_before_read(
         nc_reads.append(self.name)
         return real_getitem(self, elem)
 
+    # Budget fits two 3D fields but not the full request (late-stage sp / 3rd field pushes over):
+    # whole-request preflight must deny before reading ANY data variable.
     with mock.patch.object(netCDF4.Variable, "__getitem__", _spy_getitem):
         with pytest.raises(ValueError, match="max_bytes"):
-            openlbm.prepare_basic_state(nc_path, truncation=21, nlev=5)
+            openlbm.prepare_basic_state(
+                nc_path, truncation=7, nlev=5, max_bytes=2 * single_3d_bytes
+            )
+    assert not ({"u", "v", "t", "sp"} & set(nc_reads))
+
+    # Budget fits all 3D fields + coords, but late-stage `sp` pushes cumulative size over budget:
+    # whole-request preflight must still deny before reading ANY of u/v/t/sp.
+    nc_reads.clear()
+    coords_bytes = (nlev_in + nlat_in + nlon_in) * 8
+    with mock.patch.object(netCDF4.Variable, "__getitem__", _spy_getitem):
+        with pytest.raises(ValueError, match="max_bytes"):
+            openlbm.prepare_basic_state(
+                nc_path,
+                truncation=7,
+                nlev=5,
+                max_bytes=3 * single_3d_bytes + coords_bytes + 64,
+            )
     assert not ({"u", "v", "t", "sp"} & set(nc_reads))
 
     with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
-        openlbm.prepare_basic_state(nc_path, truncation=21, nlev=5, max_bytes=0)
+        openlbm.prepare_basic_state(nc_path, truncation=7, nlev=5, max_bytes=0)
 
     with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
-        openlbm.prepare_basic_state(nc_path, truncation=21, nlev=5, max_bytes=True)
+        openlbm.prepare_basic_state(nc_path, truncation=7, nlev=5, max_bytes=True)
+
+    # 2. Metadata-only lazy xarray spy verifying DEFAULT_MAX_IO_BYTES (512 MiB) with 0 allocation.
+    from xarray.backends import BackendArray
+    from xarray.core import indexing
+
+    spy_reads: list[str] = []
+
+    class _MetadataOnlySpyArray(BackendArray):
+        def __init__(self, name: str, shape: tuple[int, ...], dtype: np.dtype) -> None:
+            self._name = name
+            self.shape = shape
+            self.dtype = dtype
+
+        def __getitem__(self, key):
+            spy_reads.append(self._name)
+            raise AssertionError(f"Unexpected data read on '{self._name}' during preflight")
+
+    big_shape = (12, 1024, 2048)  # 3 * 192 MiB + 16 MiB = 592 MiB float64 > 512 MiB default
+    f4 = np.dtype(np.float32)
+    ds_big_meta = xr.Dataset(
+        data_vars={
+            "u": xr.Variable(
+                ("level", "latitude", "longitude"),
+                indexing.LazilyIndexedArray(_MetadataOnlySpyArray("u", big_shape, f4)),
+                {"units": "m s-1"},
+            ),
+            "v": xr.Variable(
+                ("level", "latitude", "longitude"),
+                indexing.LazilyIndexedArray(_MetadataOnlySpyArray("v", big_shape, f4)),
+                {"units": "m s-1"},
+            ),
+            "t": xr.Variable(
+                ("level", "latitude", "longitude"),
+                indexing.LazilyIndexedArray(_MetadataOnlySpyArray("t", big_shape, f4)),
+                {"units": "K"},
+            ),
+            "sp": xr.Variable(
+                ("latitude", "longitude"),
+                indexing.LazilyIndexedArray(_MetadataOnlySpyArray("sp", (1024, 2048), f4)),
+                {"units": "Pa"},
+            ),
+        },
+        coords={
+            "level": ("level", np.linspace(100.0, 1000.0, 12), {"units": "hPa"}),
+            "latitude": ("latitude", np.linspace(90.0, -90.0, 1024)),
+            "longitude": ("longitude", np.linspace(0.0, 360.0, 2048, endpoint=False)),
+        },
+    )
+    with pytest.raises(ValueError, match="max_bytes"):
+        openlbm.prepare_basic_state(ds_big_meta, truncation=21, nlev=5)
+    assert spy_reads == []
 
 
 def test_prepare_basic_state_max_bytes_override_and_none(tmp_path: Path) -> None:
@@ -2966,6 +3327,13 @@ def test_prepare_basic_state_rejects_vlen_compound_and_non_numeric_before_read(
     import openlbm
     import xarray as xr
 
+    nc_reads: list[str] = []
+    real_getitem = netCDF4.Variable.__getitem__
+
+    def _spy_getitem(self, elem):
+        nc_reads.append(self.name)
+        return real_getitem(self, elem)
+
     # 1. NetCDF4 VLType variable 'u'
     vlen_path = tmp_path / "reanalysis_vlen.nc"
     with netCDF4.Dataset(str(vlen_path), "w", format="NETCDF4") as ds:
@@ -2991,10 +3359,12 @@ def test_prepare_basic_state_rejects_vlen_compound_and_non_numeric_before_read(
         v_ps.units = "Pa"
         v_ps[:] = 101325.0
 
-    with pytest.raises(ValueError, match="variable-length"):
-        openlbm.prepare_basic_state(vlen_path, truncation=7, nlev=5)
+    with mock.patch.object(netCDF4.Variable, "__getitem__", _spy_getitem):
+        with pytest.raises(ValueError, match="variable-length"):
+            openlbm.prepare_basic_state(vlen_path, truncation=7, nlev=5)
+    assert not ({"u", "v", "t", "sp"} & set(nc_reads))
 
-    # 2. NetCDF4 CompoundType variable 'u'
+    # 2. NetCDF4 CompoundType variable on late-stage 'sp' must fail before reading u/v/t/sp
     compound_path = tmp_path / "reanalysis_compound.nc"
     with netCDF4.Dataset(str(compound_path), "w", format="NETCDF4") as ds:
         ds.createDimension("level", 2)
@@ -3007,21 +3377,24 @@ def test_prepare_basic_state_rejects_vlen_compound_and_non_numeric_before_read(
         v_lat[:] = np.linspace(90.0, -90.0, 4)
         v_lon = ds.createVariable("longitude", "f8", ("longitude",))
         v_lon[:] = np.linspace(0.0, 270.0, 4)
-        comp_dtype = np.dtype([("a", "f8"), ("b", "f8")])
-        comp_t = ds.createCompoundType(comp_dtype, "pair_t")
-        v_u = ds.createVariable("u", comp_t, ("level", "latitude", "longitude"))
-        v_u[:] = np.zeros((2, 4, 4), dtype=comp_dtype)
+        v_u = ds.createVariable("u", "f8", ("level", "latitude", "longitude"))
+        v_u[:] = 10.0
         v_v = ds.createVariable("v", "f8", ("level", "latitude", "longitude"))
         v_v[:] = 0.0
         v_t = ds.createVariable("t", "f8", ("level", "latitude", "longitude"))
         v_t.units = "K"
         v_t[:] = 260.0
-        v_ps = ds.createVariable("sp", "f8", ("latitude", "longitude"))
+        comp_dtype = np.dtype([("a", "f8"), ("b", "f8")])
+        comp_t = ds.createCompoundType(comp_dtype, "pair_t")
+        v_ps = ds.createVariable("sp", comp_t, ("latitude", "longitude"))
         v_ps.units = "Pa"
-        v_ps[:] = 101325.0
+        v_ps[:] = np.zeros((4, 4), dtype=comp_dtype)
 
-    with pytest.raises(ValueError, match="compound"):
-        openlbm.prepare_basic_state(compound_path, truncation=7, nlev=5)
+    nc_reads.clear()
+    with mock.patch.object(netCDF4.Variable, "__getitem__", _spy_getitem):
+        with pytest.raises(ValueError, match="compound"):
+            openlbm.prepare_basic_state(compound_path, truncation=7, nlev=5)
+    assert not ({"u", "v", "t", "sp"} & set(nc_reads))
 
     # 3. Lazy xarray non-numeric string variable must fail before any .values read
     reads: list[str] = []
