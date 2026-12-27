@@ -241,8 +241,8 @@ struct DenseScratchSlot {
 
     void reset() noexcept {
         if (raw_ptr != nullptr) {
-            const std::size_t byte_len = count * sizeof(double);
 #if defined(__unix__) || defined(__APPLE__)
+            const std::size_t byte_len = count * sizeof(double);
             if (byte_len >= kMmapThresholdBytes) {
                 ::munmap(raw_ptr, byte_len);
             } else
