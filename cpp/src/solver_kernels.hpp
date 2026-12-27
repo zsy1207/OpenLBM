@@ -118,6 +118,16 @@ OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_update_basis_tile_4way, update_b
                                   double* wb, std::size_t b, std::size_t len),
                                  (V, coeffs, count, wb, b, len));
 
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_dot_basis_tile_s, dot_basis_tile_s_impl,
+                                 (const detail::SlabBasis& V, int count, double* const* W, int s,
+                                  std::size_t b, std::size_t len, double* out),
+                                 (V, count, W, s, b, len, out));
+
+OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_update_basis_tile_s, update_basis_tile_s_impl,
+                                 (const detail::SlabBasis& V, const double* C, int count,
+                                  double* const* W, int s, std::size_t b, std::size_t len),
+                                 (V, C, count, W, s, b, len));
+
 OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_float_basis_combine_tile,
                                  float_basis_combine_tile_impl,
                                  (const detail::FloatSlabBasis& store, const double* c, int count,
