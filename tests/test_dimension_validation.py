@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from _native_helpers import run_cpp_ctest_target
-from openlbm import DryLBM
+from openlbm import DryLBM, GridSizingMode
 from openlbm.core import OpenLBMConfig, get_lib
 from openlbm.model import MAX_NLAT, MAX_NLEV, MAX_NLON, MAX_TRUNCATION
 
@@ -46,12 +46,53 @@ def test_k_squared_wraparound_rejected_without_segfault() -> None:
         ({"truncation": 21, "nlev": 20, "nlon": -4}, "nlon"),
         ({"truncation": 21, "nlev": 20, "nlon": MAX_NLON * 2}, "nlon"),
         ({"truncation": 21, "nlev": 20, "nlon": 2**31}, "nlon"),
-        ({"truncation": 21, "nlev": 20, "nlon": 60}, "nlon"),
+        ({"truncation": 21, "nlev": 20, "nlon": 56}, "nlon"),
+        ({"truncation": 21, "nlev": 20, "nlon": 70}, "nlon"),
+        ({"truncation": 5, "nlev": 2, "nlon": 14}, "nlon"),
+        ({"truncation": 21, "nlev": 20, "nlon": 30}, "nlon"),
+        ({"truncation": 21, "nlev": 20, "grid_sizing": "invalid_mode"}, "grid_sizing"),
     ],
 )
 def test_drylbm_rejects_invalid_and_overflow_dimensions(kwargs: dict, match: str) -> None:
     with pytest.raises((ValueError, RuntimeError), match=match):
         DryLBM(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("truncation", "smooth_grid", "legacy_grid"),
+    [
+        (21, (32, 64), (32, 64)),
+        (31, (48, 96), (64, 128)),
+        (42, (64, 128), (64, 128)),
+        (63, (96, 192), (128, 256)),
+        (85, (128, 256), (128, 256)),
+        (106, (160, 320), (256, 512)),
+        (127, (192, 384), (256, 512)),
+    ],
+)
+def test_smooth_and_legacy_default_grids(
+    truncation: int,
+    smooth_grid: tuple[int, int],
+    legacy_grid: tuple[int, int],
+) -> None:
+    with DryLBM(truncation=truncation, nlev=2) as m_smooth:
+        assert (m_smooth.nlat, m_smooth.nlon) == smooth_grid
+        assert m_smooth.grid_sizing_mode == GridSizingMode.SMOOTH
+        assert m_smooth.is_quadratic_grid
+
+    with DryLBM(truncation=truncation, nlev=2, grid_sizing="legacy_pow2") as m_legacy:
+        assert (m_legacy.nlat, m_legacy.nlon) == legacy_grid
+        assert m_legacy.grid_sizing_mode == GridSizingMode.LEGACY_POW2
+        assert m_legacy.is_quadratic_grid
+
+
+def test_five_smooth_explicit_nlon_accepted() -> None:
+    for nlon in (15, 18, 24, 30, 48, 60, 96):
+        with DryLBM(truncation=5, nlev=2, nlat=8, nlon=nlon) as m:
+            assert m.nlon == nlon
+    with pytest.warns(UserWarning, match="quadratic"):
+        with DryLBM(truncation=21, nlev=2, nlat=32, nlon=60) as m:
+            assert m.nlon == 60
 
 
 def test_c_abi_rejects_crafted_dimensions_directly() -> None:

@@ -20,7 +20,9 @@ import numpy as np
 
 from .core import (
     _SIZE_T_MAX,
+    OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE,
     OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE,
+    GridSizingMode,
     HdiffMomentumMode,
     OpenLBMConfig,
     OpenLBMConfigV2,
@@ -424,8 +426,33 @@ def _validate_positive_float(value: Any, name: str) -> float:
     return val
 
 
+def _is_five_smooth(n: int) -> bool:
+    """Return True when ``n >= 1`` factors exclusively into primes 2, 3, and 5."""
+    if n < 1:
+        return False
+    for p in (2, 3, 5):
+        while n % p == 0:
+            n //= p
+    return n == 1
+
+
+def _next_even_five_smooth(n: int) -> int:
+    """Return the smallest even 5-smooth integer ``>= max(2, n)``."""
+    target = max(2, n)
+    if target % 2 != 0:
+        target += 1
+    while not _is_five_smooth(target):
+        target += 2
+    return target
+
+
 def _validate_dimensions(
-    truncation: Any, nlev: Any, nlat: Any, nlon: Any
+    truncation: Any,
+    nlev: Any,
+    nlat: Any,
+    nlon: Any,
+    *,
+    grid_sizing: GridSizingMode = GridSizingMode.SMOOTH,
 ) -> tuple[int, int, int, int]:
     t_val = _validate_c_int(
         truncation, "truncation", min_value=1, max_value=min(MAX_TRUNCATION, _INT32_MAX)
@@ -436,20 +463,30 @@ def _validate_dimensions(
 
     if lon_val == 0:
         min_nlon = 3 * t_val + 1
-        eff_nlon = max(8, 1 << (min_nlon - 1).bit_length())
+        if grid_sizing == GridSizingMode.LEGACY_POW2:
+            eff_nlon = max(8, 1 << (min_nlon - 1).bit_length())
+        else:
+            eff_nlon = max(8, _next_even_five_smooth(min_nlon))
         if eff_nlon > MAX_NLON:
             raise ValueError(f"computed nlon={eff_nlon} exceeds maximum allowed nlon ({MAX_NLON})")
     else:
-        if (lon_val & (lon_val - 1)) != 0 or lon_val < 2 * t_val + 2:
+        if not _is_five_smooth(lon_val) or lon_val < 4 or lon_val < 2 * t_val + 2:
             raise ValueError(
-                f"nlon={lon_val} must be a power of 2 and >= 2*T + 2 ({2 * t_val + 2})"
+                f"nlon={lon_val} must be 5-smooth (2^a * 3^b * 5^c), >= 4, "
+                f"and >= 2*T + 2 ({2 * t_val + 2})"
             )
         eff_nlon = lon_val
 
     if lat_val == 0:
-        eff_nlat = eff_nlon // 2
-        if eff_nlat < t_val + 2:
-            eff_nlat = ((t_val + 3) // 2) * 2
+        if grid_sizing == GridSizingMode.LEGACY_POW2:
+            eff_nlat = eff_nlon // 2
+            if eff_nlat < t_val + 2:
+                eff_nlat = ((t_val + 3) // 2) * 2
+        else:
+            min_nlat = (3 * t_val + 2) // 2
+            eff_nlat = min_nlat + (min_nlat & 1)
+            if eff_nlat < t_val + 1:
+                eff_nlat = t_val + 1 + ((t_val + 1) & 1)
         if eff_nlat > MAX_NLAT:
             raise ValueError(f"computed nlat={eff_nlat} exceeds maximum allowed nlat ({MAX_NLAT})")
     else:
@@ -484,7 +521,7 @@ def _min_quadratic_grid(truncation: int) -> tuple[int, int]:
     min_nlat = (min_quad + 1) // 2
     if min_nlat % 2 != 0:
         min_nlat += 1
-    min_nlon = 1 << (min_quad - 1).bit_length()
+    min_nlon = max(8, _next_even_five_smooth(min_quad))
     return min_nlat, min_nlon
 
 
@@ -1082,6 +1119,36 @@ def _parse_hdiff_momentum_mode(
     )
 
 
+def _parse_grid_sizing_mode(
+    value: GridSizingMode | int | str | bytes,
+) -> GridSizingMode:
+    """Parse a GridSizingMode enum, integer code, or case-insensitive name."""
+    if isinstance(value, GridSizingMode):
+        return value
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        mode_key = value.strip().upper()
+        if mode_key not in GridSizingMode.__members__:
+            valid = ", ".join(m.name.lower() for m in GridSizingMode)
+            raise ValueError(f"Unknown grid_sizing={value!r}; expected one of: {valid}")
+        return GridSizingMode[mode_key]
+    if isinstance(value, bool):
+        raise ValueError("grid_sizing must be a GridSizingMode or str, not bool")
+    if isinstance(value, (int, np.integer)):
+        try:
+            return GridSizingMode(int(value))
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid grid_sizing={value!r}; "
+                "expected GridSizingMode.SMOOTH (0) or GridSizingMode.LEGACY_POW2 (1)"
+            ) from exc
+    raise ValueError(
+        f"Invalid grid_sizing={value!r}; "
+        "expected GridSizingMode.SMOOTH (0) or GridSizingMode.LEGACY_POW2 (1)"
+    )
+
+
 _PHYSICAL_CONSTANT_FIELDS = ("radius", "omega", "gravity", "r_gas", "cp", "p_ref")
 _PHYSICAL_CONSTANT_ATTR_PREFIX = "physical_constants_"
 _PHYSICAL_CONSTANT_ATTR_KEYS = {
@@ -1246,6 +1313,7 @@ class DryLBM:
         *,
         nlat: int = 0,
         nlon: int = 0,
+        grid_sizing: GridSizingMode | str = GridSizingMode.SMOOTH,
         sigma: np.ndarray | None = None,
         sigma_half: np.ndarray | None = None,
         vertical_scheme: VerticalScheme | int | str = VerticalScheme.SIMMONS_BURRIDGE,
@@ -1263,7 +1331,10 @@ class DryLBM:
         physical_constants: Mapping[str, Real] | None = None,
         lib_path: str | Path | None = None,
     ) -> None:
-        truncation, nlev, nlat, nlon = _validate_dimensions(truncation, nlev, nlat, nlon)
+        grid_sizing_enum = _parse_grid_sizing_mode(grid_sizing)
+        truncation, nlev, nlat, nlon = _validate_dimensions(
+            truncation, nlev, nlat, nlon, grid_sizing=grid_sizing_enum
+        )
         num_threads = _validate_c_int(num_threads, "num_threads", min_value=0, max_value=_INT32_MAX)
         physical = _normalize_physical_constants(physical_constants)
         if hdiff_order is not None:
@@ -1303,6 +1374,7 @@ class DryLBM:
         if self._transient_only:
             _require_transient_only_native(self._core)
         has_hdiff_mode = self._core.has_hdiff_momentum_mode
+        has_grid_sizing_mode = self._core.has_grid_sizing_mode
         cfg: OpenLBMConfig | OpenLBMConfigV2
         if not use_v2:
             if sigma_half is not None:
@@ -1336,9 +1408,12 @@ class DryLBM:
                     "or pass hdiff_momentum_mode=HdiffMomentumMode.LEGACY."
                 )
             cfg = OpenLBMConfigV2()
-            v2_struct_size = (
-                ctypes.sizeof(cfg) if has_hdiff_mode else OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
-            )
+            if not has_hdiff_mode:
+                v2_struct_size = OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
+            elif not has_grid_sizing_mode:
+                v2_struct_size = OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE
+            else:
+                v2_struct_size = ctypes.sizeof(cfg)
             rc = self._lib.openlbm_default_config_v2(
                 ctypes.byref(cfg), v2_struct_size, int(truncation), int(nlev)
             )
@@ -1462,6 +1537,8 @@ class DryLBM:
             assert isinstance(cfg, OpenLBMConfigV2)  # noqa: S101
             if has_hdiff_mode:
                 cfg.hdiff_momentum_mode = int(hdiff_mom_enum)
+            if has_grid_sizing_mode:
+                cfg.grid_sizing_mode = int(grid_sizing_enum)
             create_v2 = (
                 self._lib.openlbm_create_v2_transient
                 if self._transient_only
@@ -1518,6 +1595,12 @@ class DryLBM:
             self.hdiff_momentum_mode = HdiffMomentumMode(native_mode)
         else:
             self.hdiff_momentum_mode = hdiff_mom_enum
+        if self._core.has_grid_sizing_mode:
+            self.grid_sizing_mode = GridSizingMode(
+                int(self._lib.openlbm_get_grid_sizing_mode(self._handle))
+            )
+        else:
+            self.grid_sizing_mode = GridSizingMode.LEGACY_POW2
         self.vertical_scheme = vscheme_enum
         self.damping_preset = preset
         self.hdiff_order = int(cfg.hdiff_order)

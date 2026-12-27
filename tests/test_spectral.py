@@ -1518,3 +1518,110 @@ def test_fft_band_pruning_regimes(truncation: int, nlat: int, nlon: int) -> None
         div_err = float(np.linalg.norm(div_out - div_in) / np.linalg.norm(div_in))
         assert vor_err < 1e-10, f"(T{truncation}, nlon={nlon}) vor err {vor_err:.3e}"
         assert div_err < 1e-10, f"(T{truncation}, nlon={nlon}) div err {div_err:.3e}"
+
+
+@pytest.mark.parametrize(
+    ("truncation", "nlat", "nlon"),
+    [
+        # Mixed-radix 5-smooth lengths (radix-2/3/4/5, including odd 5-smooth and standard grids)
+        (5, 8, 15),
+        (5, 8, 18),
+        (7, 12, 24),
+        (10, 16, 30),
+        (14, 22, 45),
+        (21, 32, 60),
+        (31, 48, 96),
+        (63, 96, 192),
+        (106, 160, 320),
+        (127, 192, 384),
+    ],
+)
+def test_mixed_radix_stockham_fft_matches_reference_dft(
+    truncation: int, nlat: int, nlon: int
+) -> None:
+    """Verify mixed-radix 2/3/5 Stockham FFT matches NumPy rfft/irfft across 2D/3D scalar & vector."""
+    rng = np.random.default_rng(12000 + truncation * 37 + nlat * 11 + nlon)
+    nlev = 5
+    tol = 2e-14 if truncation >= 100 else 1e-14
+    with DryLBM(truncation=truncation, nlev=nlev, nlat=nlat, nlon=nlon) as model:
+        P_list, H_list = _build_reference_legendre(truncation, model.lat)
+
+        spec_2d = rng.standard_normal(model.nmodes)
+        grid_2d = model.spec_to_grid_2d(spec_2d)
+        grid_2d_ref = _ref_s2g(spec_2d, truncation, nlat, nlon, P_list)
+        rel_s2g_2d = float(np.linalg.norm(grid_2d - grid_2d_ref) / np.linalg.norm(grid_2d_ref))
+        assert rel_s2g_2d <= tol, f"T={truncation} ({nlat}x{nlon}) s2g_2d rel err {rel_s2g_2d:.3e}"
+
+        raw_grid_2d = rng.standard_normal((nlat, nlon))
+        spec_2d_out = model.grid_to_spec_2d(raw_grid_2d)
+        spec_2d_ref = _ref_g2s(raw_grid_2d, truncation, model.gauss_weights, P_list)
+        rel_g2s_2d = float(np.linalg.norm(spec_2d_out - spec_2d_ref) / np.linalg.norm(spec_2d_ref))
+        assert rel_g2s_2d <= tol, f"T={truncation} ({nlat}x{nlon}) g2s_2d rel err {rel_g2s_2d:.3e}"
+
+        spec_3d = rng.standard_normal((nlev, model.nmodes))
+        grid_3d = model.spec_to_grid_3d(spec_3d)
+        grid_3d_ref = _ref_s2g(spec_3d, truncation, nlat, nlon, P_list)
+        rel_s2g_3d = float(np.linalg.norm(grid_3d - grid_3d_ref) / np.linalg.norm(grid_3d_ref))
+        assert rel_s2g_3d <= tol, f"T={truncation} ({nlat}x{nlon}) s2g_3d rel err {rel_s2g_3d:.3e}"
+
+        raw_grid_3d = rng.standard_normal((nlev, nlat, nlon))
+        spec_3d_out = model.grid_to_spec_3d(raw_grid_3d)
+        spec_3d_ref = _ref_g2s(raw_grid_3d, truncation, model.gauss_weights, P_list)
+        rel_g2s_3d = float(np.linalg.norm(spec_3d_out - spec_3d_ref) / np.linalg.norm(spec_3d_ref))
+        assert rel_g2s_3d <= tol, f"T={truncation} ({nlat}x{nlon}) g2s_3d rel err {rel_g2s_3d:.3e}"
+
+        vor_in = rng.standard_normal((nlev, model.nmodes)) * 1e-5
+        div_in = rng.standard_normal((nlev, model.nmodes)) * 1e-6
+        vor_in[:, 0] = 0.0
+        div_in[:, 0] = 0.0
+        u_out, v_out = model.vordiv_to_uv(vor_in, div_in)
+        u_ref, v_ref = _ref_vordiv_to_uv(
+            vor_in, div_in, truncation, model.lat, nlon, P_list, H_list
+        )
+        rel_u = float(np.linalg.norm(u_out - u_ref) / np.linalg.norm(u_ref))
+        rel_v = float(np.linalg.norm(v_out - v_ref) / np.linalg.norm(v_ref))
+        assert rel_u <= tol, f"T={truncation} ({nlat}x{nlon}) vordiv_to_uv u rel err {rel_u:.3e}"
+        assert rel_v <= tol, f"T={truncation} ({nlat}x{nlon}) vordiv_to_uv v rel err {rel_v:.3e}"
+
+        u_raw = rng.standard_normal((nlev, nlat, nlon)) * 10.0
+        v_raw = rng.standard_normal((nlev, nlat, nlon)) * 5.0
+        vor_out, div_out = model.uv_to_vordiv(u_raw, v_raw)
+        vor_ref, div_ref = _ref_uv_to_vordiv(
+            u_raw, v_raw, truncation, model.lat, model.gauss_weights, P_list, H_list
+        )
+        rel_vor = float(np.linalg.norm(vor_out - vor_ref) / np.linalg.norm(vor_ref))
+        rel_div = float(np.linalg.norm(div_out - div_ref) / np.linalg.norm(div_ref))
+        assert rel_vor <= tol, f"T={truncation} ({nlat}x{nlon}) uv_to_vordiv vor {rel_vor:.3e}"
+        assert rel_div <= tol, f"T={truncation} ({nlat}x{nlon}) uv_to_vordiv div {rel_div:.3e}"
+
+
+@pytest.mark.parametrize("truncation", [31, 63])
+def test_smooth_grid_operator_matches_legacy_pow2_reference(truncation: int) -> None:
+    """Verify LinearOperator.apply on smooth quadratic grid matches power-of-two grid to machine precision."""
+    rng = np.random.default_rng(4242 + truncation)
+    with (
+        DryLBM(truncation=truncation, nlev=5, num_threads=1) as m_smooth,
+        DryLBM(truncation=truncation, nlev=5, grid_sizing="legacy_pow2", num_threads=1) as m_pow2,
+    ):
+        assert m_smooth.nlon < m_pow2.nlon
+        assert m_smooth.nlat < m_pow2.nlat
+        # Band-limited basic state so quadratic products are exact on both grids
+        vor_bs = np.zeros((5, m_smooth.nmodes), dtype=np.float64)
+        div_bs = np.zeros((5, m_smooth.nmodes), dtype=np.float64)
+        bs_spec_T = np.zeros((5, m_smooth.nmodes), dtype=np.float64)
+        vor_bs[:, 1] = 2.0e-6
+        bs_spec_T[:, 0] = 270.0
+        bs_spec_T[:, 2] = -15.0
+        for m in (m_smooth, m_pow2):
+            u_bs, v_bs = m.vordiv_to_uv(vor_bs, div_bs)
+            T_bs = m.spec_to_grid_3d(bs_spec_T)
+            ps_bs = np.full((m.nlat, m.nlon), 100000.0, dtype=np.float64)
+            m.set_basic_state(u=u_bs, v=v_bs, T=T_bs, ps=ps_bs)
+
+        x = rng.standard_normal(m_smooth.state_size) * 1e-6
+        y_smooth = m_smooth.apply_operator(x)
+        y_pow2 = m_pow2.apply_operator(x)
+        rel_diff = float(np.linalg.norm(y_smooth - y_pow2) / np.linalg.norm(y_pow2))
+        assert rel_diff < 1e-12, (
+            f"T{truncation} smooth vs legacy_pow2 apply rel_diff={rel_diff:.3e}"
+        )

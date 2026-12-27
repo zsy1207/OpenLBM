@@ -3,6 +3,7 @@
 from . import reanalysis
 from .core import (
     OPENLBM_CONFIG_V2_ABI_VERSION,
+    GridSizingMode,
     HdiffMomentumMode,
     OpenLBMConfig,
     OpenLBMConfigV2,
@@ -43,6 +44,7 @@ __all__ = [
     "TimeScheme",
     "HdiffMomentumMode",
     "VerticalScheme",
+    "GridSizingMode",
     "OPENLBM_CONFIG_V2_ABI_VERSION",
     "OpenLBMConfig",
     "OpenLBMConfigV2",

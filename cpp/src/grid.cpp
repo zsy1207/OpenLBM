@@ -30,8 +30,44 @@ double exner_interval(double kappa, double x) noexcept {
     return std::expm1(y) / kappa;
 }
 
-bool is_power_of_two(unsigned int x) noexcept {
-    return x != 0U && (x & (x - 1U)) == 0U;
+bool is_five_smooth(unsigned int x) noexcept {
+    if (x == 0U) {
+        return false;
+    }
+    while ((x % 2U) == 0U) {
+        x /= 2U;
+    }
+    while ((x % 3U) == 0U) {
+        x /= 3U;
+    }
+    while ((x % 5U) == 0U) {
+        x /= 5U;
+    }
+    return x == 1U;
+}
+
+int next_even_five_smooth(std::uint64_t x) {
+    constexpr std::uint64_t kMaxNlonU64 = static_cast<std::uint64_t>(kMaxNlon);
+    if (x <= 8ULL) {
+        return 8;
+    }
+    if (x > kMaxNlonU64) {
+        throw std::invalid_argument("computed nlon exceeds maximum allowed nlon");
+    }
+    std::uint64_t best = kMaxNlonU64 + 1ULL;
+    for (std::uint64_t p2 = 2ULL; p2 <= kMaxNlonU64; p2 *= 2ULL) {
+        for (std::uint64_t p23 = p2; p23 <= kMaxNlonU64; p23 *= 3ULL) {
+            for (std::uint64_t val = p23; val <= kMaxNlonU64; val *= 5ULL) {
+                if (val >= x && val < best) {
+                    best = val;
+                }
+            }
+        }
+    }
+    if (best > kMaxNlonU64) {
+        throw std::invalid_argument("computed nlon exceeds maximum allowed nlon");
+    }
+    return static_cast<int>(best);
 }
 
 int next_power_of_two(std::uint64_t x) {
@@ -126,13 +162,17 @@ int checked_mul_int(std::size_t a, std::size_t b, const char* context) {
 }
 
 ValidatedGridDimensions validate_grid_dimensions(int truncation, int nlat_in, int nlon_in,
-                                                 int nlev_in) {
+                                                 int nlev_in, GridSizingMode grid_sizing_mode) {
     if (truncation < 1 || truncation > kMaxTruncation) {
         throw std::invalid_argument("truncation must be in [1, " + std::to_string(kMaxTruncation) +
                                     "]");
     }
     if (nlev_in < 1 || nlev_in > kMaxNlev) {
         throw std::invalid_argument("nlev must be in [1, " + std::to_string(kMaxNlev) + "]");
+    }
+    if (grid_sizing_mode != GridSizingMode::Smooth &&
+        grid_sizing_mode != GridSizingMode::LegacyPow2) {
+        throw std::invalid_argument("invalid grid_sizing_mode");
     }
 
     const std::uint64_t T64 = static_cast<std::uint64_t>(truncation);
@@ -141,15 +181,20 @@ ValidatedGridDimensions validate_grid_dimensions(int truncation, int nlat_in, in
         throw std::invalid_argument("nlon must be 0 (auto) or positive");
     } else if (nlon_in == 0) {
         const std::uint64_t min_nlon = 3ULL * T64 + 1ULL;
-        nlon = next_power_of_two(min_nlon);
-        if (nlon < 8) nlon = 8;
+        if (grid_sizing_mode == GridSizingMode::LegacyPow2) {
+            nlon = next_power_of_two(min_nlon);
+            if (nlon < 8) nlon = 8;
+        } else {
+            nlon = next_even_five_smooth(min_nlon);
+        }
     } else {
         if (nlon_in > kMaxNlon) {
             throw std::invalid_argument("nlon must be <= " + std::to_string(kMaxNlon));
         }
-        if (!is_power_of_two(static_cast<unsigned int>(nlon_in)) ||
+        if (nlon_in < 4 || !is_five_smooth(static_cast<unsigned int>(nlon_in)) ||
             static_cast<std::uint64_t>(nlon_in) < 2ULL * T64 + 2ULL) {
-            throw std::invalid_argument("nlon must be a power of 2 and >= 2*T + 2");
+            throw std::invalid_argument(
+                "nlon must be 5-smooth (2^a * 3^b * 5^c), >= 4, and >= 2*T + 2");
         }
         nlon = nlon_in;
     }
@@ -158,9 +203,21 @@ ValidatedGridDimensions validate_grid_dimensions(int truncation, int nlat_in, in
     if (nlat_in < 0) {
         throw std::invalid_argument("nlat must be 0 (auto) or positive");
     } else if (nlat_in == 0) {
-        nlat = nlon / 2;
-        if (static_cast<std::uint64_t>(nlat) < T64 + 2ULL) {
-            nlat = static_cast<int>(((T64 + 3ULL) / 2ULL) * 2ULL);
+        if (grid_sizing_mode == GridSizingMode::LegacyPow2) {
+            nlat = nlon / 2;
+            if (static_cast<std::uint64_t>(nlat) < T64 + 2ULL) {
+                nlat = static_cast<int>(((T64 + 3ULL) / 2ULL) * 2ULL);
+            }
+        } else {
+            std::uint64_t min_nlat = (3ULL * T64 + 2ULL) / 2ULL; // ceil((3*T + 1) / 2)
+            if ((min_nlat & 1ULL) != 0ULL) {
+                ++min_nlat;
+            }
+            if (min_nlat > static_cast<std::uint64_t>(kMaxNlat)) {
+                throw std::invalid_argument("computed nlat exceeds maximum allowed nlat (" +
+                                            std::to_string(kMaxNlat) + ")");
+            }
+            nlat = static_cast<int>(min_nlat);
         }
         if (nlat > kMaxNlat) {
             throw std::invalid_argument("computed nlat exceeds maximum allowed nlat (" +
@@ -258,9 +315,10 @@ std::vector<double> default_temperature_profile(const std::vector<double>& sigma
 
 Grid Grid::create(int truncation, int nlat_in, int nlon_in, int nlev_in, const double* custom_sigma,
                   double radius, double omega, double gravity, double r_gas, double cp,
-                  double p_ref, const double* custom_sigma_half, VerticalScheme vertical_scheme) {
+                  double p_ref, const double* custom_sigma_half, VerticalScheme vertical_scheme,
+                  GridSizingMode grid_sizing_mode) {
     const ValidatedGridDimensions dims =
-        validate_grid_dimensions(truncation, nlat_in, nlon_in, nlev_in);
+        validate_grid_dimensions(truncation, nlat_in, nlon_in, nlev_in, grid_sizing_mode);
     const auto is_finite_pos = [](double v) noexcept { return std::isfinite(v) && v > 0.0; };
     if (!is_finite_pos(radius) || !is_finite_pos(gravity) || !is_finite_pos(r_gas) ||
         !is_finite_pos(cp) || !is_finite_pos(p_ref)) {

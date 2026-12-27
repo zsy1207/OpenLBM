@@ -48,6 +48,7 @@ def test_package_exports() -> None:
         "SolverType",
         "TimeScheme",
         "VerticalScheme",
+        "GridSizingMode",
         "OPENLBM_CONFIG_V2_ABI_VERSION",
         "OpenLBMConfig",
         "OpenLBMConfigV2",
@@ -379,10 +380,10 @@ def test_vertical_config_defaults_and_validation() -> None:
 
     lib = get_lib().lib
 
-    # 1. v0.1 OpenLBMConfig ABI must remain unchanged (128 bytes on LP64) and unified V2 layout (168 bytes)
+    # 1. v0.1 OpenLBMConfig ABI must remain unchanged (128 bytes on LP64) and unified V2 layout (176 bytes)
     if ctypes.sizeof(ctypes.c_void_p) == 8 and ctypes.sizeof(ctypes.c_int) == 4:
         assert ctypes.sizeof(OpenLBMConfig) == 128
-        assert ctypes.sizeof(OpenLBMConfigV2) == 168
+        assert ctypes.sizeof(OpenLBMConfigV2) == 176
 
     cfg_v1 = OpenLBMConfig()
     lib.openlbm_default_config(ctypes.byref(cfg_v1), 3, 20)
@@ -1587,9 +1588,9 @@ def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch, capsys) -> N
             "nlat=15 must be even and >= T + 1 (5)",
         ),
         (
-            {"truncation": 4, "nlev": 5, "nlon": 30},
+            {"truncation": 4, "nlev": 5, "nlon": 14},
             ValueError,
-            "nlon=30 must be a power of 2 and >= 2*T + 2 (10)",
+            "nlon=14 must be 5-smooth (2^a * 3^b * 5^c), >= 4, and >= 2*T + 2 (10)",
         ),
         (
             {"truncation": 4, "nlev": 2, "sigma": np.array([0.0, 1.0])},
@@ -1630,7 +1631,7 @@ def _assert_native_dimension_failure(lib, kwargs: dict[str, int]) -> None:
     [
         ({"truncation": 0}, f"truncation must be in [1, {MAX_TRUNCATION}]".encode()),
         ({"nlat": 15}, b"nlat must be even and >= T + 1"),
-        ({"nlon": 30}, b"nlon must be a power of 2 and >= 2*T + 2"),
+        ({"nlon": 14}, b"nlon must be 5-smooth (2^a * 3^b * 5^c), >= 4, and >= 2*T + 2"),
     ],
 )
 def test_native_dimension_creation_error_propagation(
@@ -2861,9 +2862,21 @@ def test_cli_integrate_falls_back_on_older_native_libraries(tmp_io_dir: Path, mo
     with DryLBM(
         truncation=3,
         nlev=5,
+        grid_sizing="legacy_pow2",
         vertical_scheme="legacy_midpoint",
         hdiff_momentum_mode="legacy",
     ) as legacy_model:
+        Q_v1 = make_gill_heating(
+            legacy_model.lat, legacy_model.lon, legacy_model.sigma, amplitude_k_per_day=1.0
+        )
+        forcing_v1_nc = tmp_io_dir / "forcing_v1_older_native.nc"
+        write_netcdf(
+            forcing_v1_nc,
+            {"forcing_T": Q_v1},
+            sigma=legacy_model.sigma,
+            lat=legacy_model.lat,
+            lon=legacy_model.lon,
+        )
         bs_v1_nc = tmp_io_dir / "bs_v1_older_native.nc"
         legacy_model.to_netcdf(bs_v1_nc)
         # Strip sigma_half so the v1-only library can reload it without V2 config.
@@ -2880,7 +2893,7 @@ def test_cli_integrate_falls_back_on_older_native_libraries(tmp_io_dir: Path, mo
                 "hdiff_momentum_mode": "legacy",
             },
         )
-        ref_v1_res = legacy_model.integrate(forcing_T=Q, dt=1800.0, nsteps=2)
+        ref_v1_res = legacy_model.integrate(forcing_T=Q_v1, dt=1800.0, nsteps=2)
 
     def _make_proxy_core(hidden_symbols: set[str]) -> core_mod.OpenLBMLib:
         class _OlderLibProxy:
@@ -2976,6 +2989,7 @@ def test_cli_integrate_falls_back_on_older_native_libraries(tmp_io_dir: Path, mo
             "openlbm_create_v2_transient",
             "openlbm_get_vertical_grid",
             "openlbm_get_hdiff_momentum_mode",
+            "openlbm_get_grid_sizing_mode",
             "openlbm_set_basic_state_grid_checked",
             "openlbm_integrate_spec_ex",
             "openlbm_integrate_grid_ex",
@@ -2999,7 +3013,7 @@ def test_cli_integrate_falls_back_on_older_native_libraries(tmp_io_dir: Path, mo
             "--hdiff-momentum-mode",
             "legacy",
             "--forcing",
-            str(forcing_nc),
+            str(forcing_v1_nc),
             "--output",
             str(v1_out),
             "--dt",
@@ -3022,7 +3036,7 @@ def test_cli_integrate_falls_back_on_older_native_libraries(tmp_io_dir: Path, mo
             "--basic-state",
             str(bs_v1_nc),
             "--forcing",
-            str(forcing_nc),
+            str(forcing_v1_nc),
             "--output",
             str(v1_bs_out),
             "--dt",
