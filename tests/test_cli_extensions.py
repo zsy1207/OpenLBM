@@ -1018,3 +1018,186 @@ def test_cli_info_surface_ensemble_member_axis_not_vertical(tmp_path: Path) -> N
     assert "plev" not in plev_payload["variables"]
     assert plev_payload["variables"]["T"]["dims"] == ["member", "time", "plev", "lat", "lon"]
     assert plev_payload["variables"]["T"]["shape"] == [5, 3, 4, 16, 32]
+
+
+def test_cli_combined_prepare_info_convert_units_progress_and_exit_code_2(tmp_path: Path) -> None:
+    """Verify combined #272/#275/#278 CLI workflow: prepare -> info -> solve/integrate."""
+    cli = resolve_openlbm_cli()
+    env = _clean_env()
+
+    # 1. Prepare a T5L5 basic state from synthetic reanalysis via packaged `openlbm prepare`.
+    prepared_nc = tmp_path / "prepared_t5l5.nc"
+    proc_prep = subprocess.run(
+        [*cli, "prepare", "--demo", "-T", "5", "-L", "5", "--output", str(prepared_nc)],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_prep.returncode == 0, f"STDOUT:\n{proc_prep.stdout}\nSTDERR:\n{proc_prep.stderr}"
+    assert prepared_nc.exists()
+
+    # 2. Inspect the prepared file via file-aware `openlbm info --json`.
+    proc_info = subprocess.run(
+        [*cli, "info", str(prepared_nc), "--json"],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_info.returncode == 0, f"STDOUT:\n{proc_info.stdout}\nSTDERR:\n{proc_info.stderr}"
+    info_payload = json.loads(proc_info.stdout)
+    assert info_payload["format"] == "NetCDF4"
+    assert info_payload["inferred_truncation"] == 5
+    assert info_payload["saved_truncation"] == 5
+    assert info_payload["grid"]["nlev"] == 5
+    assert info_payload["vertical_coord_type"] == "sigma"
+
+    # 3. Write a non-SI thermal forcing (K day-1) on the prepared model grid.
+    with DryLBM.from_netcdf(prepared_nc, spectral_truncate=True) as model:
+        forcing_T_kday = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
+        forcing_T_kday[2, model.nlat // 2, :] = np.cos(np.deg2rad(model.lon))
+        forcing_nc = tmp_path / "forcing_kday.nc"
+        write_netcdf(
+            forcing_nc,
+            {"forcing_T": forcing_T_kday},
+            sigma=model.sigma,
+            lat=model.lat,
+            lon=model.lon,
+            var_attrs={"forcing_T": {"units": "K day-1"}},
+        )
+
+    # 4. Run `openlbm solve` with `--convert-units` under `--progress off` vs `--progress on`:
+    #    progress output on stderr must be observational and bit-for-bit identical in output.
+    solve_off_nc = tmp_path / "solve_off.nc"
+    solve_on_nc = tmp_path / "solve_on.nc"
+    for out_path, prog_mode in ((solve_off_nc, "off"), (solve_on_nc, "on")):
+        proc_solve = subprocess.run(
+            [
+                *cli,
+                "solve",
+                "--basic-state",
+                str(prepared_nc),
+                "--spectral-truncate",
+                "--forcing",
+                str(forcing_nc),
+                "--convert-units",
+                "--pi-damping",
+                "1e-6",
+                "--progress",
+                prog_mode,
+                "--max-iter",
+                "100",
+                "--output",
+                str(out_path),
+            ],
+            check=False,
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_solve.returncode == 0, (
+            f"solve ({prog_mode}) failed:\nSTDOUT:\n{proc_solve.stdout}\nSTDERR:\n{proc_solve.stderr}"
+        )
+        assert "Solved T5L5" in proc_solve.stdout
+        if prog_mode == "on":
+            assert "openlbm: solving T5L5" in proc_solve.stderr
+            assert "openlbm: solve converged" in proc_solve.stderr
+        else:
+            assert "openlbm: solving T5L5" not in proc_solve.stderr
+
+    fields_off = read_netcdf(solve_off_nc)["fields"]
+    fields_on = read_netcdf(solve_on_nc)["fields"]
+    assert fields_off.keys() == fields_on.keys()
+    for name in fields_off:
+        np.testing.assert_array_equal(fields_off[name], fields_on[name])
+
+    # 5. Run `openlbm integrate` with `--convert-units` under `--progress off` vs `--progress on`:
+    #    bit-for-bit identical output, and numerical blow-up exits 2 without writing output.
+    int_off_nc = tmp_path / "int_off.nc"
+    int_on_nc = tmp_path / "int_on.nc"
+    for out_path, prog_mode in ((int_off_nc, "off"), (int_on_nc, "on")):
+        proc_int = subprocess.run(
+            [
+                *cli,
+                "integrate",
+                "--basic-state",
+                str(prepared_nc),
+                "--spectral-truncate",
+                "--forcing",
+                str(forcing_nc),
+                "--convert-units",
+                "--scheme",
+                "semi_implicit",
+                "--dt",
+                "1800",
+                "--nsteps",
+                "4",
+                "--progress",
+                prog_mode,
+                "--output",
+                str(out_path),
+            ],
+            check=False,
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_int.returncode == 0, (
+            f"integrate ({prog_mode}) failed:\nSTDOUT:\n{proc_int.stdout}\nSTDERR:\n{proc_int.stderr}"
+        )
+        assert "Integrated T5L5" in proc_int.stdout
+        if prog_mode == "on":
+            assert "openlbm: integrating (" in proc_int.stderr
+            assert "openlbm: integrated 4/4 steps" in proc_int.stderr
+        else:
+            assert "openlbm: integrating (" not in proc_int.stderr
+
+    int_fields_off = read_netcdf(int_off_nc)["fields"]
+    int_fields_on = read_netcdf(int_on_nc)["fields"]
+    assert int_fields_off.keys() == int_fields_on.keys()
+    for name in int_fields_off:
+        np.testing.assert_array_equal(int_fields_off[name], int_fields_on[name])
+
+    # Numerical failure with `--convert-units --progress on` must exit 2 and not write output.
+    bad_out_nc = tmp_path / "int_blowup.nc"
+    proc_bad = subprocess.run(
+        [
+            *cli,
+            "integrate",
+            "--basic-state",
+            str(prepared_nc),
+            "--spectral-truncate",
+            "--forcing",
+            str(forcing_nc),
+            "--convert-units",
+            "--scheme",
+            "rk4",
+            "--dt",
+            "1000000",
+            "--nsteps",
+            "50",
+            "--progress",
+            "on",
+            "--output",
+            str(bad_out_nc),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_bad.returncode == 2, (
+        f"Expected exit code 2, got {proc_bad.returncode}\nSTDOUT:\n{proc_bad.stdout}\n"
+        f"STDERR:\n{proc_bad.stderr}"
+    )
+    assert not bad_out_nc.exists()
+    assert "Integration failed" in proc_bad.stderr
+    assert "non-finite" in proc_bad.stderr.lower()
+    assert "Output not written." in proc_bad.stderr
+    assert "openlbm: error:" not in proc_bad.stderr
