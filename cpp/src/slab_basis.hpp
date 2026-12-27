@@ -17,6 +17,9 @@ constexpr std::size_t kAlignFloats = kCacheLineBytes / sizeof(float);   // 16 fl
 constexpr int kMaxSlabCols = 64;
 constexpr std::size_t kMaxSlabBytes = 64ULL << 20;
 constexpr std::size_t kBasisTileSize = 512;
+// GCRO-DR's restart kernel processes each 512-row basis tile in cache-resident 64-row sub-tiles.
+constexpr std::size_t kRecycleSubTileSize = 64;
+static_assert(kBasisTileSize % kRecycleSubTileSize == 0 && kRecycleSubTileSize % kAlignFloats == 0);
 constexpr std::size_t kMaxKrylovBytes = 640ULL << 20;
 constexpr std::size_t kMaxLowMemKrylovBytes = 256ULL << 20;
 constexpr int kArnoldiBlockSize = 4;
@@ -241,6 +244,22 @@ inline int gcrodr_max_recycle_depth(int m_max, bool flexible) noexcept {
     return (k_target > 0) ? std::min(k_target + 1, m_max - 2) : 0;
 }
 
+// Return true when the 64-row packed-panel worker layout (3 output panels + 1 aligned
+// pack panel of kRecycleSubTileSize rows per thread) fits within the frozen 512-row
+// restart-planning worker budget (3 * kBasisTileSize * k_max doubles per thread).
+// Since kRecycleSubTileSize = 64 is a multiple of kAlignDoubles = 8,
+//   3 * 64 * k_max + 64 * (m + 1) <= 3 * 512 * k_max
+// iff m + 1 <= 3 * (512 / 64 - 1) * k_max = 21 * k_max.
+// When false (extreme small-n / huge-m cases), GCRO-DR falls back to the compact unpacked
+// 64-row sub-tile path with zero pack_scratch allocation.
+inline bool gcrodr_use_packed_recycle_panels(std::size_t m, std::size_t k_max) noexcept {
+    if (k_max == 0 || m == std::numeric_limits<std::size_t>::max()) {
+        return false;
+    }
+    constexpr std::size_t kHeadroomFactor = 3 * (kBasisTileSize / kRecycleSubTileSize - 1);
+    return (m + 1) <= saturating_mul(kHeadroomFactor, k_max);
+}
+
 // Upper bound on simultaneous peak flexible GCRO-DR(m, k_max) Krylov allocations (bytes) for
 // state size n, subspace dimension m, maximum recycled depth k_max (including the +1
 // complex-conjugate V_tilde column), and OpenMP worker count nthreads:
@@ -261,8 +280,9 @@ inline int gcrodr_max_recycle_depth(int m_max, bool flexible) noexcept {
 //   G_m, M_cross, Q_G (3 * (m + 1) * m) + R_G, Y, S, T, Z (5 * m * m) +
 //   P_k (m * k_max) + Q_C ((m + 1) * k_max) + D/blocks (4 * (m + 1))
 // - Preallocated OpenMP worker recycling scratch (when flexible and k_max > 0):
-//   max(1, nthreads) * (3 * kBasisTileSize * k_max +
-//                       align_up(kBasisTileSize * (m + 1), kAlignDoubles)) doubles
+//   max(1, nthreads) * (3 * kRecycleSubTileSize * k_max +
+//                       [align_up(kRecycleSubTileSize * (m + 1), kAlignDoubles) when packed fits])
+//   doubles
 inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexible,
                                        std::size_t k_max = 0, std::size_t nthreads = 1) noexcept {
     const std::size_t v_col_bytes =
@@ -321,9 +341,11 @@ inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexib
 
         const std::size_t nt = std::max<std::size_t>(1, nthreads);
         const std::size_t out_tile_doubles =
-            saturating_mul(3, saturating_mul(kBasisTileSize, k_eff));
+            saturating_mul(3, saturating_mul(kRecycleSubTileSize, k_eff));
         const std::size_t pack_doubles =
-            saturating_align_up(saturating_mul(kBasisTileSize, mp1), kAlignDoubles);
+            gcrodr_use_packed_recycle_panels(m, k_eff)
+                ? saturating_align_up(saturating_mul(kRecycleSubTileSize, mp1), kAlignDoubles)
+                : 0;
         worker_scratch_doubles = saturating_mul(nt, saturating_add(out_tile_doubles, pack_doubles));
     }
 
@@ -337,6 +359,33 @@ inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexib
                           saturating_add(partial_bytes, dense_and_scratch_bytes));
 }
 
+// Preserve the frozen restart/recycle depths at a given memory limit. Spending the saved
+// worker space on extra Arnoldi vectors (or shrinking m for extra pack scratch) would change
+// the default numerical iteration.
+inline std::size_t gcrodr_restart_plan_bytes(std::size_t n, std::size_t m, bool flexible,
+                                             std::size_t k_max, std::size_t nthreads) noexcept {
+    const std::size_t peak = gcrodr_krylov_bytes(n, m, flexible, k_max, nthreads);
+    if (!flexible || m == 0 || k_max == 0) return peak;
+    const std::size_t nt = std::max<std::size_t>(1, nthreads);
+    const std::size_t plan_worker_doubles =
+        saturating_mul(nt, saturating_mul(3, saturating_mul(kBasisTileSize, k_max)));
+    const std::size_t out_tile_doubles =
+        saturating_mul(3, saturating_mul(kRecycleSubTileSize, k_max));
+    const std::size_t pack_doubles =
+        gcrodr_use_packed_recycle_panels(m, k_max)
+            ? saturating_align_up(saturating_mul(kRecycleSubTileSize, saturating_add(m, 1)),
+                                  kAlignDoubles)
+            : 0;
+    const std::size_t actual_worker_doubles =
+        saturating_mul(nt, saturating_add(out_tile_doubles, pack_doubles));
+    if (plan_worker_doubles <= actual_worker_doubles) {
+        return peak;
+    }
+    const std::size_t delta_bytes =
+        saturating_mul(plan_worker_doubles - actual_worker_doubles, sizeof(double));
+    return saturating_add(peak, delta_bytes);
+}
+
 struct GcroDrBudget {
     int m_mem_cap = 0;
     int k_recycle = 0;
@@ -347,9 +396,8 @@ struct GcroDrBudget {
 
 // Jointly choose the largest GCRO-DR subspace cap m_mem_cap in [1, min(max(1, n), INT_MAX)],
 // recycled depth k_recycle = gcrodr_recycle_depth(m_mem_cap, flexible), and conjugate-pair cap
-// k_max_allowed = gcrodr_max_recycle_depth(m_mem_cap, flexible) whose complete simultaneous peak
-// memory (including worker recycling output tiles and aligned panel pack scratch for nthreads)
-// stays within max_bytes.
+// k_max_allowed = gcrodr_max_recycle_depth(m_mem_cap, flexible) whose compatibility planning
+// bound stays within max_bytes. peak_bytes reports the actual packed/compact allocation bound.
 // If even m = 1 exceeds max_bytes, returns fits_budget = false and m_mem_cap = 0 (no silent
 // over-budget allocation).
 inline GcroDrBudget compute_gcrodr_budget(std::size_t n, int restart, bool flexible,
@@ -360,7 +408,7 @@ inline GcroDrBudget compute_gcrodr_budget(std::size_t n, int restart, bool flexi
     const std::size_t hi_limit = std::min<std::size_t>(std::max<std::size_t>(1, n), int_max);
     auto total_bytes = [n, flexible, nthreads](std::size_t m) noexcept -> std::size_t {
         const int k_max = gcrodr_max_recycle_depth(static_cast<int>(m), flexible);
-        return gcrodr_krylov_bytes(n, m, flexible, static_cast<std::size_t>(k_max), nthreads);
+        return gcrodr_restart_plan_bytes(n, m, flexible, static_cast<std::size_t>(k_max), nthreads);
     };
 
     const std::size_t min_bytes = total_bytes(1);

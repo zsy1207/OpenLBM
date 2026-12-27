@@ -619,20 +619,34 @@ int main() {
             kSmallN, 40, true, static_cast<std::size_t>(gcrodr_max_recycle_depth(40, true)), 8);
         CHECK(bytes_8t > bytes_1t);
         const std::size_t k40_max = static_cast<std::size_t>(gcrodr_max_recycle_depth(40, true));
-        const std::size_t pack40_elems =
-            openlbm::detail::checked_align_up(kBasisTileSize * 41, openlbm::detail::kAlignDoubles);
+        CHECK(openlbm::detail::gcrodr_use_packed_recycle_panels(40, k40_max));
+        const std::size_t pack40_elems = openlbm::detail::checked_align_up(
+            openlbm::detail::kRecycleSubTileSize * 41, openlbm::detail::kAlignDoubles);
         CHECK(bytes_8t - bytes_1t ==
-              7 * (3 * kBasisTileSize * k40_max + pack40_elems) * sizeof(double));
+              7 * (3 * openlbm::detail::kRecycleSubTileSize * k40_max + pack40_elems) *
+                  sizeof(double));
 
-        // Budget boundary check: exact budget fits kBoundaryM; budget - 1 reduces m_mem_cap.
+        // When m + 1 > 21 * k_max, worker scratch falls back to compact unpacked 64-row panels.
+        CHECK(!openlbm::detail::gcrodr_use_packed_recycle_panels(1000, 37));
+        const std::size_t fb_1t = gcrodr_krylov_bytes(kSmallN, 1000, true, 37, 1);
+        const std::size_t fb_8t = gcrodr_krylov_bytes(kSmallN, 1000, true, 37, 8);
+        CHECK(fb_8t - fb_1t == 7 * 3 * openlbm::detail::kRecycleSubTileSize * 37 * sizeof(double));
+        CHECK(fb_8t <= openlbm::detail::gcrodr_restart_plan_bytes(kSmallN, 1000, true, 37, 8));
+
+        // A tight limit must not silently spend the saved worker memory on a different
+        // numerical restart. Freeze the previous planning boundary using its old 512-wide slots.
         constexpr std::size_t kBoundaryN = 8192, kBoundaryThreads = 4, kBoundaryM = 40;
-        const std::size_t exact_bytes =
+        const std::size_t compact =
             gcrodr_krylov_bytes(kBoundaryN, kBoundaryM, true, k40_max, kBoundaryThreads);
-        const auto exact =
-            compute_gcrodr_budget(kBoundaryN, 30, true, exact_bytes, kBoundaryThreads);
-        CHECK(exact.m_mem_cap == static_cast<int>(kBoundaryM) && exact.peak_bytes == exact_bytes);
-        CHECK(compute_gcrodr_budget(kBoundaryN, 30, true, exact_bytes - 1, kBoundaryThreads)
-                  .m_mem_cap < static_cast<int>(kBoundaryM));
+        const std::size_t old_plan =
+            compact + kBoundaryThreads * (3 * (512 - 64) * k40_max - pack40_elems) * sizeof(double);
+        CHECK(old_plan == openlbm::detail::gcrodr_restart_plan_bytes(kBoundaryN, kBoundaryM, true,
+                                                                     k40_max, kBoundaryThreads));
+        const auto exact = compute_gcrodr_budget(kBoundaryN, 30, true, old_plan, kBoundaryThreads);
+        CHECK(exact.m_mem_cap == static_cast<int>(kBoundaryM) && exact.peak_bytes == compact);
+        CHECK(
+            compute_gcrodr_budget(kBoundaryN, 30, true, old_plan - 1, kBoundaryThreads).m_mem_cap <
+            static_cast<int>(kBoundaryM));
 
         // T42L20 grid: N = (3*20 + 1) * (42 + 1)^2 = 112789
         constexpr std::size_t kT42L20N = 112789;
@@ -644,9 +658,21 @@ int main() {
         CHECK(b_t42.k_max_allowed == gcrodr_max_recycle_depth(b_t42.m_mem_cap, true));
         CHECK(b_t42.peak_bytes <= kMaxGcroDrKrylovBytes);
         const int next_m = b_t42.m_mem_cap + 1;
-        CHECK(gcrodr_krylov_bytes(kT42L20N, static_cast<std::size_t>(next_m), true,
-                                  static_cast<std::size_t>(gcrodr_max_recycle_depth(next_m, true)),
-                                  4) > kMaxGcroDrKrylovBytes);
+        CHECK(openlbm::detail::gcrodr_restart_plan_bytes(
+                  kT42L20N, static_cast<std::size_t>(next_m), true,
+                  static_cast<std::size_t>(gcrodr_max_recycle_depth(next_m, true)),
+                  4) > kMaxGcroDrKrylovBytes);
+
+        // Frozen default numerical strategy for T42L20 under the 128 MiB budget at 16 and 64
+        // threads must remain unchanged: (74, 37) at 16 threads and (63, 32) at 64 threads.
+        const GcroDrBudget b_t42_16 =
+            compute_gcrodr_budget(kT42L20N, 60, true, kMaxGcroDrKrylovBytes, /*nthreads=*/16);
+        CHECK(b_t42_16.fits_budget && b_t42_16.m_mem_cap == 74 && b_t42_16.k_max_allowed == 37);
+        CHECK(b_t42_16.peak_bytes <= kMaxGcroDrKrylovBytes);
+        const GcroDrBudget b_t42_64 =
+            compute_gcrodr_budget(kT42L20N, 60, true, kMaxGcroDrKrylovBytes, /*nthreads=*/64);
+        CHECK(b_t42_64.fits_budget && b_t42_64.m_mem_cap == 63 && b_t42_64.k_max_allowed == 32);
+        CHECK(b_t42_64.peak_bytes <= kMaxGcroDrKrylovBytes);
 
         // Non-flexible (resting) has k_recycle == 0 and allows a wider subspace
         const GcroDrBudget b_t42_rest = compute_gcrodr_budget(kT42L20N, 60, false);
@@ -692,10 +718,14 @@ int main() {
                                            3 * m * sizeof(std::vector<double>);
             const std::size_t ritz_bytes =
                 (3 * (m + 1) * m + 5 * m * m + (2 * m + 1) * km + 3 * (m + 1)) * sizeof(double);
-            const std::size_t pack_slice = openlbm::detail::checked_align_up(
-                kBasisTileSize * (m + 1), openlbm::detail::kAlignDoubles);
+            const std::size_t pack_slice = openlbm::detail::gcrodr_use_packed_recycle_panels(m, km)
+                                               ? openlbm::detail::checked_align_up(
+                                                     openlbm::detail::kRecycleSubTileSize * (m + 1),
+                                                     openlbm::detail::kAlignDoubles)
+                                               : 0;
             const std::size_t worker_scratch_bytes =
-                kPeakThreads * (3 * kBasisTileSize * km + pack_slice) * sizeof(double);
+                kPeakThreads * (3 * openlbm::detail::kRecycleSubTileSize * km + pack_slice) *
+                sizeof(double);
 
             const std::size_t actual_peak = ws.memory_bytes() + eq_scale_bytes + ortho_bytes +
                                             rec_partial_bytes + hess_bytes + ritz_bytes +
@@ -1046,9 +1076,10 @@ int main() {
         const std::size_t k_max = static_cast<std::size_t>(b_rec.k_max_allowed);
         const std::size_t nblk = (kRecN + kBasisTileSize - 1) / kBasisTileSize;
         const std::size_t expected_proj_elems = k_max * nblk;
-        const std::size_t expected_worker_elems = 3 * kRecThreads * kBasisTileSize * k_max;
+        const std::size_t expected_worker_elems =
+            3 * kRecThreads * openlbm::detail::kRecycleSubTileSize * k_max;
         const std::size_t expected_pack_slice = openlbm::detail::checked_align_up(
-            kBasisTileSize * (m_max + 1), openlbm::detail::kAlignDoubles);
+            openlbm::detail::kRecycleSubTileSize * (m_max + 1), openlbm::detail::kAlignDoubles);
         const std::size_t expected_pack_elems = kRecThreads * expected_pack_slice;
         const std::size_t expected_pack_bytes = expected_pack_elems * sizeof(double);
 
@@ -1101,12 +1132,28 @@ int main() {
 
         // 12c. Small-N (n < 4096) caps worker scratch to 1 thread (strictly <= budgeted nthreads).
         GcroDrRecycleScratch small_scratch(512, m_max, k_max, kRecThreads);
-        CHECK(small_scratch.recycle_scratch.size() == 3 * kBasisTileSize * k_max);
-        CHECK(small_scratch.recycle_scratch.capacity() == 3 * kBasisTileSize * k_max);
+        CHECK(small_scratch.recycle_scratch.size() ==
+              3 * openlbm::detail::kRecycleSubTileSize * k_max);
+        CHECK(small_scratch.recycle_scratch.capacity() ==
+              3 * openlbm::detail::kRecycleSubTileSize * k_max);
         CHECK(small_scratch.pack_scratch != nullptr);
         CHECK(small_scratch.pack_per_thread_elems == expected_pack_slice);
         CHECK(small_scratch.pack_scratch_bytes == expected_pack_slice * sizeof(double));
         CHECK(small_scratch.memory_bytes() <= expected_scratch_bytes);
+
+        // 12d. Compact fallback when m_max + 1 > 21 * k_max allocates zero pack_scratch bytes.
+        {
+            ScopedTracker scope;
+            GcroDrRecycleScratch fallback_scratch(8192, /*m_max=*/1000, /*k_max_allowed=*/37,
+                                                  /*nthreads=*/4);
+            g_tracker.active = false;
+            CHECK(g_tracker.aligned_alloc_count == 0);
+            CHECK(fallback_scratch.pack_scratch == nullptr);
+            CHECK(fallback_scratch.pack_per_thread_elems == 0);
+            CHECK(fallback_scratch.pack_scratch_bytes == 0);
+            CHECK(fallback_scratch.recycle_scratch.size() ==
+                  3 * 4 * openlbm::detail::kRecycleSubTileSize * 37);
+        }
     }
 
     // 13. FloatSlabBasis (4 bytes/element) preserves 64-byte alignment, half-size columns,

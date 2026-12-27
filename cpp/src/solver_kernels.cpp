@@ -526,6 +526,228 @@ inline void gemm_packed_8x4(const double* OPENLBM_RESTRICT pack_buf, int pack_nc
     }
 }
 
+inline void gcrodr_update_recycled_subtile_packed(
+    SlabBasis& V, FloatSlabBasis& Z, FloatSlabBasis& V_tilde, int k_old, int m, int k_new,
+    const double* OPENLBM_RESTRICT Q_C, std::size_t qc_stride, const double* OPENLBM_RESTRICT P_k,
+    std::size_t pk_stride, std::size_t sub_b, std::size_t sub_len, double* OPENLBM_RESTRICT c_tile,
+    double* OPENLBM_RESTRICT u_tile, double* OPENLBM_RESTRICT vt_tile,
+    double* OPENLBM_RESTRICT pack_buf) noexcept {
+    // Phase 1: Pack V(0..m) once into contiguous MR=8 micro-panels, then compute
+    //   c_tile  = V(0..m) * Q_C
+    //   vt_tile = V(k_old..m-1) * P_k(k_old..m-1, :)
+    pack_double_basis_tile(V, m + 1, sub_b, sub_len, pack_buf);
+    gemm_packed_8x4<false>(pack_buf, m + 1, 0, m + 1, Q_C, qc_stride, k_new, sub_len, c_tile);
+    gemm_packed_8x4<false>(pack_buf, m + 1, k_old, m, P_k, pk_stride, k_new, sub_len, vt_tile);
+
+    // Phase 2: Pack Z(0..m-1) once (FP32 -> FP64) and compute u_tile = Z(0..m-1) * P_k.
+    if (m > 0) {
+        pack_float_basis_tile(Z, m, sub_b, sub_len, pack_buf);
+        gemm_packed_8x4<false>(pack_buf, m, 0, m, P_k, pk_stride, k_new, sub_len, u_tile);
+    } else {
+        std::fill_n(u_tile, sub_len * static_cast<std::size_t>(k_new), 0.0);
+    }
+
+    // Phase 3: Pack V_tilde(0..k_old-1) once (FP32 -> FP64) and accumulate
+    //   vt_tile += V_tilde(0..k_old-1) * P_k(0..k_old-1, :)
+    if (k_old > 0) {
+        pack_float_basis_tile(V_tilde, k_old, sub_b, sub_len, pack_buf);
+        gemm_packed_8x4<true>(pack_buf, k_old, 0, k_old, P_k, pk_stride, k_new, sub_len, vt_tile);
+    }
+
+    // Phase 4: Write c_tile, u_tile, and vt_tile back once into V, Z, and V_tilde.
+    for (int r = 0; r < k_new; ++r) {
+        const double* OPENLBM_RESTRICT cr = c_tile + static_cast<std::size_t>(r) * sub_len;
+        const double* OPENLBM_RESTRICT ur = u_tile + static_cast<std::size_t>(r) * sub_len;
+        const double* OPENLBM_RESTRICT vtr = vt_tile + static_cast<std::size_t>(r) * sub_len;
+        double* OPENLBM_RESTRICT vr_dst = std::assume_aligned<kCacheLineBytes>(V.col(r) + sub_b);
+        float* OPENLBM_RESTRICT zr_dst = std::assume_aligned<kCacheLineBytes>(Z.col(r) + sub_b);
+        float* OPENLBM_RESTRICT vtr_dst =
+            std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + sub_b);
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+        for (std::size_t t = 0; t < sub_len; ++t) {
+            vr_dst[t] = cr[t];
+            zr_dst[t] = static_cast<float>(ur[t]);
+            vtr_dst[t] = static_cast<float>(vtr[t]);
+        }
+    }
+}
+
+template <std::size_t FixedLen>
+inline void gcrodr_update_recycled_subtile_compact(
+    SlabBasis& V, FloatSlabBasis& Z, FloatSlabBasis& V_tilde, int k_old, int m, int k_new,
+    const double* OPENLBM_RESTRICT Q_C, std::size_t qc_stride, const double* OPENLBM_RESTRICT P_k,
+    std::size_t pk_stride, std::size_t sub_b, std::size_t dynamic_len,
+    double* OPENLBM_RESTRICT c_tile, double* OPENLBM_RESTRICT u_tile,
+    double* OPENLBM_RESTRICT vt_tile) noexcept {
+    const std::size_t sub_len = (FixedLen > 0) ? FixedLen : dynamic_len;
+    const std::size_t panel_elems = sub_len * static_cast<std::size_t>(k_new);
+    std::fill_n(c_tile, panel_elems, 0.0);
+    std::fill_n(u_tile, panel_elems, 0.0);
+    std::fill_n(vt_tile, panel_elems, 0.0);
+
+    // C_new = V(0..m) * Q_C; Vtilde_new += V(k_old..m-1) * P_k(k_old..m-1, :)
+    for (int i = 0; i <= m; ++i) {
+        const double* OPENLBM_RESTRICT vi = std::assume_aligned<kCacheLineBytes>(V.col(i) + sub_b);
+        const double* OPENLBM_RESTRICT q_row = Q_C + static_cast<std::size_t>(i) * qc_stride;
+        const bool in_varn = (i >= k_old && i < m);
+        const double* OPENLBM_RESTRICT p_row =
+            in_varn ? (P_k + static_cast<std::size_t>(i) * pk_stride) : nullptr;
+        int r = 0;
+        for (; r + 4 <= k_new; r += 4) {
+            const double q0 = q_row[r], q1 = q_row[r + 1], q2 = q_row[r + 2], q3 = q_row[r + 3];
+            double* OPENLBM_RESTRICT c0 = c_tile + static_cast<std::size_t>(r) * sub_len;
+            double* OPENLBM_RESTRICT c1 = c0 + sub_len;
+            double* OPENLBM_RESTRICT c2 = c1 + sub_len;
+            double* OPENLBM_RESTRICT c3 = c2 + sub_len;
+            if (in_varn) {
+                const double p0 = p_row[r], p1 = p_row[r + 1], p2 = p_row[r + 2], p3 = p_row[r + 3];
+                double* OPENLBM_RESTRICT vt0 = vt_tile + static_cast<std::size_t>(r) * sub_len;
+                double* OPENLBM_RESTRICT vt1 = vt0 + sub_len;
+                double* OPENLBM_RESTRICT vt2 = vt1 + sub_len;
+                double* OPENLBM_RESTRICT vt3 = vt2 + sub_len;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+                for (std::size_t t = 0; t < sub_len; ++t) {
+                    const double vit = vi[t];
+                    c0[t] += q0 * vit;
+                    c1[t] += q1 * vit;
+                    c2[t] += q2 * vit;
+                    c3[t] += q3 * vit;
+                    vt0[t] += p0 * vit;
+                    vt1[t] += p1 * vit;
+                    vt2[t] += p2 * vit;
+                    vt3[t] += p3 * vit;
+                }
+            } else {
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+                for (std::size_t t = 0; t < sub_len; ++t) {
+                    const double vit = vi[t];
+                    c0[t] += q0 * vit;
+                    c1[t] += q1 * vit;
+                    c2[t] += q2 * vit;
+                    c3[t] += q3 * vit;
+                }
+            }
+        }
+        for (; r < k_new; ++r) {
+            const double qr = q_row[r];
+            double* OPENLBM_RESTRICT cr = c_tile + static_cast<std::size_t>(r) * sub_len;
+            if (in_varn) {
+                const double pr = p_row[r];
+                double* OPENLBM_RESTRICT vtr = vt_tile + static_cast<std::size_t>(r) * sub_len;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+                for (std::size_t t = 0; t < sub_len; ++t) {
+                    const double vit = vi[t];
+                    cr[t] += qr * vit;
+                    vtr[t] += pr * vit;
+                }
+            } else {
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+                for (std::size_t t = 0; t < sub_len; ++t) {
+                    cr[t] += qr * vi[t];
+                }
+            }
+        }
+    }
+
+    // U_new = Z(0..m-1) * P_k
+    for (int i = 0; i < m; ++i) {
+        const float* OPENLBM_RESTRICT zi = std::assume_aligned<kCacheLineBytes>(Z.col(i) + sub_b);
+        const double* OPENLBM_RESTRICT p_row = P_k + static_cast<std::size_t>(i) * pk_stride;
+        int r = 0;
+        for (; r + 4 <= k_new; r += 4) {
+            const double p0 = p_row[r], p1 = p_row[r + 1], p2 = p_row[r + 2], p3 = p_row[r + 3];
+            double* OPENLBM_RESTRICT u0 = u_tile + static_cast<std::size_t>(r) * sub_len;
+            double* OPENLBM_RESTRICT u1 = u0 + sub_len;
+            double* OPENLBM_RESTRICT u2 = u1 + sub_len;
+            double* OPENLBM_RESTRICT u3 = u2 + sub_len;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (std::size_t t = 0; t < sub_len; ++t) {
+                const double zit = static_cast<double>(zi[t]);
+                u0[t] += p0 * zit;
+                u1[t] += p1 * zit;
+                u2[t] += p2 * zit;
+                u3[t] += p3 * zit;
+            }
+        }
+        for (; r < k_new; ++r) {
+            const double pr = p_row[r];
+            double* OPENLBM_RESTRICT ur = u_tile + static_cast<std::size_t>(r) * sub_len;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (std::size_t t = 0; t < sub_len; ++t) {
+                ur[t] += pr * static_cast<double>(zi[t]);
+            }
+        }
+    }
+
+    // Vtilde_new += V_tilde(0..k_old-1) * P_k(0..k_old-1, :)
+    for (int i = 0; i < k_old; ++i) {
+        const float* OPENLBM_RESTRICT vti =
+            std::assume_aligned<kCacheLineBytes>(V_tilde.col(i) + sub_b);
+        const double* OPENLBM_RESTRICT p_row = P_k + static_cast<std::size_t>(i) * pk_stride;
+        int r = 0;
+        for (; r + 4 <= k_new; r += 4) {
+            const double p0 = p_row[r], p1 = p_row[r + 1], p2 = p_row[r + 2], p3 = p_row[r + 3];
+            double* OPENLBM_RESTRICT vt0 = vt_tile + static_cast<std::size_t>(r) * sub_len;
+            double* OPENLBM_RESTRICT vt1 = vt0 + sub_len;
+            double* OPENLBM_RESTRICT vt2 = vt1 + sub_len;
+            double* OPENLBM_RESTRICT vt3 = vt2 + sub_len;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (std::size_t t = 0; t < sub_len; ++t) {
+                const double vtit = static_cast<double>(vti[t]);
+                vt0[t] += p0 * vtit;
+                vt1[t] += p1 * vtit;
+                vt2[t] += p2 * vtit;
+                vt3[t] += p3 * vtit;
+            }
+        }
+        for (; r < k_new; ++r) {
+            const double pr = p_row[r];
+            double* OPENLBM_RESTRICT vtr = vt_tile + static_cast<std::size_t>(r) * sub_len;
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (std::size_t t = 0; t < sub_len; ++t) {
+                vtr[t] += pr * static_cast<double>(vti[t]);
+            }
+        }
+    }
+
+    // Write back into the first k_new columns of V, Z, and V_tilde
+    for (int r = 0; r < k_new; ++r) {
+        const double* OPENLBM_RESTRICT cr = c_tile + static_cast<std::size_t>(r) * sub_len;
+        const double* OPENLBM_RESTRICT ur = u_tile + static_cast<std::size_t>(r) * sub_len;
+        const double* OPENLBM_RESTRICT vtr = vt_tile + static_cast<std::size_t>(r) * sub_len;
+        double* OPENLBM_RESTRICT vr_dst = std::assume_aligned<kCacheLineBytes>(V.col(r) + sub_b);
+        float* OPENLBM_RESTRICT zr_dst = std::assume_aligned<kCacheLineBytes>(Z.col(r) + sub_b);
+        float* OPENLBM_RESTRICT vtr_dst =
+            std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + sub_b);
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+        for (std::size_t t = 0; t < sub_len; ++t) {
+            vr_dst[t] = cr[t];
+            zr_dst[t] = static_cast<float>(ur[t]);
+            vtr_dst[t] = static_cast<float>(vtr[t]);
+        }
+    }
+}
+
 } // namespace
 
 void gcrodr_update_recycled_tile_impl(
@@ -536,47 +758,34 @@ void gcrodr_update_recycled_tile_impl(
     double* OPENLBM_RESTRICT pack_buf) noexcept {
     if (k_new <= 0 || len == 0) return;
 
+    using detail::kRecycleSubTileSize;
     const std::size_t qc_stride = static_cast<std::size_t>(qc_cols);
     const std::size_t pk_stride = static_cast<std::size_t>(pk_cols);
 
-    // Phase 1: Pack V(0..m) once into contiguous MR=8 micro-panels, then compute
-    //   c_tile  = V(0..m) * Q_C
-    //   vt_tile = V(k_old..m-1) * P_k(k_old..m-1, :)
-    pack_double_basis_tile(V, m + 1, b, len, pack_buf);
-    gemm_packed_8x4<false>(pack_buf, m + 1, 0, m + 1, Q_C, qc_stride, k_new, len, c_tile);
-    gemm_packed_8x4<false>(pack_buf, m + 1, k_old, m, P_k, pk_stride, k_new, len, vt_tile);
-
-    // Phase 2: Pack Z(0..m-1) once (FP32 -> FP64) and compute u_tile = Z(0..m-1) * P_k.
-    if (m > 0) {
-        pack_float_basis_tile(Z, m, b, len, pack_buf);
-        gemm_packed_8x4<false>(pack_buf, m, 0, m, P_k, pk_stride, k_new, len, u_tile);
-    } else {
-        std::fill_n(u_tile, len * static_cast<std::size_t>(k_new), 0.0);
-    }
-
-    // Phase 3: Pack V_tilde(0..k_old-1) once (FP32 -> FP64) and accumulate
-    //   vt_tile += V_tilde(0..k_old-1) * P_k(0..k_old-1, :)
-    if (k_old > 0) {
-        pack_float_basis_tile(V_tilde, k_old, b, len, pack_buf);
-        gemm_packed_8x4<true>(pack_buf, k_old, 0, k_old, P_k, pk_stride, k_new, len, vt_tile);
-    }
-
-    // Phase 4: Write c_tile, u_tile, and vt_tile back once into V, Z, and V_tilde.
-    for (int r = 0; r < k_new; ++r) {
-        const double* OPENLBM_RESTRICT cr = c_tile + static_cast<std::size_t>(r) * len;
-        const double* OPENLBM_RESTRICT ur = u_tile + static_cast<std::size_t>(r) * len;
-        const double* OPENLBM_RESTRICT vtr = vt_tile + static_cast<std::size_t>(r) * len;
-        double* OPENLBM_RESTRICT vr_dst = std::assume_aligned<kCacheLineBytes>(V.col(r) + b);
-        float* OPENLBM_RESTRICT zr_dst = std::assume_aligned<kCacheLineBytes>(Z.col(r) + b);
-        float* OPENLBM_RESTRICT vtr_dst = std::assume_aligned<kCacheLineBytes>(V_tilde.col(r) + b);
-#if defined(_OPENMP) && !defined(_MSC_VER)
-#pragma omp simd
-#endif
-        for (std::size_t t = 0; t < len; ++t) {
-            vr_dst[t] = cr[t];
-            zr_dst[t] = static_cast<float>(ur[t]);
-            vtr_dst[t] = static_cast<float>(vtr[t]);
+    std::size_t sub_off = 0;
+    if (pack_buf != nullptr) {
+        for (; sub_off + kRecycleSubTileSize <= len; sub_off += kRecycleSubTileSize) {
+            gcrodr_update_recycled_subtile_packed(V, Z, V_tilde, k_old, m, k_new, Q_C, qc_stride,
+                                                  P_k, pk_stride, b + sub_off, kRecycleSubTileSize,
+                                                  c_tile, u_tile, vt_tile, pack_buf);
         }
+        if (sub_off < len) {
+            gcrodr_update_recycled_subtile_packed(V, Z, V_tilde, k_old, m, k_new, Q_C, qc_stride,
+                                                  P_k, pk_stride, b + sub_off, len - sub_off,
+                                                  c_tile, u_tile, vt_tile, pack_buf);
+        }
+        return;
+    }
+
+    for (; sub_off + kRecycleSubTileSize <= len; sub_off += kRecycleSubTileSize) {
+        gcrodr_update_recycled_subtile_compact<kRecycleSubTileSize>(
+            V, Z, V_tilde, k_old, m, k_new, Q_C, qc_stride, P_k, pk_stride, b + sub_off,
+            kRecycleSubTileSize, c_tile, u_tile, vt_tile);
+    }
+    if (sub_off < len) {
+        gcrodr_update_recycled_subtile_compact<0>(V, Z, V_tilde, k_old, m, k_new, Q_C, qc_stride,
+                                                  P_k, pk_stride, b + sub_off, len - sub_off,
+                                                  c_tile, u_tile, vt_tile);
     }
 }
 

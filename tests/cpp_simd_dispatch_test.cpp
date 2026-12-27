@@ -313,8 +313,8 @@ void test_gcrodr_restart_tile_kernel_parity() {
     // Cover k_old == 0, k_old/k_new not divisible by 4, partial tails (len < 8 and len % 8 != 0),
     // full tile (512), and multi-tile grids with partial tail (515 = 512 + 3, 649 = 512 + 137).
     const Case cases[] = {
-        {5, 0, 7, 3},   {7, 3, 5, 1},   {19, 0, 9, 5},  {64, 3, 6, 5},   {65, 3, 6, 5},
-        {137, 7, 6, 5}, {512, 5, 7, 7}, {515, 4, 6, 6}, {649, 9, 8, 11},
+        {5, 0, 7, 3},  {7, 3, 5, 1},   {19, 0, 9, 5},  {64, 3, 6, 5},  {65, 3, 6, 5},
+        {67, 4, 7, 6}, {137, 7, 6, 5}, {512, 5, 7, 7}, {515, 4, 6, 6}, {649, 9, 8, 11},
     };
 
     for (const Case& c : cases) {
@@ -365,7 +365,7 @@ void test_gcrodr_restart_tile_kernel_parity() {
             }
         }
 
-        auto run_once = [&](bool force_baseline, std::vector<double>& cross_out,
+        auto run_once = [&](bool force_baseline, bool use_packed, std::vector<double>& cross_out,
                             std::vector<double>& v_out, std::vector<double>& z_out,
                             std::vector<double>& vt_out) {
             set_force_baseline_for_testing(force_baseline);
@@ -398,9 +398,11 @@ void test_gcrodr_restart_tile_kernel_parity() {
                 }
             }
 
-            const std::size_t slot = kBasisTileSize * static_cast<std::size_t>(c.k_new);
+            const std::size_t slot =
+                openlbm::detail::kRecycleSubTileSize * static_cast<std::size_t>(c.k_new);
             const std::size_t pack_slot = openlbm::detail::checked_align_up(
-                kBasisTileSize * static_cast<std::size_t>(m + 1), openlbm::detail::kAlignDoubles);
+                openlbm::detail::kRecycleSubTileSize * static_cast<std::size_t>(m + 1),
+                openlbm::detail::kAlignDoubles);
             constexpr double guard = -0x1p82;
             std::vector<double> scratch[3];
             for (auto& panel : scratch)
@@ -409,14 +411,16 @@ void test_gcrodr_restart_tile_kernel_parity() {
             for (std::size_t blk = 0; blk < nblk; ++blk) {
                 const std::size_t b = blk * kBasisTileSize;
                 const std::size_t len = std::min(kBasisTileSize, c.n - b);
-                dispatch_gcrodr_update_recycled_tile(V, Z, V_tilde, c.k_old, m, c.k_new, Q_C.data(),
-                                                     c.k_new, P_k.data(), c.k_new, b, len,
-                                                     scratch[0].data() + 1, scratch[1].data() + 1,
-                                                     scratch[2].data() + 1, pack_buf.data() + 1);
+                dispatch_gcrodr_update_recycled_tile(
+                    V, Z, V_tilde, c.k_old, m, c.k_new, Q_C.data(), c.k_new, P_k.data(), c.k_new, b,
+                    len, scratch[0].data() + 1, scratch[1].data() + 1, scratch[2].data() + 1,
+                    use_packed ? (pack_buf.data() + 1) : nullptr);
                 for (const auto& panel : scratch) {
                     CHECK(panel.front() == guard && panel.back() == guard);
                 }
-                CHECK(pack_buf.front() == guard && pack_buf.back() == guard);
+                if (use_packed) {
+                    CHECK(pack_buf.front() == guard && pack_buf.back() == guard);
+                }
             }
 
             v_out.resize(c.n * static_cast<std::size_t>(c.k_new));
@@ -438,8 +442,10 @@ void test_gcrodr_restart_tile_kernel_parity() {
 
         std::vector<double> cross_def, v_def, z_def, vt_def;
         std::vector<double> cross_base, v_base, z_base, vt_base;
-        run_once(false, cross_def, v_def, z_def, vt_def);
-        run_once(true, cross_base, v_base, z_base, vt_base);
+        std::vector<double> cross_compact, v_compact, z_compact, vt_compact;
+        run_once(false, true, cross_def, v_def, z_def, vt_def);
+        run_once(true, true, cross_base, v_base, z_base, vt_base);
+        run_once(false, false, cross_compact, v_compact, z_compact, vt_compact);
 
         if (c.k_old > 0) {
             CHECK(rel_l2_diff(cross_def, cross_base) < 1e-12);
@@ -447,6 +453,9 @@ void test_gcrodr_restart_tile_kernel_parity() {
         CHECK(rel_l2_diff(v_def, v_base) < 1e-12);
         CHECK(rel_l2_diff(z_def, z_base) < 1e-6);
         CHECK(rel_l2_diff(vt_def, vt_base) < 1e-6);
+        CHECK(rel_l2_diff(v_def, v_compact) < 1e-12);
+        CHECK(rel_l2_diff(z_def, z_compact) < 1e-6);
+        CHECK(rel_l2_diff(vt_def, vt_compact) < 1e-6);
     }
 }
 #endif

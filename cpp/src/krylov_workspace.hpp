@@ -133,25 +133,27 @@ struct GcroDrRecycleScratch {
         if (m_max == std::numeric_limits<std::size_t>::max()) {
             throw std::bad_alloc();
         }
-        const std::size_t mp1 = m_max + 1;
         const std::size_t nblk = (n == 0) ? 0 : (1 + (n - 1) / kBasisTileSize);
         const std::size_t nt = (n >= 4096) ? std::max<std::size_t>(1, nthreads) : 1;
         const std::size_t proj_elems = checked_mul_size(k_max_allowed, nblk);
-        const std::size_t worker_slot = checked_mul_size(kBasisTileSize, k_max_allowed);
+        const std::size_t worker_slot = checked_mul_size(kRecycleSubTileSize, k_max_allowed);
         const std::size_t worker_per_thread = checked_mul_size(3, worker_slot);
         const std::size_t worker_elems = checked_mul_size(nt, worker_per_thread);
-        const std::size_t pack_slice =
-            checked_align_up(checked_mul_size(kBasisTileSize, mp1), kAlignDoubles);
-        const std::size_t pack_total_elems = checked_mul_size(nt, pack_slice);
-        const std::size_t pack_bytes = checked_mul_size(pack_total_elems, sizeof(double));
 
         proj_partial.resize(proj_elems);
         proj_tile_sq.resize(nblk);
         cross_partial.resize(proj_elems);
         recycle_scratch.resize(worker_elems);
-        pack_scratch = alloc_aligned_doubles(pack_total_elems);
-        pack_per_thread_elems = pack_slice;
-        pack_scratch_bytes = pack_bytes;
+        if (gcrodr_use_packed_recycle_panels(m_max, k_max_allowed)) {
+            const std::size_t mp1 = m_max + 1;
+            const std::size_t pack_slice =
+                checked_align_up(checked_mul_size(kRecycleSubTileSize, mp1), kAlignDoubles);
+            const std::size_t pack_total_elems = checked_mul_size(nt, pack_slice);
+            const std::size_t pack_bytes = checked_mul_size(pack_total_elems, sizeof(double));
+            pack_scratch = alloc_aligned_doubles(pack_total_elems);
+            pack_per_thread_elems = pack_slice;
+            pack_scratch_bytes = pack_bytes;
+        }
         c_proj.reserve(k_max_allowed);
         c_step.reserve(k_max_allowed);
     }

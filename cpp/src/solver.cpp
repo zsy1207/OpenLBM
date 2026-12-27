@@ -1076,26 +1076,28 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatSlabBasis& Z, Float
     const int nthreads = (N >= 4096) ? std::max(1, budgeted_nthreads) : 1;
     const std::size_t nt = static_cast<std::size_t>(nthreads);
     const std::size_t slot_elems =
-        detail::checked_mul_size(detail::kBasisTileSize, static_cast<std::size_t>(k_new));
+        detail::checked_mul_size(detail::kRecycleSubTileSize, static_cast<std::size_t>(k_new));
     const std::size_t per_thread_elems = detail::checked_mul_size(3, slot_elems);
     const std::size_t total_scratch_elems = detail::checked_mul_size(nt, per_thread_elems);
     if (rec_scratch.recycle_scratch.size() < total_scratch_elems) {
         throw std::logic_error(
             "update_recycled_bases_inplace: preallocated scratch capacity exceeded");
     }
-    const std::size_t req_pack_slice = detail::checked_align_up(
-        detail::checked_mul_size(detail::kBasisTileSize, static_cast<std::size_t>(m) + 1),
-        detail::kAlignDoubles);
+    const bool use_packed = (rec_scratch.pack_scratch != nullptr);
     const std::size_t pack_slice = rec_scratch.pack_per_thread_elems;
-    const std::size_t total_pack_bytes =
-        detail::checked_mul_size(detail::checked_mul_size(nt, pack_slice), sizeof(double));
-    if (!rec_scratch.pack_scratch || pack_slice < req_pack_slice ||
-        rec_scratch.pack_scratch_bytes < total_pack_bytes) {
-        throw std::logic_error(
-            "update_recycled_bases_inplace: preallocated pack scratch capacity exceeded");
+    if (use_packed) {
+        const std::size_t req_pack_slice = detail::checked_align_up(
+            detail::checked_mul_size(detail::kRecycleSubTileSize, static_cast<std::size_t>(m) + 1),
+            detail::kAlignDoubles);
+        const std::size_t total_pack_bytes =
+            detail::checked_mul_size(detail::checked_mul_size(nt, pack_slice), sizeof(double));
+        if (pack_slice < req_pack_slice || rec_scratch.pack_scratch_bytes < total_pack_bytes) {
+            throw std::logic_error(
+                "update_recycled_bases_inplace: preallocated pack scratch capacity exceeded");
+        }
     }
     double* const scratch_base = rec_scratch.recycle_scratch.data();
-    double* const pack_base = rec_scratch.pack_scratch.get();
+    double* const pack_base = use_packed ? rec_scratch.pack_scratch.get() : nullptr;
 
 #pragma omp parallel num_threads(nthreads) if (nthreads > 1 && N >= 4096)
     {
@@ -1107,7 +1109,7 @@ inline void update_recycled_bases_inplace(SlabBasis& V, FloatSlabBasis& Z, Float
         double* const c_tile = scratch_base + tid * per_thread_elems;
         double* const u_tile = c_tile + slot_elems;
         double* const vt_tile = u_tile + slot_elems;
-        double* const pack_buf = pack_base + tid * pack_slice;
+        double* const pack_buf = use_packed ? (pack_base + tid * pack_slice) : nullptr;
 
 #pragma omp for schedule(static)
         for (std::ptrdiff_t blk = 0; blk < nblk; ++blk) {
