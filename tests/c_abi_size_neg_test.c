@@ -66,8 +66,10 @@ int main(void) {
     int rc = 0;
 
     /* 0. Pure-C capability probes openlbm_supports_solver_type(),
-     * openlbm_integrate_skips_null_info(), and openlbm_avx2_analysis_panels_enabled() */
+     * openlbm_integrate_skips_null_info(), openlbm_avx2_analysis_panels_enabled(),
+     * and openlbm_avx2_analysis_packed_enabled() */
     const int avx2_panels_enabled = openlbm_avx2_analysis_panels_enabled();
+    const int avx2_packed_enabled = openlbm_avx2_analysis_packed_enabled();
     if (OPENLBM_SOLVER_GMRES_LOWMEM != 2 || OPENLBM_SOLVER_GCRODR != 3 ||
         openlbm_supports_solver_type(OPENLBM_SOLVER_GMRES) != 1 ||
         openlbm_supports_solver_type(OPENLBM_SOLVER_BICGSTAB) != 1 ||
@@ -75,7 +77,9 @@ int main(void) {
         openlbm_supports_solver_type(OPENLBM_SOLVER_GCRODR) != 1 ||
         openlbm_supports_solver_type(-1) != 0 || openlbm_supports_solver_type(4) != 0 ||
         openlbm_integrate_skips_null_info() != 1 ||
-        (avx2_panels_enabled != 0 && avx2_panels_enabled != 1)) {
+        (avx2_panels_enabled != 0 && avx2_panels_enabled != 1) ||
+        (avx2_packed_enabled != 0 && avx2_packed_enabled != 1) ||
+        (avx2_panels_enabled != 0 && avx2_packed_enabled != 0)) {
         fprintf(stderr, "FAIL: C ABI capability probe returned unexpected values\n");
         rc = 1;
         goto cleanup;

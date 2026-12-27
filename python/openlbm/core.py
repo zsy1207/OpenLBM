@@ -332,6 +332,7 @@ class OpenLBMLib:
         self.has_vertical_grid: bool = False
         self.has_hdiff_momentum_mode: bool = False
         self.has_avx2_analysis_panels_enabled: bool = False
+        self.has_avx2_analysis_packed_enabled: bool = False
         self.has_get_num_threads: bool = False
         self.has_solve_steady_spec_ex: bool = False
         self.has_solve_steady_grid_ex: bool = False
@@ -472,6 +473,17 @@ class OpenLBMLib:
             return bool(self.lib.openlbm_avx2_analysis_panels_enabled())
         return False
 
+    def avx2_analysis_packed_enabled(self) -> bool:
+        """Return whether opt-in AVX2+FMA exact-order packed analysis is active.
+
+        Older native libraries lacking ``openlbm_avx2_analysis_packed_enabled`` do
+        not implement the opt-in AVX2+FMA packed analysis path, so this returns
+        ``False`` to preserve default checkpoint fingerprints.
+        """
+        if self.has_avx2_analysis_packed_enabled:
+            return bool(self.lib.openlbm_avx2_analysis_packed_enabled())
+        return False
+
     def _bind(self) -> None:
         lib = self.lib
         c_vp = ctypes.c_void_p
@@ -514,6 +526,9 @@ class OpenLBMLib:
 
         self.has_avx2_analysis_panels_enabled = self._bind_optional(
             "openlbm_avx2_analysis_panels_enabled", [], c_i
+        )
+        self.has_avx2_analysis_packed_enabled = self._bind_optional(
+            "openlbm_avx2_analysis_packed_enabled", [], c_i
         )
 
         lib.openlbm_memory_bytes.argtypes = [c_vp]

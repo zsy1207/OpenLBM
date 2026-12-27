@@ -89,13 +89,13 @@ OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_s2g_2d, s2g_2d_impl,
                                  (ctx, spec_in, grid_out, sc));
 
 OPENLBM_DUAL_ISA_PANEL_KERNEL_NOEXCEPT(
-    void, dispatch_g2s_batch, g2s_batch_impl, g2s_batch_panels_impl,
+    void, dispatch_g2s_batch, g2s_batch_impl, g2s_batch_panels_impl, g2s_batch_packed_impl,
     (const detail::SpectralKernelContext& ctx, const double* grid_in, double* spec_out, int nlev,
      std::size_t grid_stride, const detail::SpectralScratchView& sc),
     (ctx, grid_in, spec_out, nlev, grid_stride, sc));
 
 OPENLBM_DUAL_ISA_PANEL_KERNEL_NOEXCEPT(void, dispatch_g2s_batch_multi, g2s_batch_multi_impl,
-                                       g2s_batch_multi_panels_impl,
+                                       g2s_batch_multi_panels_impl, g2s_batch_multi_packed_impl,
                                        (const detail::SpectralKernelContext& ctx,
                                         const double* const* grid_in, double* const* spec_out,
                                         int nfields, int nlev, std::size_t grid_stride,
@@ -141,6 +141,7 @@ OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_curl_div_2d, curl_div_2d_impl,
 
 OPENLBM_DUAL_ISA_PANEL_KERNEL_NOEXCEPT(
     void, dispatch_curl_div_batch, curl_div_batch_impl, curl_div_batch_panels_impl,
+    curl_div_batch_packed_impl,
     (const detail::SpectralKernelContext& ctx, const double* A_grid, const double* B_grid,
      double* curl_spec, double* div_spec, int nlev, std::size_t grid_stride,
      const detail::SpectralScratchView& sc),
