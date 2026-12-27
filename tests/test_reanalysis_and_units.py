@@ -553,6 +553,260 @@ def test_prepare_basic_state_hybrid_formula_terms_ps_resolution_and_validation()
         prepare_basic_state(ds_declared, truncation=7, nlev=5, ps_var="ps")
 
 
+def test_prepare_basic_state_multi_source_hybrid_ps_consistency() -> None:
+    """Multi-source hybrid inputs validate normalized ps arrays, grid, time, and declared sources."""
+    ds_base = reanalysis.make_synthetic_hybrid_dataset(n_lat=37, n_lon=72, use_a_p0=False)
+    ref_out = prepare_basic_state(ds_base, truncation=7, nlev=5)
+
+    # Split into distinct u/v/T datasets, each declaring `ps: ps` in formula_terms.
+    ds_u = ds_base[["ua", "ap", "b", "ps"]].copy(deep=True)
+    ds_v = ds_base[["va", "ap", "b", "ps"]].copy(deep=True)
+    ds_t = ds_base[["ta", "ap", "b", "ps"]].copy(deep=True)
+
+    # 1. Consistent multi-source: ds_v stores ps in hPa on ascending lat and [0, 360) lon.
+    lat_asc = ds_v["lat"].values[::-1].copy()
+    lon_360 = np.mod(ds_v["lon"].values, 360.0)
+    lon_order = np.argsort(lon_360, kind="mergesort")
+    ds_v_norm = xr.Dataset(
+        data_vars={
+            "va": (
+                ("lev", "lat", "lon"),
+                np.take(ds_v["va"].values[:, ::-1, :], lon_order, axis=-1),
+                dict(ds_v["va"].attrs),
+            ),
+            "ap": (("lev",), ds_v["ap"].values.copy(), dict(ds_v["ap"].attrs)),
+            "b": (("lev",), ds_v["b"].values.copy(), dict(ds_v["b"].attrs)),
+            "ps": (
+                ("lat", "lon"),
+                np.take(ds_v["ps"].values[::-1, :], lon_order, axis=-1) / 100.0,
+                {"units": "hPa", "standard_name": "surface_air_pressure"},
+            ),
+        },
+        coords={
+            "lev": ("lev", ds_v["lev"].values.copy(), dict(ds_v["lev"].attrs)),
+            "lat": ("lat", lat_asc, dict(ds_v["lat"].attrs)),
+            "lon": ("lon", lon_360[lon_order], dict(ds_v["lon"].attrs)),
+        },
+    )
+    ds_ps_ext = xr.Dataset(
+        data_vars={
+            "sp": (
+                ("lat", "lon"),
+                ds_base["ps"].values / 100.0,
+                {"units": "hPa", "standard_name": "surface_air_pressure"},
+            )
+        },
+        coords={"lat": ds_base["lat"], "lon": ds_base["lon"]},
+    )
+    out_consistent = prepare_basic_state(
+        u_source=ds_u,
+        v_source=ds_v_norm,
+        t_source=ds_t,
+        ps_source=ds_ps_ext,
+        ps_var="sp",
+        truncation=7,
+        nlev=5,
+    )
+    for var in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(out_consistent[var].values, ref_out[var].values, rtol=1e-13)
+
+    # Also succeeds with ps_var=None when external ps_source uses alias `sp` matching declared `ps`.
+    out_consistent_alias = prepare_basic_state(
+        u_source=ds_u,
+        v_source=ds_v_norm,
+        t_source=ds_t,
+        ps_source=ds_ps_ext,
+        truncation=7,
+        nlev=5,
+    )
+    np.testing.assert_allclose(out_consistent_alias["ps"].values, ref_out["ps"].values, rtol=1e-13)
+
+    # 2. Consistent split-file CMIP style: 3D datasets declare `ps: ps` without bundling `ps`.
+    ds_ps_only = ds_base[["ps"]].copy(deep=True)
+    out_split = prepare_basic_state(
+        u_source=ds_u.drop_vars("ps"),
+        v_source=ds_v.drop_vars("ps"),
+        t_source=ds_t.drop_vars("ps"),
+        ps_source=ds_ps_only,
+        truncation=7,
+        nlev=5,
+    )
+    np.testing.assert_allclose(out_split["ps"].values, ref_out["ps"].values, rtol=1e-13)
+
+    # 3. Inconsistent values: distinct T dataset declares identically named `ps` with different values.
+    ds_t_bad_val = ds_t.copy(deep=True)
+    ds_t_bad_val["ps"] = (
+        ("lat", "lon"),
+        ds_t["ps"].values * 0.92,
+        dict(ds_t["ps"].attrs),
+    )
+    with pytest.raises(ValueError, match="Surface pressure values conflict"):
+        prepare_basic_state(
+            u_source=ds_u,
+            v_source=ds_v,
+            t_source=ds_t_bad_val,
+            ps_source=ds_u,
+            truncation=7,
+            nlev=5,
+        )
+
+    # 4. Inconsistent timestamps on identically named declared `ps` across datasets.
+    t0 = np.array([np.datetime64("2020-01-01T00:00:00")])
+    t1 = np.array([np.datetime64("2020-01-02T00:00:00")])
+    ds_u_t = ds_u.expand_dims(time=t0)
+    ds_v_t = ds_v.expand_dims(time=t0)
+    # Keep `ta` on t0 while giving declared `ps` a conflicting valid_time coordinate (t1):
+    ds_t_bad_ps_time = xr.Dataset(
+        data_vars={
+            "ta": (("time", "lev", "lat", "lon"), ds_t["ta"].values[None], dict(ds_t["ta"].attrs)),
+            "ap": ds_t["ap"],
+            "b": ds_t["b"],
+            "ps": (
+                ("valid_time", "lat", "lon"),
+                ds_t["ps"].values[None],
+                dict(ds_t["ps"].attrs),
+            ),
+        },
+        coords={
+            "time": t0,
+            "valid_time": t1,
+            "lev": ds_t["lev"],
+            "lat": ds_t["lat"],
+            "lon": ds_t["lon"],
+        },
+    )
+    with pytest.raises(ValueError, match="Surface pressure timestamp conflict"):
+        prepare_basic_state(
+            u_source=ds_u_t,
+            v_source=ds_v_t,
+            t_source=ds_t_bad_ps_time,
+            ps_source=ds_u_t,
+            time_index=0,
+            truncation=7,
+            nlev=5,
+        )
+
+    # 5. Inconsistent horizontal grid on identically named declared `ps` in T dataset.
+    ds_t_bad_grid = xr.Dataset(
+        data_vars={
+            "ta": ds_t["ta"],
+            "ap": ds_t["ap"],
+            "b": ds_t["b"],
+            "ps": (
+                ("latitude", "longitude"),
+                ds_t["ps"].values[::2, ::2],
+                dict(ds_t["ps"].attrs),
+            ),
+        },
+        coords={
+            "lev": ds_t["lev"],
+            "lat": ds_t["lat"],
+            "lon": ds_t["lon"],
+            "latitude": ("latitude", ds_t["lat"].values[::2], dict(ds_t["lat"].attrs)),
+            "longitude": ("longitude", ds_t["lon"].values[::2], dict(ds_t["lon"].attrs)),
+        },
+    )
+    with pytest.raises(ValueError, match="Surface pressure horizontal grid conflict"):
+        prepare_basic_state(
+            u_source=ds_u,
+            v_source=ds_v,
+            t_source=ds_t_bad_grid,
+            ps_source=ds_u,
+            truncation=7,
+            nlev=5,
+        )
+
+    # 6. Externally supplied ps_source disagreeing with declared ps (same name, explicit ps_var,
+    #    timestamp mismatch, grid mismatch, and split-file ps_var conflict).
+    ds_ext_bad_same_name = xr.Dataset(
+        data_vars={
+            "ps": (
+                ("lat", "lon"),
+                ds_base["ps"].values + 500.0,
+                dict(ds_base["ps"].attrs),
+            )
+        },
+        coords={"lat": ds_base["lat"], "lon": ds_base["lon"]},
+    )
+    with pytest.raises(ValueError, match="Surface pressure values conflict"):
+        prepare_basic_state(
+            ds_base,
+            ps_source=ds_ext_bad_same_name,
+            truncation=7,
+            nlev=5,
+        )
+
+    ds_ext_bad_sp = xr.Dataset(
+        data_vars={
+            "sp": (
+                ("lat", "lon"),
+                ds_base["ps"].values * 0.95,
+                {"units": "Pa", "standard_name": "surface_air_pressure"},
+            )
+        },
+        coords={"lat": ds_base["lat"], "lon": ds_base["lon"]},
+    )
+    with pytest.raises(ValueError, match="Surface pressure values conflict"):
+        prepare_basic_state(
+            ds_base,
+            ps_source=ds_ext_bad_sp,
+            ps_var="sp",
+            truncation=7,
+            nlev=5,
+        )
+
+    ds_ext_bad_time = ds_ps_ext.expand_dims(time=t1)
+    with pytest.raises(ValueError, match="Surface pressure timestamp conflict"):
+        prepare_basic_state(
+            ds_base.expand_dims(time=t0),
+            ps_source=ds_ext_bad_time,
+            ps_var="sp",
+            time_index=0,
+            truncation=7,
+            nlev=5,
+        )
+
+    ds_ext_bad_grid = xr.Dataset(
+        data_vars={
+            "sp": (
+                ("lat", "lon"),
+                ds_base["ps"].values[::2, ::2],
+                {"units": "Pa", "standard_name": "surface_air_pressure"},
+            )
+        },
+        coords={
+            "lat": ("lat", ds_base["lat"].values[::2], dict(ds_base["lat"].attrs)),
+            "lon": ("lon", ds_base["lon"].values[::2], dict(ds_base["lon"].attrs)),
+        },
+    )
+    with pytest.raises(ValueError, match="Surface pressure horizontal grid conflict"):
+        prepare_basic_state(
+            ds_base,
+            ps_source=ds_ext_bad_grid,
+            ps_var="sp",
+            truncation=7,
+            nlev=5,
+        )
+
+    ds_split_conflict = ds_ps_only.assign(
+        sp=(
+            ("lat", "lon"),
+            ds_base["ps"].values * 0.94,
+            {"units": "Pa", "standard_name": "surface_air_pressure"},
+        )
+    )
+    with pytest.raises(ValueError, match="Surface pressure values conflict"):
+        prepare_basic_state(
+            u_source=ds_u.drop_vars("ps"),
+            v_source=ds_v.drop_vars("ps"),
+            t_source=ds_t.drop_vars("ps"),
+            ps_source=ds_split_conflict,
+            ps_var="sp",
+            truncation=7,
+            nlev=5,
+        )
+
+
 def test_remap_apis_preserve_masked_array_missingness() -> None:
     """Horizontal and vertical remap APIs preserve MaskedArray missingness without interpolating fill values."""
     fill = 1.0e20

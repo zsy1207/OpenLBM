@@ -1129,6 +1129,76 @@ def _extract_formula_terms_ps(
     return terms.get("ps")
 
 
+_SurfacePressureRecord: TypeAlias = tuple[
+    str, xr.Dataset, str, np.ndarray, np.ndarray, np.ndarray, object | None
+]
+
+
+def _extract_validated_surface_pressure(
+    ds: xr.Dataset,
+    var_name: str,
+    *,
+    time_index: int | None,
+    cache: dict[tuple[int, str], tuple[np.ndarray, np.ndarray, np.ndarray, object | None]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, object | None]:
+    """Validate and extract normalized 2D true surface pressure in Pa."""
+    key = (id(ds), var_name)
+    if key in cache:
+        return cache[key]
+    if _is_mslp_variable(var_name, dict(ds[var_name].attrs)):
+        raise ValueError(
+            f"Variable '{var_name}' is mean sea-level pressure, not true surface pressure. "
+            "OpenLBM requires true surface pressure (sp / ps in Pa) so terrain and sigma "
+            "levels match the atmosphere."
+        )
+    ps_src, lat_ps, lon_ps, ts_ps = _extract_2d_field(
+        ds, var_name, time_index=time_index, unit_converter=_convert_pressure_to_pa
+    )
+    if not np.all(np.isfinite(ps_src)) or float(np.min(ps_src)) <= 0.0:
+        raise ValueError(f"True surface pressure '{var_name}' must be finite and strictly positive")
+    result = (ps_src, lat_ps, lon_ps, ts_ps)
+    cache[key] = result
+    return result
+
+
+def _assert_consistent_surface_pressure(
+    ref_label: str,
+    ref_arr: np.ndarray,
+    ref_lat: np.ndarray,
+    ref_lon: np.ndarray,
+    ref_ts: object | None,
+    other_label: str,
+    other_arr: np.ndarray,
+    other_lat: np.ndarray,
+    other_lon: np.ndarray,
+    other_ts: object | None,
+) -> None:
+    """Validate grid, timestamp, and normalized Pa values match between two surface pressures."""
+    if (
+        ref_lat.shape != other_lat.shape
+        or ref_lon.shape != other_lon.shape
+        or not np.allclose(ref_lat, other_lat, rtol=0.0, atol=1e-5)
+        or not np.allclose(ref_lon, other_lon, rtol=0.0, atol=1e-5)
+    ):
+        raise ValueError(
+            f"Surface pressure horizontal grid conflict between {ref_label} "
+            f"{(ref_lat.size, ref_lon.size)} and {other_label} "
+            f"{(other_lat.size, other_lon.size)}"
+        )
+    if ref_ts is not None and other_ts is not None and not _timestamps_equal(ref_ts, other_ts):
+        raise ValueError(
+            f"Surface pressure timestamp conflict between {ref_label} ({ref_ts}) "
+            f"and {other_label} ({other_ts}); all surface-pressure sources must select "
+            "the same valid time."
+        )
+    if not np.allclose(ref_arr, other_arr, rtol=1e-6, atol=0.1):
+        max_diff = float(np.max(np.abs(ref_arr - other_arr)))
+        raise ValueError(
+            f"Surface pressure values conflict between {ref_label} and {other_label}: "
+            f"max absolute difference is {max_diff:.3g} Pa."
+        )
+
+
 def _extract_3d_hybrid_field(
     ds: xr.Dataset,
     var_name: str,
@@ -1505,69 +1575,79 @@ def _prepare_basic_state_with_diagnostics(
         )
 
         # If hybrid coordinates declare `ps` in CF `formula_terms`, resolve and validate
-        # that declared variable instead of silently selecting another pressure field.
-        formula_ps: str | None = None
-        formula_ps_datasets: list[xr.Dataset] = []
+        # every declared source (arrays, grid, timestamp, units, non-MSLP) rather than
+        # comparing variable names alone.
+        ps_cache: dict[
+            tuple[int, str], tuple[np.ndarray, np.ndarray, np.ndarray, object | None]
+        ] = {}
+        declared_ps_entries: list[tuple[str, xr.Dataset, str]] = []
+        declared_ps_records: list[_SurfacePressureRecord] = []
+        external_only_declarations: list[tuple[str, xr.Dataset, str]] = []
+
         if is_hybrid:
-            declared_ps_entries: list[tuple[str, xr.Dataset, str]] = []
             for label, ds_3d, vname in (
                 ("u", ds_u, resolved_u),
                 ("v", ds_v, resolved_v),
                 ("T", ds_t, resolved_t),
             ):
                 ps_term = _extract_formula_terms_ps(ds_3d, vname, time_index=time_index)
-                if ps_term is not None:
-                    declared_ps_entries.append((label, ds_3d, ps_term))
-            unique_ps_terms = {entry[2] for entry in declared_ps_entries}
-            if len(unique_ps_terms) > 1:
-                summary = ", ".join(f"{lbl}={name!r}" for lbl, _, name in declared_ps_entries)
-                raise ValueError(
-                    f"Inconsistent CF hybrid-coordinate formula_terms surface pressure "
-                    f"declarations across 3D variables: {summary}"
-                )
-            if unique_ps_terms:
-                formula_ps = next(iter(unique_ps_terms))
-                formula_ps_datasets = [entry[1] for entry in declared_ps_entries]
+                if ps_term is None:
+                    continue
+                declared_ps_entries.append((label, ds_3d, ps_term))
+                if ps_term in ds_3d.data_vars or ps_term in ds_3d.coords:
+                    arr_d, lat_d, lon_d, ts_d = _extract_validated_surface_pressure(
+                        ds_3d, ps_term, time_index=time_index, cache=ps_cache
+                    )
+                    declared_ps_records.append((label, ds_3d, ps_term, arr_d, lat_d, lon_d, ts_d))
+                elif ds_3d is ds_ps:
+                    if ps_var is not None and ps_var != ps_term:
+                        raise ValueError(
+                            f"Requested surface pressure variable ps_var={ps_var!r} conflicts "
+                            f"with CF hybrid-coordinate formula_terms declaration ps: {ps_term!r}"
+                        )
+                    raise ValueError(
+                        f"CF hybrid-coordinate formula_terms for {label} declares surface "
+                        f"pressure variable {ps_term!r}, which was not found in the "
+                        f"surface-pressure dataset (available variables: {list(ds_ps.data_vars)})."
+                    )
+                else:
+                    external_only_declarations.append((label, ds_3d, ps_term))
 
-        # Validate true surface pressure presence and reject mean sea-level pressure.
-        resolved_ps: str | None
-        if ps_var is not None:
-            if (
-                formula_ps is not None
-                and ps_var != formula_ps
-                and any(ds_ps is ds_src for ds_src in formula_ps_datasets)
-            ):
-                raise ValueError(
-                    f"Requested surface pressure variable ps_var={ps_var!r} conflicts with "
-                    f"CF hybrid-coordinate formula_terms declaration ps: {formula_ps!r}"
-                )
-            if ps_var not in ds_ps.data_vars and ps_var not in ds_ps.coords:
-                raise ValueError(
-                    f"Requested surface pressure variable {ps_var!r} not found; "
-                    f"available variables: {list(ds_ps.data_vars)}"
-                )
-            resolved_ps = ps_var
-        elif formula_ps is not None:
-            if formula_ps not in ds_ps.data_vars and formula_ps not in ds_ps.coords:
-                raise ValueError(
-                    f"CF hybrid-coordinate formula_terms declares surface pressure variable "
-                    f"{formula_ps!r}, which was not found in the surface-pressure dataset "
-                    f"(available variables: {list(ds_ps.data_vars)})."
-                )
-            resolved_ps = formula_ps
-        else:
-            resolved_ps = _find_var_name(
-                ds_ps,
+            # Validate consistency across all declared surface-pressure fields present in
+            # the 3D datasets (normalized Pa arrays, grid alignment, and timestamps).
+            if len(declared_ps_records) > 1:
+                ref_lbl, ref_ds, ref_name, ref_arr, ref_lat, ref_lon, ref_ts = declared_ps_records[
+                    0
+                ]
+                for lbl, ds_d, name, arr_d, lat_d, lon_d, ts_d in declared_ps_records[1:]:
+                    if ds_d is ref_ds and name == ref_name:
+                        continue
+                    _assert_consistent_surface_pressure(
+                        f"{ref_lbl} (formula_terms ps: {ref_name!r})",
+                        ref_arr,
+                        ref_lat,
+                        ref_lon,
+                        ref_ts,
+                        f"{lbl} (formula_terms ps: {name!r})",
+                        arr_d,
+                        lat_d,
+                        lon_d,
+                        ts_d,
+                    )
+
+        def _discover_ps_var(ds_target: xr.Dataset) -> str:
+            found = _find_var_name(
+                ds_target,
                 None,
                 _PS_ALIASES,
                 ("surface_air_pressure",),
                 "surface pressure",
                 exclude_predicate=lambda name, da: _is_mslp_variable(name, dict(da.attrs)),
             )
-            if resolved_ps is None:
+            if found is None:
                 mslp_found = [
                     str(name)
-                    for name, da in ds_ps.data_vars.items()
+                    for name, da in ds_target.data_vars.items()
                     if _is_mslp_variable(str(name), dict(da.attrs))
                 ]
                 if mslp_found:
@@ -1578,22 +1658,88 @@ def _prepare_basic_state_with_diagnostics(
                     )
                 raise ValueError(
                     "True surface pressure (ps / sp) is required but was not found in the input "
-                    f"dataset (available variables: {list(ds_ps.data_vars)}). Pass ps_source or "
-                    "ps_var to supply true surface pressure."
+                    f"dataset (available variables: {list(ds_target.data_vars)}). Pass ps_source "
+                    "or ps_var to supply true surface pressure."
                 )
+            return found
 
-        if _is_mslp_variable(resolved_ps, dict(ds_ps[resolved_ps].attrs)):
-            raise ValueError(
-                f"Variable '{resolved_ps}' is mean sea-level pressure, not true surface pressure. "
-                "OpenLBM requires true surface pressure (sp / ps in Pa) so terrain and sigma "
-                "levels match the atmosphere."
-            )
+        # Validate true surface pressure presence and reject mean sea-level pressure.
+        resolved_ps: str
+        if ps_var is not None:
+            for lbl, ds_src, ps_term in declared_ps_entries:
+                if ds_ps is ds_src and ps_var != ps_term:
+                    raise ValueError(
+                        f"Requested surface pressure variable ps_var={ps_var!r} conflicts with "
+                        f"CF hybrid-coordinate formula_terms declaration ps: {ps_term!r} on {lbl}"
+                    )
+            if ps_var not in ds_ps.data_vars and ps_var not in ds_ps.coords:
+                raise ValueError(
+                    f"Requested surface pressure variable {ps_var!r} not found; "
+                    f"available variables: {list(ds_ps.data_vars)}"
+                )
+            resolved_ps = ps_var
+            for lbl, _, ps_term in external_only_declarations:
+                if ps_term in ds_ps.data_vars or ps_term in ds_ps.coords:
+                    arr_d, lat_d, lon_d, ts_d = _extract_validated_surface_pressure(
+                        ds_ps, ps_term, time_index=time_index, cache=ps_cache
+                    )
+                    declared_ps_records.append((lbl, ds_ps, ps_term, arr_d, lat_d, lon_d, ts_d))
+        elif declared_ps_entries:
+            for lbl, _, ps_term in external_only_declarations:
+                if ps_term not in ds_ps.data_vars and ps_term not in ds_ps.coords:
+                    raise ValueError(
+                        f"CF hybrid-coordinate formula_terms for {lbl} declares surface "
+                        f"pressure variable {ps_term!r}, which was not found in the {lbl} "
+                        f"dataset or the surface-pressure dataset "
+                        f"(available variables: {list(ds_ps.data_vars)})."
+                    )
+                arr_d, lat_d, lon_d, ts_d = _extract_validated_surface_pressure(
+                    ds_ps, ps_term, time_index=time_index, cache=ps_cache
+                )
+                declared_ps_records.append((lbl, ds_ps, ps_term, arr_d, lat_d, lon_d, ts_d))
 
-        ps_src, lat_ps, lon_ps, ts_ps = _extract_2d_field(
-            ds_ps, resolved_ps, time_index=time_index, unit_converter=_convert_pressure_to_pa
+            same_ds_terms = [
+                ps_term for _, ds_src, ps_term in declared_ps_entries if ds_src is ds_ps
+            ]
+            if same_ds_terms:
+                resolved_ps = same_ds_terms[0]
+            else:
+                unique_declared_names = list(
+                    dict.fromkeys(ps_term for _, _, ps_term in declared_ps_entries)
+                )
+                present_in_ps = [
+                    name
+                    for name in unique_declared_names
+                    if name in ds_ps.data_vars or name in ds_ps.coords
+                ]
+                if present_in_ps:
+                    resolved_ps = present_in_ps[0]
+                else:
+                    resolved_ps = _discover_ps_var(ds_ps)
+        else:
+            resolved_ps = _discover_ps_var(ds_ps)
+
+        ps_src, lat_ps, lon_ps, ts_ps = _extract_validated_surface_pressure(
+            ds_ps, resolved_ps, time_index=time_index, cache=ps_cache
         )
-        if not np.all(np.isfinite(ps_src)) or float(np.min(ps_src)) <= 0.0:
-            raise ValueError("True surface pressure ps must be finite and strictly positive")
+
+        # Validate that the resolved surface pressure agrees with every declared CF source
+        # (normalized Pa arrays, horizontal grid alignment, and timestamps).
+        for lbl, ds_d, name, arr_d, lat_d, lon_d, ts_d in declared_ps_records:
+            if ds_d is ds_ps and name == resolved_ps:
+                continue
+            _assert_consistent_surface_pressure(
+                f"surface-pressure source ({resolved_ps!r})",
+                ps_src,
+                lat_ps,
+                lon_ps,
+                ts_ps,
+                f"{lbl} (formula_terms ps: {name!r})",
+                arr_d,
+                lat_d,
+                lon_d,
+                ts_d,
+            )
 
         if is_hybrid:
             u_in, ap_u, b_u, lat_u, lon_u, ts_u = _extract_3d_hybrid_field(
@@ -1660,6 +1806,10 @@ def _prepare_basic_state_with_diagnostics(
             (f"'{resolved_t}'", ts_t),
             (f"'{resolved_ps}'", ts_ps),
         ]
+        for lbl, ds_d, name, _, _, _, ts_d in declared_ps_records:
+            if ds_d is ds_ps and name == resolved_ps:
+                continue
+            timestamps.append((f"{lbl} formula_terms '{name}'", ts_d))
 
         _assert_same_grid(lat_u, lon_u, lat_v, lon_v, f"'{resolved_v}'")
         _assert_same_grid(lat_u, lon_u, lat_t, lon_t, f"'{resolved_t}'")
