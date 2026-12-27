@@ -31,7 +31,7 @@ python3 -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2
 python -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2.0/openlbm-0.2.0-py3-none-win_amd64.whl
 ```
 
-> **Released `0.2.0` vs. `main`**: `pip install openlbm` installs `0.2.0`. Post-`0.2.0` features on `main` (`VerticalScheme.ARAKAWA_SUAREZ`, `hdiff_momentum_mode="historical_shifted"`, `transient_only`, NetCDF4/xarray persistence of damping/hyper-diffusion settings and custom six-constant `physical_constants`, in-package reanalysis preparation via `openlbm.reanalysis` / `prepare_basic_state` and opt-in `convert_units=True` / `convert_fields_to_si`, xarray CF trajectory export and restarts via `to_xarray(..., time_origin=..., calendar=...)` / `read_forcing_xarray` / `read_state_xarray` / `integrate(..., initial_state=ds)`, harmonized legacy keywords `dt`/`ps`/`x_spec`/`f_spec`, and newer CLI flags) require a `main` source install.
+> **Released `0.2.0` vs. `main`**: `pip install openlbm` installs `0.2.0`. Post-`0.2.0` features on `main` (`VerticalScheme.ARAKAWA_SUAREZ`, `hdiff_momentum_mode="historical_shifted"`, `transient_only`, NetCDF4/xarray persistence of damping/hyper-diffusion settings and custom six-constant `physical_constants`, in-package reanalysis preparation via `openlbm.reanalysis` / `prepare_basic_state` and `openlbm prepare`, file-aware `openlbm info <file>` (`--json`), opt-in `convert_units=True` / `convert_fields_to_si` / `--convert-units`, xarray CF trajectory export and restarts via `to_xarray(..., time_origin=..., calendar=...)` / `read_forcing_xarray` / `read_state_xarray` / `integrate(..., initial_state=ds)`, harmonized legacy keywords `dt`/`ps`/`x_spec`/`f_spec`, and newer CLI flags) require a `main` source install.
 
 For editable development from a local checkout (adding test, lint, and formatting tools):
 
@@ -135,13 +135,26 @@ If integration produces a non-finite state, residual, or output field, `openlbm 
 
 ### Development-Source CLI Options (`main`)
 
-When installed from a local development checkout (`python -m pip install -e '.[dev]'`), `openlbm solve` and `openlbm integrate` additionally accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode historical_shifted`, `--hdiff-order`, `--hdiff-efold-sec` (`<= 0` disables), and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary (these flags are not yet in the published `v0.2.0` wheel). Steady-state preconditioner budgeting via `--precond-max-bytes` applies only to `openlbm solve`. `openlbm integrate` constructs a `transient_only=True` model when supported by the loaded native library (falling back to a standard model on older native libraries) and additionally supports multi-step trajectory output and restarts via `--output-interval`, `--initial-state`, `--time-index`, `--include-initial` / `--no-include-initial`, and `--time-origin` (NetCDF4 output only):
+When installed from a local development checkout (`python -m pip install -e '.[dev]'`), the CLI additionally provides:
+
+- `openlbm prepare` to regrid pressure-level or hybrid-sigma-pressure reanalysis NetCDF files onto native `DryLBM` sigma and Gaussian grids (with `--demo`, `--surface-file` auto-enabling near-surface anchors unless `--no-surface-anchors` is set, and `--verify`).
+- File-aware `openlbm info <file>` (with optional `--json`) to inspect NetCDF4 or GRIB2 dimensions, vertical coordinates, sigma range, inferred truncation, persisted physics metadata, and non-SI unit advisories without building a solver.
+- Opt-in `--convert-units` on `openlbm solve` and `openlbm integrate` to convert recognized non-SI CF units (`hPa`, `degC`, `K day-1`, etc.) to SI inline when loading `--basic-state`, `--forcing`, and `--initial-state`.
+- Physics/damping overrides on `openlbm solve` and `openlbm integrate`: `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode historical_shifted`, `--hdiff-order`, `--hdiff-efold-sec` (`<= 0` disables), and `--pi-damping`, printing the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary (these flags are not yet in the published `v0.2.0` wheel). Steady-state preconditioner budgeting via `--precond-max-bytes` applies only to `openlbm solve`. `openlbm integrate` constructs a `transient_only=True` model when supported by the loaded native library (falling back to a standard model on older native libraries) and additionally supports multi-step trajectory output and restarts via `--output-interval`, `--initial-state`, `--time-index`, `--include-initial` / `--no-include-initial`, and `--time-origin` (NetCDF4 output only):
 
 ```bash
-# Development source (main) only — override vertical physics, hyper-diffusion, preconditioner budget, or pi damping
+# Development source (main) only — prepare a native-sigma basic state from synthetic pressure-level data and verify reload
+openlbm prepare --demo -T 21 -L 20 --output demo_basic_state.nc
+
+# Inspect NetCDF4/GRIB2 metadata, vertical coordinates, persisted physics, and units (or add --json)
+openlbm info demo_basic_state.nc
+openlbm info forcing.nc --json
+
+# Override vertical physics, hyper-diffusion, preconditioner budget, pi damping, or enable inline CF unit conversion
 openlbm solve --basic-state basic_state.nc --forcing forcing.nc --output response.nc \
   --vertical-scheme simmons_burridge --hdiff-momentum-mode shifted \
-  --hdiff-order 2 --hdiff-efold-sec 86400 --precond-max-bytes 268435456 --pi-damping 1e-6
+  --hdiff-order 2 --hdiff-efold-sec 86400 --precond-max-bytes 268435456 --pi-damping 1e-6 \
+  --convert-units
 
 # Record a multi-step NetCDF4 trajectory (excluding t=0) with CF-1.8 time origin and explicit hyper-diffusion
 openlbm integrate --basic-state basic_state.nc --forcing forcing.nc --output trajectory.nc \
@@ -232,7 +245,7 @@ All `DryLBM` loaders (`from_netcdf`, `from_grib`, `from_xarray`, `read_forcing`,
 
 ### Reanalysis Basic-State Preparation (`main`)
 
-Installed wheel and package users can prepare pressure-level or hybrid-sigma-pressure ERA5/NCEP/CMIP datasets onto native `DryLBM` sigma and Gaussian grids directly in Python via `openlbm.prepare_basic_state` and the composable helpers in `openlbm.reanalysis` (`regrid_horizontal_to_gaussian`, `interpolate_pressure_to_sigma`, `interpolate_hybrid_to_sigma`), without cloning the repository. See [Reanalysis-driven transient experiments](docs/reanalysis_experiments.md#prepare-your-own-inputs) for usage details and scientific guardrails.
+Installed wheel and package users can prepare pressure-level or hybrid-sigma-pressure ERA5/NCEP/CMIP datasets onto native `DryLBM` sigma and Gaussian grids directly from the shell via `openlbm prepare` (e.g. `openlbm prepare --input era5_pl.nc --ps-file era5_sfc.nc --surface-file era5_sfc.nc -T 42 -L 20 --output basic.nc --verify` or `openlbm prepare --demo`) or in Python via `openlbm.prepare_basic_state` and the composable helpers in `openlbm.reanalysis` (`regrid_horizontal_to_gaussian`, `interpolate_pressure_to_sigma`, `interpolate_hybrid_to_sigma`), without cloning the repository. See [Reanalysis-driven transient experiments](docs/reanalysis_experiments.md#prepare-your-own-inputs) for usage details and scientific guardrails.
 
 ### Variable Naming, CF Metadata & Forcing Migration
 

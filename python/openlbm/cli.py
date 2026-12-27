@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import sys
+import tempfile
 import threading
 import time
 import warnings
@@ -17,13 +19,17 @@ import numpy as np
 
 from . import __version__
 from .io import (
+    DAMPING_PROFILE_NAMES,
     FIELD_META,
     _contradicts_field,
     _decode_str_attr,
+    _inspect_netcdf_data_vars,
     _is_si_unit,
     _is_time_dim,
     _known_role,
     _normalize_cf_time_for_write,
+    _open_netcdf_dataset,
+    _parse_unit,
     _resolve_selected_time_coord,
     _validate_damping_profile_metadata,
     _validate_io_field_axes,
@@ -39,7 +45,9 @@ from .model import (
     DryLBM,
     _check_grib_nonroundtrippable_config,
     _format_sim_time,
+    _infer_truncation_from_grid,
     _resolve_selected_sigma,
+    _saved_truncation,
     _supports_transient_only_native,
     _validate_vertical_coord_types,
 )
@@ -507,6 +515,15 @@ def _add_model_run_args(
         default=False,
         help="Spectrally project --basic-state onto truncation T (default: preserve raw grid values)",  # noqa: E501
     )
+    subparser.add_argument(
+        "--convert-units",
+        action="store_true",
+        default=False,
+        help=(
+            "Convert recognized non-SI CF units (e.g. hPa, degC, K day-1) to SI "
+            "when loading --basic-state, --forcing, and --initial-state (default: strict SI)"
+        ),
+    )
     subparser.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
     subparser.add_argument(
         "--damping-preset",
@@ -604,6 +621,7 @@ def _open_model(
     pi_damping: float | None = None,
     spectral_truncate: bool = False,
     transient_only: bool = False,
+    convert_units: bool = False,
 ) -> DryLBM:
     extra_kwargs: dict[str, Any] = {}
     if damping_preset is not None:
@@ -636,6 +654,7 @@ def _open_model(
                 num_threads=num_threads,
                 spectral_truncate=spectral_truncate,
                 warn_subtruncation=False,
+                convert_units=convert_units,
                 **extra_kwargs,
             )
         return DryLBM.from_netcdf(
@@ -644,6 +663,7 @@ def _open_model(
             num_threads=num_threads,
             spectral_truncate=spectral_truncate,
             warn_subtruncation=False,
+            convert_units=convert_units,
             **extra_kwargs,
         )
     return DryLBM(
@@ -654,16 +674,580 @@ def _open_model(
     )
 
 
+_PERSISTED_PHYSICS_ATTR_KEYS: tuple[str, ...] = (
+    "truncation",
+    "vertical_scheme",
+    "hdiff_momentum_mode",
+    "damping_preset",
+    "hdiff_order",
+    "hdiff_efold_sec",
+    "pi_damping",
+)
+
+
+def _json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        val = float(value)
+        return val if math.isfinite(val) else str(val)
+    if isinstance(value, np.ndarray):
+        return [_json_safe(item) for item in value.tolist()]
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return str(value)
+
+
+def _extract_persisted_physics(
+    attrs: Mapping[str, Any],
+    *,
+    damping_profiles: list[str] | None = None,
+) -> dict[str, Any]:
+    persisted: dict[str, Any] = {}
+    for key in _PERSISTED_PHYSICS_ATTR_KEYS:
+        if key in attrs:
+            persisted[key] = _json_safe(attrs[key])
+    for key in sorted(attrs):
+        if key.startswith(("physical_constants_", "reanalysis_")):
+            persisted[key] = _json_safe(attrs[key])
+    if damping_profiles:
+        persisted["damping_profiles"] = list(damping_profiles)
+    return persisted
+
+
+def _analyze_variable_units(
+    name: str,
+    v_attrs: Mapping[str, Any],
+    *,
+    default_grib_meta: bool = False,
+) -> tuple[dict[str, Any], str | None]:
+    units = _decode_str_attr(v_attrs.get("units"))
+    standard_name = _decode_str_attr(v_attrs.get("standard_name"))
+    if default_grib_meta and name in FIELD_META:
+        if units is None:
+            units = FIELD_META[name]["units"]
+        if standard_name is None:
+            standard_name = FIELD_META[name].get("standard_name")
+    role = _known_role(name, v_attrs)
+    expected_si = FIELD_META[role]["units"] if role is not None and role in FIELD_META else None
+    needs_convert_units = False
+    unsupported_units = False
+    advisory: str | None = None
+    if units is not None and expected_si is not None and not _is_si_unit(units, expected_si):
+        parsed = _parse_unit(units)
+        if parsed is not None and parsed[0] == expected_si:
+            needs_convert_units = True
+            advisory = (
+                f"{name}: units {units!r} (expected SI {expected_si!r}; pass --convert-units)"
+            )
+        else:
+            unsupported_units = True
+            advisory = (
+                f"{name}: units {units!r} (expected SI {expected_si!r}; "
+                "cannot auto-convert with --convert-units)"
+            )
+    info = {
+        "units": units,
+        "standard_name": standard_name,
+        "role": role,
+        "expected_si_units": expected_si,
+        "needs_convert_units": needs_convert_units,
+        "unsupported_units": unsupported_units,
+    }
+    return info, advisory
+
+
+def _inspect_netcdf_file(path: Path) -> dict[str, Any]:
+    with _open_netcdf_dataset(path) as ds:
+        raw_attrs: dict[str, Any] = {k: ds.getncattr(k) for k in ds.ncattrs()}
+        meta_shapes, meta_dims, meta_attrs, time_dims = _inspect_netcdf_data_vars(ds)
+
+        def _find_coord(aliases: tuple[str, ...]) -> tuple[str | None, Any | None]:
+            for alias in aliases:
+                if alias in ds.variables:
+                    return alias, ds.variables[alias]
+            return None, None
+
+        _, lat_var = _find_coord(("lat", "latitude"))
+        _, lon_var = _find_coord(("lon", "longitude"))
+        vert_name, vert_var = _find_coord(
+            ("sigma", "lev", "level", "plev", "pressure", "isobaricInhPa")
+        )
+
+        nlat: int | None = (
+            int(lat_var.shape[0]) if lat_var is not None and lat_var.ndim == 1 else None
+        )
+        nlon: int | None = (
+            int(lon_var.shape[0]) if lon_var is not None and lon_var.ndim == 1 else None
+        )
+        nlev: int | None = (
+            int(vert_var.shape[0]) if vert_var is not None and vert_var.ndim == 1 else None
+        )
+        if nlat is None:
+            for dname in ("lat", "latitude"):
+                if dname in ds.dimensions:
+                    nlat = len(ds.dimensions[dname])
+                    break
+        if nlon is None:
+            for dname in ("lon", "longitude"):
+                if dname in ds.dimensions:
+                    nlon = len(ds.dimensions[dname])
+                    break
+        if nlev is None:
+            for dname in ("sigma", "lev", "level", "plev", "pressure", "isobaricInhPa"):
+                if dname in ds.dimensions:
+                    nlev = len(ds.dimensions[dname])
+                    break
+
+        ntime: int | None = None
+        for tdim in time_dims:
+            if tdim in ds.dimensions:
+                ntime = len(ds.dimensions[tdim])
+                break
+
+        vert_vals: np.ndarray | None = None
+        vert_attrs: dict[str, Any] = {}
+        if vert_var is not None and vert_var.ndim == 1:
+            vert_attrs = {k: vert_var.getncattr(k) for k in vert_var.ncattrs()}
+            try:
+                arr = np.asarray(vert_var[:], dtype=np.float64)
+                if arr.size > 0 and np.all(np.isfinite(arr)):
+                    vert_vals = arr
+            except (TypeError, ValueError):
+                vert_vals = None
+
+        vertical_coord_type = _decode_str_attr(raw_attrs.get("vertical_coord_type"))
+        if vertical_coord_type is None and vert_var is not None:
+            v_std = (_decode_str_attr(vert_attrs.get("standard_name")) or "").lower()
+            v_units = _decode_str_attr(vert_attrs.get("units"))
+            has_formula = "formula_terms" in vert_attrs
+            if has_formula or "hybrid" in v_std:
+                vertical_coord_type = "hybrid"
+            elif v_units is not None and ((_parse_unit(v_units) or (None,))[0] == "Pa"):
+                vertical_coord_type = "pressure"
+            elif vert_name == "sigma" or "sigma" in v_std:
+                vertical_coord_type = "sigma"
+            elif vert_vals is not None and np.all((vert_vals >= 0.0) & (vert_vals <= 1.0)):
+                vertical_coord_type = "sigma"
+            else:
+                vertical_coord_type = vert_name
+
+        sigma_range: list[float] | None = None
+        level_range: list[float] | None = None
+        if vert_vals is not None:
+            vmin = float(np.min(vert_vals))
+            vmax = float(np.max(vert_vals))
+            if vertical_coord_type == "sigma" and vmin >= 0.0 and vmax <= 1.0:
+                sigma_range = [vmin, vmax]
+            else:
+                level_range = [vmin, vmax]
+
+        has_sigma_half = "sigma_half" in ds.variables
+        damping_profiles = [p for p in DAMPING_PROFILE_NAMES if p in ds.variables]
+
+    saved_t = _saved_truncation(raw_attrs, nlat=nlat, nlon=nlon)
+    inferred_truncation: int | None
+    truncation_source: str | None
+    if saved_t is not None:
+        inferred_truncation = saved_t
+        truncation_source = "attribute"
+    elif nlat is not None and nlon is not None and nlat >= 2 and nlon >= 4:
+        inferred_truncation = _infer_truncation_from_grid(nlat, nlon)
+        truncation_source = "inferred"
+    else:
+        inferred_truncation = None
+        truncation_source = None
+
+    variables: list[dict[str, Any]] = []
+    advisories: list[str] = []
+    for name in sorted(meta_shapes):
+        unit_info, advisory = _analyze_variable_units(name, meta_attrs.get(name, {}))
+        if advisory is not None:
+            advisories.append(advisory)
+        variables.append(
+            {
+                "name": name,
+                "shape": list(meta_shapes[name]),
+                "dims": list(meta_dims[name]),
+                **unit_info,
+            }
+        )
+
+    return {
+        "path": str(path),
+        "format": "netcdf4",
+        "grid": {"nlat": nlat, "nlon": nlon, "nlev": nlev, "ntime": ntime},
+        "inferred_truncation": inferred_truncation,
+        "truncation_source": truncation_source,
+        "vertical_coord_type": vertical_coord_type,
+        "sigma_range": sigma_range,
+        "level_range": level_range,
+        "has_sigma_half": has_sigma_half,
+        "persisted_physics": _extract_persisted_physics(
+            raw_attrs, damping_profiles=damping_profiles
+        ),
+        "attrs": _json_safe(raw_attrs),
+        "variables": variables,
+        "non_si_advisories": advisories,
+    }
+
+
+def _inspect_grib_file(path: Path) -> dict[str, Any]:
+    data = read_grib(path)
+    raw_attrs: dict[str, Any] = dict(data.get("attrs") or {})
+    lat = data.get("lat")
+    lon = data.get("lon")
+    sigma = data.get("sigma")
+    levels = data.get("levels")
+
+    nlat = int(lat.size) if lat is not None else None
+    nlon = int(lon.size) if lon is not None else None
+    nlev: int | None = None
+    if sigma is not None:
+        nlev = int(sigma.size)
+    elif levels is not None:
+        nlev = int(levels.size)
+
+    vertical_coord_type = _decode_str_attr(raw_attrs.get("vertical_coord_type"))
+    if vertical_coord_type is None:
+        vtypes = sorted(set((data.get("var_vertical_coord_types") or {}).values()))
+        if vtypes:
+            vertical_coord_type = vtypes[0] if len(vtypes) == 1 else ", ".join(vtypes)
+        elif sigma is not None:
+            vertical_coord_type = "sigma"
+
+    sigma_range: list[float] | None = None
+    level_range: list[float] | None = None
+    if sigma is not None and sigma.size > 0 and np.all(np.isfinite(sigma)):
+        sigma_range = [float(np.min(sigma)), float(np.max(sigma))]
+    elif levels is not None and levels.size > 0 and np.all(np.isfinite(levels)):
+        level_range = [float(np.min(levels)), float(np.max(levels))]
+
+    inferred_truncation: int | None = None
+    truncation_source: str | None = None
+    if nlat is not None and nlon is not None and nlat >= 2 and nlon >= 4:
+        inferred_truncation = _infer_truncation_from_grid(nlat, nlon)
+        truncation_source = "inferred"
+
+    var_attrs_map = data.get("var_attrs") or {}
+    variables: list[dict[str, Any]] = []
+    advisories: list[str] = []
+    for name in sorted(data["fields"]):
+        arr = data["fields"][name]
+        unit_info, advisory = _analyze_variable_units(
+            name, var_attrs_map.get(name, {}), default_grib_meta=True
+        )
+        if advisory is not None:
+            advisories.append(advisory)
+        dims = ["sigma", "lat", "lon"] if arr.ndim == 3 else ["lat", "lon"]
+        variables.append(
+            {
+                "name": name,
+                "shape": [int(d) for d in arr.shape],
+                "dims": dims,
+                **unit_info,
+            }
+        )
+
+    return {
+        "path": str(path),
+        "format": "grib2",
+        "grid": {"nlat": nlat, "nlon": nlon, "nlev": nlev, "ntime": None},
+        "inferred_truncation": inferred_truncation,
+        "truncation_source": truncation_source,
+        "vertical_coord_type": vertical_coord_type,
+        "sigma_range": sigma_range,
+        "level_range": level_range,
+        "has_sigma_half": False,
+        "persisted_physics": _extract_persisted_physics(raw_attrs),
+        "attrs": _json_safe(raw_attrs),
+        "variables": variables,
+        "non_si_advisories": advisories,
+    }
+
+
+def _inspect_file(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        raise FileNotFoundError(f"File not found: {path}")
+    if is_grib_path(path):
+        return _inspect_grib_file(path)
+    return _inspect_netcdf_file(path)
+
+
+def _format_file_info_text(info: Mapping[str, Any]) -> str:
+    fmt_label = "GRIB2" if info["format"] == "grib2" else "NetCDF4"
+    grid = info["grid"]
+    grid_parts: list[str] = []
+    if grid["nlat"] is not None and grid["nlon"] is not None:
+        grid_parts.append(f"{grid['nlat']}x{grid['nlon']}")
+    else:
+        if grid["nlat"] is not None:
+            grid_parts.append(f"nlat={grid['nlat']}")
+        if grid["nlon"] is not None:
+            grid_parts.append(f"nlon={grid['nlon']}")
+    if grid["nlev"] is not None:
+        grid_parts.append(f"nlev={grid['nlev']}")
+    if grid["ntime"] is not None:
+        grid_parts.append(f"ntime={grid['ntime']}")
+    trunc = info["inferred_truncation"]
+    if trunc is not None:
+        src = "attribute" if info["truncation_source"] == "attribute" else "inferred"
+        grid_parts.append(f"T{trunc} ({src})")
+    grid_summary = ", ".join(grid_parts) if grid_parts else "unknown"
+
+    vcoord = info["vertical_coord_type"] or "none"
+    v_parts = [vcoord]
+    if info["sigma_range"] is not None:
+        lo, hi = info["sigma_range"]
+        v_parts.append(f"sigma=[{lo:.4g}, {hi:.4g}]")
+    elif info["level_range"] is not None:
+        lo, hi = info["level_range"]
+        v_parts.append(f"levels=[{lo:.4g}, {hi:.4g}]")
+    v_parts.append(f"sigma_half={'present' if info['has_sigma_half'] else 'absent'}")
+
+    lines = [
+        f"File: {info['path']} (format: {fmt_label})",
+        f"Grid: {grid_summary}",
+        f"Vertical coordinate: {', '.join(v_parts)}",
+    ]
+
+    persisted: Mapping[str, Any] = info["persisted_physics"]
+    if persisted:
+        persisted_str = ", ".join(f"{k}={v}" for k, v in persisted.items())
+        lines.append(f"Persisted physics: {persisted_str}")
+    else:
+        lines.append("Persisted physics: none")
+
+    variables: list[Mapping[str, Any]] = info["variables"]
+    if variables:
+        lines.append("Variables:")
+        for var in variables:
+            shape_str = "x".join(str(d) for d in var["shape"])
+            dims_str = f"({', '.join(var['dims'])})" if var["dims"] else ""
+            units_str = var["units"] if var["units"] is not None else "unspecified"
+            details = [f"shape=({shape_str}) {dims_str}".strip(), f"units={units_str}"]
+            if var["standard_name"]:
+                details.append(f"standard_name={var['standard_name']}")
+            if var["needs_convert_units"]:
+                details.append("non-SI -> pass --convert-units")
+            elif var["unsupported_units"]:
+                details.append(f"non-SI (expected {var['expected_si_units']})")
+            lines.append(f"  - {var['name']}: {', '.join(details)}")
+    else:
+        lines.append("Variables: none")
+
+    advisories: list[str] = info["non_si_advisories"]
+    if advisories:
+        lines.append("Non-SI unit advisories:")
+        for adv in advisories:
+            lines.append(f"  - {adv}")
+
+    return "\n".join(lines)
+
+
+def _verify_prepared_reload(path: Path) -> str:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_netcdf(path, spectral_truncate=True) as model:
+            summary = (
+                f"DryLBM.from_netcdf verified: T{model.truncation}L{model.nlev}, "
+                f"nlat={model.nlat}, nlon={model.nlon}, "
+                f"scheme={model.vertical_scheme.name.lower()}"
+            )
+    if caught:
+        messages = "; ".join(str(w.message) for w in caught)
+        raise RuntimeError(f"DryLBM.from_netcdf emitted unexpected warning(s): {messages}")
+    return summary
+
+
+def _print_prepare_diagnostics(
+    diagnostics: Mapping[str, Any],
+    *,
+    truncation: int,
+    nlev: int,
+    output_path: Path,
+) -> None:
+    use_anchors = bool(diagnostics.get("use_surface_anchors", False))
+    src_shape = diagnostics["src_shape"]
+    dst_shape = diagnostics["dst_shape"]
+    target_sigma = diagnostics["target_sigma"]
+    anchor_pct_by_level = diagnostics["anchor_pct_by_level"]
+    print(
+        f"Prepared T{truncation}L{nlev} basic state "
+        f"(vertical_coord={diagnostics['vertical_coord']}, src={src_shape}, dst={dst_shape}, "
+        f"surface_anchors={'enabled' if use_anchors else 'disabled'})"
+    )
+    if use_anchors:
+        nonzero_levels = [
+            f"sigma={target_sigma[k]:.4f}: {pct:.2f}%"
+            for k, pct in enumerate(anchor_pct_by_level)
+            if pct > 0.0
+        ]
+        summary = ", ".join(nonzero_levels) if nonzero_levels else "0.00% on all levels"
+        print(f"Near-surface anchor coverage: {summary}")
+    print(f"Wrote native-sigma basic state: {output_path}")
+
+
+def _run_prepare(args: argparse.Namespace) -> int:
+    # Lazy-import openlbm.reanalysis so info/solve/integrate avoid xarray import overhead.
+    from . import reanalysis
+
+    if args.demo:
+        use_anchors = True if args.use_surface_anchors is None else bool(args.use_surface_anchors)
+        demo_ds = reanalysis.make_synthetic_reanalysis_dataset()
+
+        def _exec_demo(out_path: Path) -> None:
+            try:
+                _, diagnostics = reanalysis.prepare_basic_state(
+                    demo_ds,
+                    surface_source=demo_ds if use_anchors else None,
+                    truncation=args.truncation,
+                    nlev=args.nlev,
+                    vertical_scheme=args.vertical_scheme,
+                    hdiff_momentum_mode=args.hdiff_momentum_mode,
+                    use_surface_anchors=use_anchors,
+                    vertical_coord=args.vertical_coord,
+                    output_path=out_path,
+                    return_diagnostics=True,
+                )
+            except ValueError as exc:
+                if not use_anchors and "use_surface_anchors=True" in str(exc):
+                    raise ValueError(
+                        f"{exc} (CLI: pass `openlbm prepare --use-surface-anchors`)"
+                    ) from exc
+                raise
+            _print_prepare_diagnostics(
+                diagnostics,
+                truncation=args.truncation,
+                nlev=args.nlev,
+                output_path=out_path,
+            )
+            print(_verify_prepared_reload(out_path))
+
+        if args.output is not None:
+            _exec_demo(args.output)
+        else:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                _exec_demo(Path(tmpdir) / "demo_basic_state.nc")
+        return 0
+
+    if args.output is None:
+        raise ValueError("--output is required unless --demo is specified")
+
+    u_source = args.u_file or args.input
+    v_source = args.v_file or args.input
+    t_source = args.t_file or args.input
+    ps_source = args.ps_file or args.input
+    if not all((u_source, v_source, t_source, ps_source)):
+        raise ValueError(
+            "Provide --input (or explicit --u-file, --v-file, --t-file, and --ps-file) "
+            "or run with --demo."
+        )
+
+    eff_use_anchors = (
+        args.surface_file is not None
+        if args.use_surface_anchors is None
+        else bool(args.use_surface_anchors)
+    )
+    try:
+        _, diagnostics = reanalysis.prepare_basic_state(
+            u_source=u_source,
+            v_source=v_source,
+            t_source=t_source,
+            ps_source=ps_source,
+            surface_source=args.surface_file,
+            truncation=args.truncation,
+            nlev=args.nlev,
+            vertical_scheme=args.vertical_scheme,
+            hdiff_momentum_mode=args.hdiff_momentum_mode,
+            use_surface_anchors=args.use_surface_anchors,
+            vertical_coord=args.vertical_coord,
+            output_path=args.output,
+            time_index=args.time_index,
+            u_var=args.u_var,
+            v_var=args.v_var,
+            t_var=args.t_var,
+            ps_var=args.ps_var,
+            t2m_var=args.t2m_var,
+            u10_var=args.u10_var,
+            v10_var=args.v10_var,
+            ap_var=args.ap_var,
+            a_var=args.a_var,
+            b_var=args.b_var,
+            p0_var=args.p0_var,
+            p0=args.p0,
+            return_diagnostics=True,
+        )
+    except ValueError as exc:
+        if not eff_use_anchors and "use_surface_anchors=True" in str(exc):
+            raise ValueError(f"{exc} (CLI: pass `openlbm prepare --use-surface-anchors`)") from exc
+        raise
+
+    _print_prepare_diagnostics(
+        diagnostics,
+        truncation=args.truncation,
+        nlev=args.nlev,
+        output_path=args.output,
+    )
+    if args.verify:
+        print(_verify_prepared_reload(args.output))
+    return 0
+
+
 def _run_command(args: argparse.Namespace) -> int:
 
     if args.cmd == "info":
-        with DryLBM(truncation=args.truncation, nlev=args.nlev, num_threads=args.threads) as model:
-            print(
-                f"OpenLBM v{model.version} | T{model.truncation}L{model.nlev} "
-                f"({model.nlat}x{model.nlon} Gaussian grid, {model.nmodes} modes, "
-                f"state_size={model.state_size}, mem={model.memory_bytes / (1024**2):.2f} MB)"
-            )
+        if args.file is not None:
+            if args.truncation is not None or args.nlev is not None:
+                raise ValueError(
+                    "Cannot specify -T/--truncation or -L/--nlev when inspecting a file"
+                )
+            file_info = _inspect_file(args.file)
+            if args.as_json:
+                print(json.dumps(file_info, indent=2))
+            else:
+                print(_format_file_info_text(file_info))
+            return 0
+        truncation = 21 if args.truncation is None else args.truncation
+        nlev = 20 if args.nlev is None else args.nlev
+        with DryLBM(truncation=truncation, nlev=nlev, num_threads=args.threads) as model:
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "version": model.version,
+                            "truncation": model.truncation,
+                            "nlev": model.nlev,
+                            "nlat": model.nlat,
+                            "nlon": model.nlon,
+                            "nmodes": model.nmodes,
+                            "state_size": model.state_size,
+                            "memory_bytes": model.memory_bytes,
+                            "memory_mb": round(model.memory_bytes / (1024**2), 2),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(
+                    f"OpenLBM v{model.version} | T{model.truncation}L{model.nlev} "
+                    f"({model.nlat}x{model.nlon} Gaussian grid, {model.nmodes} modes, "
+                    f"state_size={model.state_size}, mem={model.memory_bytes / (1024**2):.2f} MB)"
+                )
         return 0
+
+    if args.cmd == "prepare":
+        return _run_prepare(args)
 
     if args.cmd == "convert":
         to_grib = is_grib_path(args.output)
@@ -712,10 +1296,15 @@ def _run_command(args: argparse.Namespace) -> int:
             pi_damping=args.pi_damping,
             spectral_truncate=args.spectral_truncate,
             transient_only=args.cmd == "integrate" and _supports_transient_only_native(),
+            convert_units=args.convert_units,
         ) as model:
             is_tty = _stderr_is_tty()
             show_progress = _resolve_progress_enabled(args, is_tty=is_tty)
-            forcing = model.read_forcing(args.forcing) if args.forcing is not None else {}
+            forcing = (
+                model.read_forcing(args.forcing, convert_units=args.convert_units)
+                if args.forcing is not None
+                else {}
+            )
             if args.cmd == "solve":
                 start_msg = (
                     f"openlbm: solving T{model.truncation}L{model.nlev} "
@@ -757,7 +1346,11 @@ def _run_command(args: argparse.Namespace) -> int:
                 )
             else:
                 initial_state = (
-                    model.read_state(args.initial_state, time_index=args.time_index)
+                    model.read_state(
+                        args.initial_state,
+                        time_index=args.time_index,
+                        convert_units=args.convert_units,
+                    )
                     if args.initial_state is not None
                     else None
                 )
@@ -873,10 +1466,161 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_info = sub.add_parser("info", help="Display model configuration and memory footprint")
-    p_info.add_argument("-T", "--truncation", type=int, default=21)
-    p_info.add_argument("-L", "--nlev", type=int, default=20)
+    p_info = sub.add_parser(
+        "info", help="Display model configuration/memory footprint or inspect a NetCDF4/GRIB2 file"
+    )
+    p_info.add_argument(
+        "file",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Optional NetCDF4 or GRIB2 file to inspect",
+    )
+    p_info.add_argument(
+        "-T",
+        "--truncation",
+        type=int,
+        default=None,
+        help="Spectral truncation T for synthetic model summary (default: 21; omitted for files)",
+    )
+    p_info.add_argument(
+        "-L",
+        "--nlev",
+        type=int,
+        default=None,
+        help="Number of vertical sigma levels for synthetic model summary (default: 20; omitted for files)",  # noqa: E501
+    )
     p_info.add_argument("-j", "--threads", type=int, default=0, help="OpenMP threads (0=auto)")
+    p_info.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        default=False,
+        help="Emit structured JSON output",
+    )
+
+    p_prep = sub.add_parser(
+        "prepare",
+        help="Prepare a native-sigma DryLBM basic state from pressure-level or hybrid reanalysis NetCDF files",  # noqa: E501
+    )
+    p_prep.add_argument(
+        "--demo",
+        action="store_true",
+        default=False,
+        help=(
+            "Synthesize a regular-grid pressure-level dataset in memory, run the full "
+            "preparation pipeline, and verify reload with DryLBM.from_netcdf"
+        ),
+    )
+    p_prep.add_argument(
+        "--input", type=Path, default=None, help="Combined pressure-level or hybrid NetCDF file"
+    )
+    p_prep.add_argument("--u-file", type=Path, default=None, help="NetCDF file containing 3D u")
+    p_prep.add_argument("--v-file", type=Path, default=None, help="NetCDF file containing 3D v")
+    p_prep.add_argument("--t-file", type=Path, default=None, help="NetCDF file containing 3D T")
+    p_prep.add_argument(
+        "--ps-file",
+        type=Path,
+        default=None,
+        help="NetCDF file containing true surface pressure ps/sp",
+    )
+    p_prep.add_argument(
+        "--surface-file",
+        type=Path,
+        default=None,
+        help=(
+            "NetCDF file containing 2 m T and 10 m u/v near-surface anchors "
+            "(enables surface anchors automatically unless --no-surface-anchors is set)"
+        ),
+    )
+    p_prep.add_argument("--u-var", default=None, help="Variable name for 3D zonal wind")
+    p_prep.add_argument("--v-var", default=None, help="Variable name for 3D meridional wind")
+    p_prep.add_argument("--t-var", default=None, help="Variable name for 3D temperature")
+    p_prep.add_argument("--ps-var", default=None, help="Variable name for true surface pressure")
+    p_prep.add_argument("--t2m-var", default=None, help="Variable name for 2 m temperature anchor")
+    p_prep.add_argument("--u10-var", default=None, help="Variable name for 10 m zonal wind anchor")
+    p_prep.add_argument(
+        "--v10-var", default=None, help="Variable name for 10 m meridional wind anchor"
+    )
+    p_prep.add_argument(
+        "--time-index",
+        type=int,
+        default=None,
+        help="0-based time slice index when input files have multiple time steps",
+    )
+    p_prep.add_argument(
+        "-T",
+        "--truncation",
+        type=int,
+        default=21,
+        help="Target spectral truncation (default: 21; use 42 for T42L20)",
+    )
+    p_prep.add_argument(
+        "-L", "--nlev", type=int, default=20, help="Target number of sigma levels (default: 20)"
+    )
+    p_prep.add_argument(
+        "--vertical-scheme",
+        choices=["simmons_burridge", "legacy_midpoint", "arakawa_suarez"],
+        default="simmons_burridge",
+        help="Target DryLBM vertical discretization scheme (default: simmons_burridge)",
+    )
+    p_prep.add_argument(
+        "--hdiff-momentum-mode",
+        choices=["shifted", "legacy", "historical_shifted"],
+        default="shifted",
+        help="Target DryLBM momentum hyper-diffusion mode (default: shifted)",
+    )
+    p_prep.add_argument(
+        "--vertical-coord",
+        choices=["auto", "pressure", "hybrid"],
+        default="auto",
+        help="Source vertical coordinate type: auto, pressure, or hybrid (default: auto)",
+    )
+    p_prep.add_argument(
+        "--ap-var", default=None, help="Hybrid pressure-term coefficient variable (in Pa)"
+    )
+    p_prep.add_argument(
+        "--a-var", default=None, help="Dimensionless hybrid 'a' coefficient variable"
+    )
+    p_prep.add_argument(
+        "--b-var", default=None, help="Dimensionless hybrid 'b' coefficient variable"
+    )
+    p_prep.add_argument(
+        "--p0-var", default=None, help="Hybrid reference pressure variable name (for a*p0 + b*ps)"
+    )
+    p_prep.add_argument(
+        "--p0",
+        type=_positive_finite_float,
+        default=None,
+        help="Hybrid reference pressure value in Pa (for a*p0 + b*ps)",
+    )
+    anchor_group = p_prep.add_mutually_exclusive_group()
+    anchor_group.add_argument(
+        "--use-surface-anchors",
+        dest="use_surface_anchors",
+        action="store_true",
+        default=None,
+        help="Use 2 m T and 10 m u/v to bracket near-surface sigma levels above ground",
+    )
+    anchor_group.add_argument(
+        "--no-surface-anchors",
+        dest="use_surface_anchors",
+        action="store_false",
+        help="Disable near-surface anchors (strict pressure-level brackets only)",
+    )
+    p_prep.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Output NetCDF4 basic-state path (required unless --demo is set)",
+    )
+    p_prep.add_argument(
+        "--verify",
+        action="store_true",
+        default=False,
+        help="Reload the written NetCDF4 file with DryLBM.from_netcdf after writing",
+    )
 
     p_solve = sub.add_parser("solve", help="Solve steady linear response L(x) + f = 0")
     _add_model_run_args(p_solve)

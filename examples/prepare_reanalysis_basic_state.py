@@ -96,7 +96,7 @@ def prepare_basic_state(
         )
     except ValueError as exc:
         if not use_surface_anchors and "use_surface_anchors=True" in str(exc):
-            raise ValueError(f"{exc} (CLI: pass --use-surface-anchors)") from exc
+            raise ValueError(f"{exc} (CLI: pass `openlbm prepare --use-surface-anchors`)") from exc
         raise
     src_shape = diagnostics["src_shape"]
     dst_shape = diagnostics["dst_shape"]
@@ -275,8 +275,12 @@ def main(argv: list[str] | None = None) -> int:
             "or run with --demo."
         )
 
-    use_anchors = bool(args.use_surface_anchors)
-    sfc_path = args.surface_file or args.ps_file or args.input
+    use_anchors = (
+        args.surface_file is not None
+        if args.use_surface_anchors is None
+        else bool(args.use_surface_anchors)
+    )
+    sfc_path = (args.surface_file or args.ps_file or args.input) if use_anchors else None
 
     opened: dict[Path, xr.Dataset] = {}
     try:
