@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+import html
 import math
 import operator
+import sys
 import time as _time
 import warnings
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -832,6 +834,125 @@ def _preflight_transient_only_io(kwargs: Mapping[str, Any]) -> None:
         _require_transient_only_native(get_lib(kwargs.get("lib_path")))
 
 
+def _format_sim_time(seconds: float) -> str:
+    """Format simulated seconds concisely for progress reporting."""
+    abs_sec = abs(seconds)
+    if abs_sec >= 86400.0:
+        return f"{seconds / 86400.0:.2f}d"
+    if abs_sec >= 3600.0:
+        return f"{seconds / 3600.0:.2f}h"
+    return f"{seconds:g}s"
+
+
+def _default_progress_reporter(status: dict[str, Any]) -> None:
+    """Write concise progress updates to ``sys.stderr``."""
+    stream = sys.stderr
+    is_tty = bool(getattr(stream, "isatty", lambda: False)())
+    event = status.get("event")
+    mode = status.get("mode")
+
+    if mode == "steady":
+        trunc = status.get("truncation")
+        nlev = status.get("nlev")
+        solver = status.get("solver", "gmres")
+        if event == "start":
+            tol = status.get("tol")
+            max_iter = status.get("max_iter")
+            stream.write(
+                f"openlbm: solving T{trunc}L{nlev} ({solver}, tol={tol:.1e}, max_iter={max_iter})\n"
+            )
+        elif event == "done":
+            converged = status.get("converged")
+            iters = status.get("iterations")
+            rel_res = status.get("rel_residual")
+            elapsed = status.get("elapsed_sec", 0.0)
+            state_txt = "converged" if converged else "not converged"
+            stream.write(
+                f"openlbm: solve {state_txt} in {iters} iters "
+                f"(rel_res={rel_res:.2e}, elapsed={elapsed:.2f}s)\n"
+            )
+        stream.flush()
+        return
+
+    if mode == "transient":
+        step = int(status.get("step", 0))
+        nsteps = int(status.get("nsteps", 0))
+        sim_time = float(status.get("sim_time_sec", 0.0))
+        total_time = float(status.get("total_time_sec", 0.0))
+        elapsed = float(status.get("elapsed_sec", 0.0))
+        pct = 100.0 * float(status.get("fraction", 1.0 if nsteps == 0 else 0.0))
+        if event == "start":
+            scheme = status.get("scheme", "semi_implicit")
+            dt = float(status.get("dt", 0.0))
+            stream.write(
+                f"openlbm: integrating ({scheme}, dt={dt:g}s, nsteps={nsteps}, "
+                f"total={_format_sim_time(total_time)})\n"
+            )
+        elif event == "step":
+            line = (
+                f"openlbm: step {step}/{nsteps} ({pct:5.1f}%) | "
+                f"t={_format_sim_time(sim_time)}/{_format_sim_time(total_time)} | "
+                f"elapsed={elapsed:.2f}s"
+            )
+            if is_tty:
+                stream.write(f"\r{line}\x1b[K")
+            else:
+                stream.write(f"{line}\n")
+        elif event == "done":
+            line = (
+                f"openlbm: integrated {step}/{nsteps} steps "
+                f"(t={_format_sim_time(sim_time)}, elapsed={elapsed:.2f}s)"
+            )
+            if is_tty:
+                stream.write(f"\r{line}\x1b[K\n")
+            else:
+                stream.write(f"{line}\n")
+        stream.flush()
+
+
+def _resolve_progress_callback(
+    progress: bool | Callable[[dict[str, Any]], None] | None,
+) -> Callable[[dict[str, Any]], None] | None:
+    """Validate and normalize a ``progress`` argument to a callback or ``None``."""
+    if progress is None or progress is False:
+        return None
+    if progress is True:
+        return _default_progress_reporter
+    if callable(progress):
+        return progress
+    raise TypeError(f"progress must be a bool or callable, got {type(progress).__name__}")
+
+
+def _html_kv_table(title: str, sections: Sequence[tuple[str, Sequence[tuple[str, str]]]]) -> str:
+    """Render a compact, self-contained HTML summary table for notebooks."""
+    rows: list[str] = []
+    for section_title, items in sections:
+        if not items:
+            continue
+        rows.append(
+            "<tr><th colspan='2' style='text-align:left;padding:4px 8px;"
+            "background:#f3f4f6;border-top:1px solid #d1d5db;'>"
+            f"{html.escape(section_title)}</th></tr>"
+        )
+        for key, val in items:
+            rows.append(
+                "<tr>"
+                f"<td style='padding:2px 8px;font-family:monospace;color:#374151;'>"
+                f"{html.escape(key)}</td>"
+                f"<td style='padding:2px 8px;font-family:monospace;'>"
+                f"{html.escape(val)}</td>"
+                "</tr>"
+            )
+    return (
+        "<div style='display:inline-block;border:1px solid #d1d5db;border-radius:4px;'>"
+        "<table style='border-collapse:collapse;font-size:12px;'>"
+        f"<thead><tr><th colspan='2' style='text-align:left;padding:6px 8px;"
+        f"background:#e5e7eb;'>{html.escape(title)}</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody>"
+        "</table></div>"
+    )
+
+
 @dataclass
 class SolveInfo:
     """Diagnostics returned by steady-state and time-integration solvers.
@@ -898,6 +1019,83 @@ class SolveInfo:
             if f.repr and (val := getattr(self, f.name)) is not None
         ]
         return f"{type(self).__name__}({', '.join(parts)})"
+
+    def _summary_sections(self) -> tuple[str, list[tuple[str, list[tuple[str, str]]]]]:
+        mode_label = self.mode if self.mode is not None else "steady"
+        title = f"{type(self).__name__} ({mode_label})"
+
+        conv_items: list[tuple[str, str]] = [
+            ("converged", str(self.converged)),
+            ("iterations", str(self.iterations)),
+            ("matvecs", str(self.matvecs)),
+        ]
+        if self.scheme is not None:
+            conv_items.append(("scheme", str(self.scheme)))
+        if self.dt is not None:
+            conv_items.append(("dt", f"{self.dt:g} s"))
+        if self.nsteps is not None:
+            conv_items.append(("nsteps", str(self.nsteps)))
+        if self.total_time_sec is not None:
+            sim_str = _format_sim_time(self.total_time_sec)
+            conv_items.append(("total_time", f"{self.total_time_sec:g} s ({sim_str})"))
+        if self.output_interval is not None:
+            conv_items.append(("output_interval", str(self.output_interval)))
+        if self.pinned_converged is not None:
+            conv_items.append(("pinned_converged", str(self.pinned_converged)))
+
+        res_items: list[tuple[str, str]] = []
+        if self.residual_norm is not None:
+            res_items.append(("residual_norm", str(self.residual_norm)))
+        res_items.append(("rel_residual", f"{self.rel_residual:.3e}"))
+        res_items.append(("abs_residual", f"{self.abs_residual:.3e}"))
+        if self.pinned_rel_residual is not None:
+            pinned_str = f"{self.pinned_rel_residual:.3e}"
+            if self.pinned_abs_residual is not None:
+                pinned_str += f" (abs={self.pinned_abs_residual:.3e})"
+            res_items.append(("pinned_residual", pinned_str))
+        if self.scaled_rel_residual is not None and self.unscaled_rel_residual is not None:
+            res_items.append(
+                (
+                    "scaled / unscaled",
+                    f"{self.scaled_rel_residual:.3e} / {self.unscaled_rel_residual:.3e}",
+                )
+            )
+        per_var = self.per_variable_residuals
+        if per_var is not None:
+            res_items.append(
+                (
+                    "per_variable_rel",
+                    ", ".join(f"{k}={v:.2e}" for k, v in per_var.items()),
+                )
+            )
+
+        timing_items: list[tuple[str, str]] = [
+            ("elapsed_sec", f"{self.elapsed_sec:.3f} s"),
+        ]
+        return title, [
+            ("Convergence", conv_items),
+            ("Residuals", res_items),
+            ("Timing", timing_items),
+        ]
+
+    def summary(self) -> str:
+        """Return a compact, grouped multi-line summary of solver diagnostics."""
+        title, sections = self._summary_sections()
+        lines = [title]
+        for section_title, items in sections:
+            if not items:
+                continue
+            lines.append(f"  {section_title}:")
+            for key, val in items:
+                lines.append(f"    {key}: {val}")
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.summary()
+
+    def _repr_html_(self) -> str:
+        title, sections = self._summary_sections()
+        return _html_kv_table(title, sections)
 
     @property
     def per_variable_residuals(self) -> dict[str, float] | None:
@@ -1649,6 +1847,89 @@ class DryLBM:
             f"hdiff_momentum_mode={hdiff_val!r}, "
             f"closed={closed!r})"
         )
+
+    def _summary_sections(self) -> tuple[str, list[tuple[str, list[tuple[str, str]]]]]:
+        truncation = getattr(self, "truncation", None)
+        nlev = getattr(self, "nlev", None)
+        nlat = getattr(self, "nlat", None)
+        nlon = getattr(self, "nlon", None)
+        nmodes = getattr(self, "nmodes", None)
+        state_size = getattr(self, "state_size", None)
+        vscheme = getattr(self, "vertical_scheme", None)
+        vscheme_val = vscheme.name.lower() if isinstance(vscheme, VerticalScheme) else vscheme
+        hdiff_mode = getattr(self, "hdiff_momentum_mode", None)
+        hdiff_val = (
+            hdiff_mode.name.lower() if isinstance(hdiff_mode, HdiffMomentumMode) else hdiff_mode
+        )
+        damping_preset = getattr(self, "damping_preset", None)
+        transient_only = getattr(self, "_transient_only", False)
+        closed = getattr(self, "_handle", None) is None
+        mem_bytes: int | None = None
+        if not closed:
+            try:
+                mem_bytes = self.memory_bytes
+            except RuntimeError:
+                mem_bytes = None
+
+        spec_label = (
+            f"T{truncation}L{nlev}"
+            if truncation is not None and nlev is not None
+            else "uninitialized"
+        )
+        status_label = "closed" if closed else "open"
+        title = f"{type(self).__name__} ({spec_label}, {status_label})"
+
+        grid_items: list[tuple[str, str]] = [
+            ("truncation", str(truncation)),
+            ("nlev", str(nlev)),
+            ("nlat", str(nlat)),
+            ("nlon", str(nlon)),
+        ]
+        if nmodes is not None:
+            grid_items.append(("nmodes", str(nmodes)))
+        if state_size is not None:
+            grid_items.append(("state_size", str(state_size)))
+
+        config_items: list[tuple[str, str]] = [
+            ("vertical_scheme", str(vscheme_val)),
+            ("hdiff_momentum_mode", str(hdiff_val)),
+            ("damping_preset", str(damping_preset)),
+            ("transient_only", str(bool(transient_only))),
+        ]
+
+        mem_str = (
+            f"{mem_bytes / (1024**2):.2f} MB ({mem_bytes:,} bytes)"
+            if mem_bytes is not None
+            else "n/a (closed)"
+        )
+        resource_items: list[tuple[str, str]] = [
+            ("status", status_label),
+            ("memory_bytes", mem_str),
+        ]
+        return title, [
+            ("Grid", grid_items),
+            ("Configuration", config_items),
+            ("Resources", resource_items),
+        ]
+
+    def summary(self) -> str:
+        """Return a compact, grouped multi-line summary of model geometry and configuration."""
+        title, sections = self._summary_sections()
+        lines = [title]
+        for section_title, items in sections:
+            if not items:
+                continue
+            lines.append(f"  {section_title}:")
+            for key, val in items:
+                lines.append(f"    {key}: {val}")
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.summary()
+
+    def _repr_html_(self) -> str:
+        title, sections = self._summary_sections()
+        return _html_kv_table(title, sections)
 
     @property
     def transient_only(self) -> bool:
@@ -2500,6 +2781,7 @@ class DryLBM:
         restart: int = 30,
         solver: SolverType | str = SolverType.GMRES,
         residual_norm: ResidualNorm | str = ResidualNorm.ENERGY_SCALED,
+        progress: bool | Callable[[dict[str, Any]], None] = False,
     ) -> dict[str, Any]:
         """Solve the steady linear response ``L(x) + f = 0`` on the Gaussian grid.
 
@@ -2528,6 +2810,7 @@ class DryLBM:
         h = self._require_handle()
         if self.transient_only:
             raise RuntimeError("steady solve unavailable on a transient-only model")
+        progress_cb = _resolve_progress_callback(progress)
         solver_enum, norm_enum, tol_val, max_iter, restart = self._parse_steady_args(
             solver,
             residual_norm,
@@ -2541,6 +2824,23 @@ class DryLBM:
             forcing_vor, forcing_div, forcing_T, forcing_ps
         )
         outputs, out_ptrs = self._alloc_grid_outputs()
+        if progress_cb is not None:
+            progress_cb(
+                {
+                    "event": "start",
+                    "mode": "steady",
+                    "truncation": self.truncation,
+                    "nlev": self.nlev,
+                    "nlat": self.nlat,
+                    "nlon": self.nlon,
+                    "solver": solver_enum.name.lower(),
+                    "residual_norm": norm_enum.name.lower(),
+                    "tol": tol_val,
+                    "max_iter": max_iter,
+                    "restart": restart,
+                    "elapsed_sec": 0.0,
+                }
+            )
         info = self._dispatch_steady_solve(
             with_norm_symbol="openlbm_solve_steady_grid_with_norm",
             has_with_norm=self._core.has_solve_steady_grid_with_norm,
@@ -2563,6 +2863,27 @@ class DryLBM:
             suffix_args=out_ptrs,
             with_norm_takes_diag=True,
         )
+        if progress_cb is not None:
+            progress_cb(
+                {
+                    "event": "done",
+                    "mode": "steady",
+                    "truncation": self.truncation,
+                    "nlev": self.nlev,
+                    "nlat": self.nlat,
+                    "nlon": self.nlon,
+                    "solver": solver_enum.name.lower(),
+                    "residual_norm": norm_enum.name.lower(),
+                    "tol": tol_val,
+                    "max_iter": max_iter,
+                    "restart": restart,
+                    "converged": info.converged,
+                    "iterations": info.iterations,
+                    "matvecs": info.matvecs,
+                    "rel_residual": info.rel_residual,
+                    "elapsed_sec": info.elapsed_sec,
+                }
+            )
         return {**outputs, "info": info}
 
     def _initial_state_to_spec(
@@ -2734,16 +3055,20 @@ class DryLBM:
         scheme: TimeScheme | str = TimeScheme.SEMI_IMPLICIT,
         output_interval: int | None = None,
         include_initial: bool = True,
+        progress: bool | Callable[[dict[str, Any]], None] = False,
     ) -> dict[str, Any]:
         """Integrate ``dx/dt = L(x) + f`` in time on the model grid.
 
-        Supports optional grid-space or spectral ``initial_state`` restarts and
-        optional multi-step trajectory recording via ``output_interval``.
+        Supports optional grid-space or spectral ``initial_state`` restarts,
+        optional multi-step trajectory recording via ``output_interval``, and
+        optional progress reporting via ``progress`` (``True`` to report to
+        ``stderr`` or a callable receiving a status dictionary).
 
         The global means of ``forcing_vor`` and ``forcing_div`` (and any
         ``initial_state`` ``vor``/``div``) are removed as in :meth:`solve_steady`.
         """
         h = self._require_handle()
+        progress_cb = _resolve_progress_callback(progress)
         scheme_enum, dt_val, nsteps = self._parse_integrate_args(scheme, dt, nsteps)
 
         if output_interval is not None:
@@ -2755,8 +3080,8 @@ class DryLBM:
                     "nsteps must be >= 1 when output_interval is set and include_initial=False"
                 )
 
-        # Preserve the direct C fast path for single-snapshot zero-initial runs.
-        if output_interval is None and initial_state is None:
+        # Preserve the direct C fast path for single-snapshot zero-initial runs (progress off).
+        if output_interval is None and initial_state is None and progress_cb is None:
             _forcing_keep, (fvp, fdp, ftp, fpp) = self._marshal_forcing(
                 forcing_vor, forcing_div, forcing_T, forcing_ps
             )
@@ -2797,16 +3122,164 @@ class DryLBM:
             else None
         )
 
-        # Single-snapshot mode with initial_state
+        # Single-snapshot mode with initial_state and/or progress reporting
         if output_interval is None:
-            x_out, info = self.integrate_spec(
-                x0_spec=x0_spec,
-                f_spec=f_spec,
+            if progress_cb is None:
+                x_out, info = self.integrate_spec(
+                    x0_spec=x0_spec,
+                    f_spec=f_spec,
+                    dt=dt_val,
+                    nsteps=nsteps,
+                    scheme=scheme_enum,
+                )
+                outputs = self.state_spec_to_grid(x_out)
+                return {**outputs, "info": info}
+
+            total_time_sec = float(nsteps * dt_val)
+            scheme_name = scheme_enum.name.lower()
+            x_curr = (
+                np.zeros(self.state_size, dtype=np.float64)
+                if x0_spec is None
+                else np.array(x0_spec, dtype=np.float64, order="C", copy=True)
+            )
+            x_curr_p = x_curr.ctypes.data_as(_DOUBLE_P)
+            _fa, fp = _as_c_double(f_spec, (self.state_size,), "f_spec")
+
+            t_start = _time.perf_counter()
+            progress_cb(
+                {
+                    "event": "start",
+                    "mode": "transient",
+                    "step": 0,
+                    "nsteps": nsteps,
+                    "dt": dt_val,
+                    "sim_time_sec": 0.0,
+                    "total_time_sec": total_time_sec,
+                    "scheme": scheme_name,
+                    "elapsed_sec": 0.0,
+                    "fraction": 1.0 if nsteps == 0 else 0.0,
+                }
+            )
+
+            single_chunks: list[int] = []
+            if nsteps > 0:
+                chunk_size = max(1, math.ceil(nsteps / 20))
+                rem = nsteps
+                while rem > 0:
+                    c = min(chunk_size, rem)
+                    single_chunks.append(c)
+                    rem -= c
+
+            total_matvecs = 0
+            steps_done = 0
+            converged = True
+            if not single_chunks:
+                last_info = self._dispatch_integrate(
+                    ex_symbol="openlbm_integrate_spec_ex",
+                    has_ex=self._core.has_integrate_spec_ex,
+                    legacy_symbol="openlbm_integrate_spec",
+                    call_args=(h, x_curr_p, fp, dt_val, 0, int(scheme_enum), x_curr_p),
+                    dt_val=dt_val,
+                    nsteps=0,
+                    scheme_enum=scheme_enum,
+                )
+                total_matvecs += last_info.matvecs
+                converged = bool(last_info.converged)
+            else:
+                skip_intermediate_info = self._core.integrate_skips_null_info()
+                integrate_spec_fn = (
+                    self._lib.openlbm_integrate_spec_ex
+                    if self._core.has_integrate_spec_ex
+                    else self._lib.openlbm_integrate_spec
+                )
+                matvecs_per_step = 4 if scheme_enum == TimeScheme.RK4 else 2
+                last_chunk_idx = len(single_chunks) - 1
+                last_info = SolveInfo(
+                    converged=False,
+                    iterations=0,
+                    matvecs=0,
+                    rel_residual=float("nan"),
+                    abs_residual=float("nan"),
+                    elapsed_sec=0.0,
+                )
+                for idx, chunk in enumerate(single_chunks):
+                    if skip_intermediate_info and idx < last_chunk_idx:
+                        self._check(
+                            integrate_spec_fn(
+                                h,
+                                x_curr_p,
+                                fp,
+                                dt_val,
+                                chunk,
+                                int(scheme_enum),
+                                x_curr_p,
+                                None,
+                            )
+                        )
+                        steps_done += chunk
+                        total_matvecs += chunk * matvecs_per_step
+                        if not np.all(np.isfinite(x_curr)):
+                            converged = False
+                            break
+                    else:
+                        last_info = self._dispatch_integrate(
+                            ex_symbol="openlbm_integrate_spec_ex",
+                            has_ex=self._core.has_integrate_spec_ex,
+                            legacy_symbol="openlbm_integrate_spec",
+                            call_args=(h, x_curr_p, fp, dt_val, chunk, int(scheme_enum), x_curr_p),
+                            dt_val=dt_val,
+                            nsteps=chunk,
+                            scheme_enum=scheme_enum,
+                        )
+                        steps_done += chunk
+                        total_matvecs += last_info.matvecs
+                        if not last_info.converged or not np.all(np.isfinite(x_curr)):
+                            converged = False
+                            break
+                    progress_cb(
+                        {
+                            "event": "step",
+                            "mode": "transient",
+                            "step": steps_done,
+                            "nsteps": nsteps,
+                            "dt": dt_val,
+                            "sim_time_sec": float(steps_done * dt_val),
+                            "total_time_sec": total_time_sec,
+                            "scheme": scheme_name,
+                            "elapsed_sec": _time.perf_counter() - t_start,
+                            "fraction": float(steps_done) / float(nsteps),
+                        }
+                    )
+
+            elapsed_sec = _time.perf_counter() - t_start
+            info = replace(
+                last_info,
+                converged=converged and bool(np.all(np.isfinite(x_curr))),
+                iterations=steps_done,
+                matvecs=total_matvecs,
+                elapsed_sec=elapsed_sec,
+                mode="transient",
                 dt=dt_val,
                 nsteps=nsteps,
-                scheme=scheme_enum,
+                scheme=scheme_name,
+                total_time_sec=total_time_sec,
             )
-            outputs = self.state_spec_to_grid(x_out)
+            outputs = self.state_spec_to_grid(x_curr)
+            progress_cb(
+                {
+                    "event": "done",
+                    "mode": "transient",
+                    "step": steps_done,
+                    "nsteps": nsteps,
+                    "dt": dt_val,
+                    "sim_time_sec": float(steps_done * dt_val),
+                    "total_time_sec": total_time_sec,
+                    "scheme": scheme_name,
+                    "elapsed_sec": info.elapsed_sec,
+                    "fraction": float(steps_done) / float(nsteps) if nsteps > 0 else 1.0,
+                    "converged": info.converged,
+                }
+            )
             return {**outputs, "info": info}
 
         # Multi-step trajectory mode
@@ -2872,6 +3345,23 @@ class DryLBM:
             out_time[slot] = t_sec
 
         t_start = _time.perf_counter()
+        total_time_sec = float(nsteps * dt_val)
+        scheme_name = scheme_enum.name.lower()
+        if progress_cb is not None:
+            progress_cb(
+                {
+                    "event": "start",
+                    "mode": "transient",
+                    "step": 0,
+                    "nsteps": nsteps,
+                    "dt": dt_val,
+                    "sim_time_sec": 0.0,
+                    "total_time_sec": total_time_sec,
+                    "scheme": scheme_name,
+                    "elapsed_sec": 0.0,
+                    "fraction": 1.0 if nsteps == 0 else 0.0,
+                }
+            )
         slot = 0
         if include_initial:
             _store_snapshot(slot, x_curr_p, 0.0)
@@ -2917,7 +3407,7 @@ class DryLBM:
                     total_matvecs += chunk * matvecs_per_step
                     if not np.all(np.isfinite(x_curr)):
                         raise RuntimeError(
-                            f"Non-finite state encountered during {scheme_enum.name.lower()} "
+                            f"Non-finite state encountered during {scheme_name} "
                             f"integration at step {steps_done}/{nsteps} "
                             f"(t={steps_done * dt_val:g}s, dt={dt_val:g}s); try a smaller dt."
                         )
@@ -2935,12 +3425,27 @@ class DryLBM:
                     total_matvecs += last_info.matvecs
                     if not last_info.converged or not np.all(np.isfinite(x_curr)):
                         raise RuntimeError(
-                            f"Non-finite state encountered during {scheme_enum.name.lower()} "
+                            f"Non-finite state encountered during {scheme_name} "
                             f"integration at step {steps_done}/{nsteps} "
                             f"(t={steps_done * dt_val:g}s, dt={dt_val:g}s); try a smaller dt."
                         )
                 _store_snapshot(slot, x_curr_p, float(steps_done * dt_val))
                 slot += 1
+                if progress_cb is not None:
+                    progress_cb(
+                        {
+                            "event": "step",
+                            "mode": "transient",
+                            "step": steps_done,
+                            "nsteps": nsteps,
+                            "dt": dt_val,
+                            "sim_time_sec": float(steps_done * dt_val),
+                            "total_time_sec": total_time_sec,
+                            "scheme": scheme_name,
+                            "elapsed_sec": _time.perf_counter() - t_start,
+                            "fraction": float(steps_done) / float(nsteps),
+                        }
+                    )
 
         elapsed_sec = _time.perf_counter() - t_start
         info = replace(
@@ -2952,10 +3457,26 @@ class DryLBM:
             mode="transient",
             dt=dt_val,
             nsteps=nsteps,
-            scheme=scheme_enum.name.lower(),
-            total_time_sec=float(nsteps * dt_val),
+            scheme=scheme_name,
+            total_time_sec=total_time_sec,
             output_interval=output_interval,
         )
+        if progress_cb is not None:
+            progress_cb(
+                {
+                    "event": "done",
+                    "mode": "transient",
+                    "step": steps_done,
+                    "nsteps": nsteps,
+                    "dt": dt_val,
+                    "sim_time_sec": float(steps_done * dt_val),
+                    "total_time_sec": total_time_sec,
+                    "scheme": scheme_name,
+                    "elapsed_sec": info.elapsed_sec,
+                    "fraction": 1.0,
+                    "converged": info.converged,
+                }
+            )
         return {
             "u": out_u,
             "v": out_v,
