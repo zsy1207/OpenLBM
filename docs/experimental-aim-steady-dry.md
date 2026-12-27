@@ -83,7 +83,7 @@ with LegacyAIMSteadyDry.from_model(
     response = solver.grid_response(x_spec=result.state_spec)  # canonical {'u', 'v', 'T', 'ps'} (Pa)
 ```
 
-*(Post-`0.2.0`, `main`)*: `dt`, `x_spec`, and `f_spec` are the canonical parameter
+*(v0.3.0)*: `dt`, `x_spec`, and `f_spec` are the canonical parameter
 names (`delta`, `state_spec`, and `forcing_spec` remain accepted as
 backward-compatible aliases emitting `DeprecationWarning`), and
 `grid_response(...)` returns canonical key `'ps'` (`'ps_Pa'` is deprecated).

@@ -165,7 +165,7 @@ with DryLBM(truncation=3, nlev=3, num_threads=1) as model:
     mean_pressure_anomaly_pa = weighted_pressure / duration
 ```
 
-*(Post-`0.2.0`, `main`)*: `dt` is the canonical stage-interval parameter name
+*(v0.3.0)*: `dt` is the canonical stage-interval parameter name
 (`delta` remains accepted as a backward-compatible alias emitting `DeprecationWarning`).
 
 Keep the model's grid, coefficients, forcing and basic state fixed throughout
