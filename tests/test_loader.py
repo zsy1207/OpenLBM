@@ -71,11 +71,12 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 60, (
-        f"Expected 60 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 61, (
+        f"Expected 61 C API declarations, found {len(all_decls)}: {all_decls}"
     )
-    assert len(set(all_decls)) == 60
+    assert len(set(all_decls)) == 61
     for expected_fn in (
+        "openlbm_avx2_analysis_packed_enabled",
         "openlbm_avx2_analysis_panels_enabled",
         "openlbm_experimental_weak_ft_damping_profiles",
         "openlbm_default_config_v2",
@@ -1405,6 +1406,7 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
     assert int(SolverType.GCRODR) == 3
     assert real_core.has_supports_solver_type is True
     assert real_core.has_avx2_analysis_panels_enabled is True
+    assert real_core.has_avx2_analysis_packed_enabled is True
     assert real_core.has_integrate_skips_null_info is True
     assert real_core.supports_solver_type(SolverType.GMRES) is True
     assert real_core.supports_solver_type(SolverType.BICGSTAB) is True
@@ -1415,6 +1417,7 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
 
     # 1. Faithful v0.1 library proxy: lacks openlbm_supports_solver_type, V2, *_ex, and *_with_norm
     v01_hidden = {
+        "openlbm_avx2_analysis_packed_enabled",
         "openlbm_avx2_analysis_panels_enabled",
         "openlbm_supports_solver_type",
         "openlbm_default_config_v2",
@@ -1461,6 +1464,8 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
     assert v01_core.has_supports_solver_type is False
     assert v01_core.has_avx2_analysis_panels_enabled is False
     assert v01_core.avx2_analysis_panels_enabled() is False
+    assert v01_core.has_avx2_analysis_packed_enabled is False
+    assert v01_core.avx2_analysis_packed_enabled() is False
     assert v01_core.has_integrate_skips_null_info is False
     assert v01_core.integrate_skips_null_info() is False
     assert v01_core.supports_solver_type(SolverType.GMRES) is True

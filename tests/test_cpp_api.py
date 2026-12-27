@@ -11,7 +11,12 @@ from typing import Any
 
 import openlbm
 import pytest
-from _native_helpers import find_ctest_binary, run_cpp_ctest_target, run_native_binary
+from _native_helpers import (
+    compile_inline_cpp_harness,
+    find_ctest_binary,
+    run_cpp_ctest_target,
+    run_inline_cpp_harness,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -60,16 +65,6 @@ def test_zonal_precond_float32_and_zero_alloc(tmp_path: Path) -> None:
     """Verify float32 zonal factor memory savings, zero per-call heap allocations in
     apply_preconditioner, and GMRES convergence below 1e-9 on zonal-jet and 3D basic states.
     """
-    if sys.platform == "win32":
-        pytest.skip("ELF global operator new interposition test runs on POSIX targets")
-
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
-
     cpp_code = r"""
 #include <atomic>
 #include <cmath>
@@ -398,53 +393,20 @@ int main() {
     return 0;
 }
 """
-    cpp_src = tmp_path / "zonal_precond_test.cpp"
-    cpp_src.write_text(cpp_code, encoding="utf-8")
-    exe_path = tmp_path / "zonal_precond_test"
-
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, (
-        f"Failed to compile zonal preconditioner regression test:\n"
-        f"cmd: {' '.join(compile_cmd)}\n"
-        f"stderr:\n{comp.stderr}\n"
-        f"stdout:\n{comp.stdout}"
+    run_inline_cpp_harness(
+        "zonal_precond_test",
+        cpp_code,
+        tmp_path,
+        platform="posix",
+        platform_skip_reason="ELF global operator new interposition test runs on POSIX targets",
+        extra_compile_flags=("-O2",),
+        expected_stdout="Zonal float32 + zero-alloc preconditioner tests passed.",
+        failure_context="Zonal preconditioner regression test binary failed",
     )
-
-    run = run_native_binary(exe_path)
-    assert run.returncode == 0, (
-        f"Zonal preconditioner regression test binary failed:\n"
-        f"stderr:\n{run.stderr}\n"
-        f"stdout:\n{run.stdout}"
-    )
-    assert "Zonal float32 + zero-alloc preconditioner tests passed." in run.stdout
 
 
 def test_precond_concurrent_host_threads_and_true_residuals(tmp_path: Path) -> None:
     """Verify concurrent host-thread apply_preconditioner safety and true residuals near zero damping and strong/high-m jets."""
-    if sys.platform == "win32":
-        pytest.skip("Standalone POSIX -pthread compilation check runs on POSIX platforms")
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
-
     cpp_code = r"""
 #include <atomic>
 #include <cmath>
@@ -735,48 +697,29 @@ int main() {
     return 0;
 }
 """
-    cpp_src = tmp_path / "precond_concurrent_residual_test.cpp"
-    cpp_src.write_text(cpp_code, encoding="utf-8")
-    exe_path = tmp_path / "precond_concurrent_residual_test"
-
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-pthread",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, (
-        f"Failed to compile concurrent preconditioner regression test:\n"
-        f"cmd: {' '.join(compile_cmd)}\n"
-        f"stderr:\n{comp.stderr}\n"
-        f"stdout:\n{comp.stdout}"
+    exe_path = compile_inline_cpp_harness(
+        "precond_concurrent_residual_test",
+        cpp_code,
+        tmp_path,
+        platform="posix",
+        platform_skip_reason="Standalone POSIX -pthread compilation check runs on POSIX platforms",
+        extra_compile_flags=("-O2", "-pthread"),
     )
 
     for omp_threads, cutoff in (("1", ""), ("2", ""), ("2", "20")):
-        env = dict(os.environ)
-        env["OMP_NUM_THREADS"] = omp_threads
-        env["OPENLBM_SCHUR_CUTOFF"] = cutoff
-        run = subprocess.run(
-            [str(exe_path)], check=False, env=env, capture_output=True, text=True, timeout=60
+        run_inline_cpp_harness(
+            exe_path,
+            env_overrides={
+                "OMP_NUM_THREADS": omp_threads,
+                "OPENLBM_SCHUR_CUTOFF": cutoff,
+            },
+            timeout=60,
+            expected_stdout="Concurrent host-thread preconditioner and true residual tests passed.",
+            failure_context=(
+                f"Concurrent preconditioner test failed with OMP_NUM_THREADS={omp_threads}, "
+                f"OPENLBM_SCHUR_CUTOFF={cutoff!r}"
+            ),
         )
-        assert run.returncode == 0, (
-            f"Concurrent preconditioner test failed with OMP_NUM_THREADS={omp_threads}, "
-            f"OPENLBM_SCHUR_CUTOFF={cutoff!r}:\n"
-            f"stderr:\n{run.stderr}\n"
-            f"stdout:\n{run.stdout}"
-        )
-        assert "Concurrent host-thread preconditioner and true residual tests passed." in run.stdout
 
 
 @pytest.mark.skipif(
@@ -788,12 +731,6 @@ def test_precond_workspace_growth_alloc_failure_recovery(
 ) -> None:
     """Verify warm-1-thread -> grow -> injected bad_alloc -> successful same-size retry in apply_preconditioner."""
     monkeypatch.setenv("OPENLBM_SCHUR_CUTOFF", "20")
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
 
     cpp_code = r"""
 #include <atomic>
@@ -1179,41 +1116,16 @@ int main() {
     return 0;
 }
 """
-    cpp_src = tmp_path / "precond_ws_growth_oom_test.cpp"
-    cpp_src.write_text(cpp_code, encoding="utf-8")
-    exe_path = tmp_path / "precond_ws_growth_oom_test"
-
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-fopenmp",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, (
-        f"Failed to compile PrecondWorkspace growth OOM regression test:\n"
-        f"cmd: {' '.join(compile_cmd)}\n"
-        f"stderr:\n{comp.stderr}\n"
-        f"stdout:\n{comp.stdout}"
+    run_inline_cpp_harness(
+        "precond_ws_growth_oom_test",
+        cpp_code,
+        tmp_path,
+        platform="linux",
+        platform_skip_reason="Global operator new interposition requires Linux ELF",
+        extra_compile_flags=("-O2", "-fopenmp"),
+        expected_stdout="PrecondWorkspace growth alloc-failure recovery tests passed.",
+        failure_context="PrecondWorkspace growth OOM regression test failed",
     )
-
-    run = run_native_binary(exe_path)
-    assert run.returncode == 0, (
-        f"PrecondWorkspace growth OOM regression test failed:\n"
-        f"stderr:\n{run.stderr}\n"
-        f"stdout:\n{run.stdout}"
-    )
-    assert "PrecondWorkspace growth alloc-failure recovery tests passed." in run.stdout
 
 
 def test_installed_cmake_external_consumer(tmp_path: Path, session_cmake_build: Any) -> None:
@@ -1512,18 +1424,7 @@ int main(void) {
 )
 def test_cpp_gmres_128mib_rlimit_large_restart(tmp_path: Path) -> None:
     """Under a strict 128 MiB RLIMIT_AS, T3L2 resting GMRES with restart=max_iter=1,000,000 and INT_MAX converges in 1 step."""
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
-
-    cpp_src = tmp_path / "gmres_rlimit_test.cpp"
-    exe_path = tmp_path / "gmres_rlimit_test"
-
-    cpp_src.write_text(
-        r"""
+    cpp_code = r"""
 #include <algorithm>
 #include <cassert>
 #include <climits>
@@ -1623,36 +1524,17 @@ int main() {
 
     return 0;
 }
-""",
-        encoding="utf-8",
-    )
+"""
 
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, (
-        f"Failed to compile C++ RLIMIT_AS regression test:\n"
-        f"stderr:\n{comp.stderr}\nstdout:\n{comp.stdout}"
-    )
-
-    env = os.environ.copy()
-    env["OMP_NUM_THREADS"] = "1"
-    run = subprocess.run([str(exe_path)], check=False, capture_output=True, text=True, env=env)
-    assert run.returncode == 0, (
-        f"C++ 128 MiB RLIMIT_AS GMRES regression test failed:\n"
-        f"stderr:\n{run.stderr}\nstdout:\n{run.stdout}"
+    run_inline_cpp_harness(
+        "gmres_rlimit_test",
+        cpp_code,
+        tmp_path,
+        platform="linux",
+        platform_skip_reason="RLIMIT_AS regression requires Linux",
+        env_overrides={"OMP_NUM_THREADS": "1"},
+        timeout=30,
+        failure_context="C++ 128 MiB RLIMIT_AS GMRES regression test failed",
     )
 
 
@@ -1687,23 +1569,7 @@ def test_cpp_split_complex_dense_kernels(tmp_path: Path, session_cmake_build: An
 def test_cpp_batched_transforms_memory_and_zero_alloc_apply(tmp_path: Path) -> None:
     """Verify *_batch transforms across levels 1,2,3,4,5,7,8,9,20, odd/even T, both FFT radices,
     padded grid_stride, nullptr outputs, 1 & 4 threads, memory_bytes(), and zero-alloc apply()."""
-    if sys.platform == "win32":
-        pytest.skip(
-            "Custom operator new + direct g++ link check runs on POSIX; MSVC headers tested separately"
-        )
-
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = _resolve_library_path()
-    if not lib_path.exists():
-        pytest.skip(f"Shared library not found at {lib_path}")
-
-    cpp_src = tmp_path / "batched_spectral_test.cpp"
-    exe_path = tmp_path / "batched_spectral_test"
-    cpp_src.write_text(
-        r"""
+    cpp_code = r"""
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -2001,42 +1867,27 @@ int main() {
 
     return 0;
 }
-""",
-        encoding="utf-8",
-    )
+"""
 
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, (
-        f"Failed to compile downstream batched test:\n"
-        f"cmd: {' '.join(compile_cmd)}\n"
-        f"stderr:\n{comp.stderr}\n"
-        f"stdout:\n{comp.stdout}"
+    exe_path = compile_inline_cpp_harness(
+        "batched_spectral_test",
+        cpp_code,
+        tmp_path,
+        platform="posix",
+        platform_skip_reason=(
+            "Custom operator new + direct g++ link check runs on POSIX; "
+            "MSVC headers tested separately"
+        ),
     )
 
     for nthreads in ("1", "4"):
-        env = os.environ.copy()
-        env["OMP_NUM_THREADS"] = nthreads
-        run = subprocess.run(
-            [str(exe_path)], check=False, capture_output=True, text=True, env=env, timeout=60
-        )
-        assert run.returncode == 0, (
-            f"Downstream batched test binary failed with OMP_NUM_THREADS={nthreads}:\n"
-            f"stderr:\n{run.stderr}\n"
-            f"stdout:\n{run.stdout}"
+        run_inline_cpp_harness(
+            exe_path,
+            env_overrides={"OMP_NUM_THREADS": nthreads},
+            timeout=60,
+            failure_context=(
+                f"Downstream batched test binary failed with OMP_NUM_THREADS={nthreads}"
+            ),
         )
 
 
@@ -2130,16 +1981,6 @@ def test_cpp_apply_scratch_in_place_aliasing_and_zero_alloc(tmp_path: Path) -> N
     """Verify 6-buffer ApplyScratch memory bounds, bit-exact repeatability, and zero steady-state
     heap allocations in LinearOperator::apply() across both vertical schemes and sigma orderings.
     """
-    if sys.platform == "win32":
-        pytest.skip("ELF global operator new interposition test runs on POSIX targets")
-
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
-
     cpp_code = r"""
 #include <algorithm>
 #include <atomic>
@@ -2325,13 +2166,15 @@ int main() {
                 2 * K * static_cast<std::size_t>(grid.nmodes) * sizeof(double) +
                 tile_threads * (4 * K + 1) * 64 * sizeof(double);
 
-            // 7 PaddedBasicStateCache 3D buffers (6*K + (K+1)) + 6 ApplyScratch 3D buffers (6*K)
-            // = (13*K + 1) * stride * 8 plus non-3D scratch (2D, spectral, per-thread tile buffers),
-            // strictly below 14*K 3D buffers (would be >= 16*K with 9 scratch buffers).
+            const std::size_t ntiles = (n2d + 63) / 64;
+            const std::size_t packed_bs_bytes = ntiles * K * 7 * 64 * sizeof(double);
+            // 1 tile-major packed PaddedBasicStateCache buffer [ntiles][K][7][64] +
+            // 6 ApplyScratch 3D buffers (6*K*stride) plus non-3D scratch (2D, spectral,
+            // per-thread tile buffers), strictly below +1 extra K*stride buffer.
             const std::size_t min_expected =
-                (13 * K + 1) * stride * sizeof(double) + non_3d_scratch;
+                packed_bs_bytes + 6 * K * stride * sizeof(double) + non_3d_scratch;
             const std::size_t max_expected =
-                (14 * K + 1) * stride * sizeof(double) + non_3d_scratch + 64 * 1024;
+                packed_bs_bytes + 7 * K * stride * sizeof(double) + non_3d_scratch + 64 * 1024;
             CHECK(delta >= min_expected);
             CHECK(delta < max_expected);
 
@@ -2365,38 +2208,16 @@ int main() {
     return 0;
 }
 """
-    cpp_src = tmp_path / "apply_scratch_aliasing_test.cpp"
-    cpp_src.write_text(cpp_code, encoding="utf-8")
-    exe_path = tmp_path / "apply_scratch_aliasing_test"
-
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(cpp_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, (
-        f"Failed to compile ApplyScratch aliasing test:\n"
-        f"cmd: {' '.join(compile_cmd)}\n"
-        f"stderr:\n{comp.stderr}\n"
-        f"stdout:\n{comp.stdout}"
+    run_inline_cpp_harness(
+        "apply_scratch_aliasing_test",
+        cpp_code,
+        tmp_path,
+        platform="posix",
+        platform_skip_reason="ELF global operator new interposition test runs on POSIX targets",
+        extra_compile_flags=("-O2",),
+        expected_stdout="ApplyScratch in-place aliasing and zero-alloc tests passed.",
+        failure_context="ApplyScratch aliasing test binary failed",
     )
-
-    run = run_native_binary(exe_path)
-    assert run.returncode == 0, (
-        f"ApplyScratch aliasing test binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
-    )
-    assert "ApplyScratch in-place aliasing and zero-alloc tests passed." in run.stdout
 
 
 def test_cutoff_only_rebuild_and_inplace_bs_cache_parity_and_exception_safety(
@@ -2405,16 +2226,6 @@ def test_cutoff_only_rebuild_and_inplace_bs_cache_parity_and_exception_safety(
     """Verify bit-for-bit parity, exact memory_bytes, and std::bad_alloc rollback for
     in-place bs_cache reuse in set_basic_state() and cutoff-only zonal rebuilds in
     set_precond_max_bytes()."""
-    if sys.platform == "win32":
-        pytest.skip("ELF global operator new interposition test runs on POSIX targets")
-
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    lib_path = _resolve_library_path()
-    assert lib_path.exists(), f"Shared library not found at {lib_path}; run CMake build first."
-
     alloc_hook_code = r"""
 #include <atomic>
 #include <cstddef>
@@ -2629,36 +2440,14 @@ int main() {
     return 0;
 }
 """
-    alloc_hook_src = tmp_path / "cutoff_only_alloc_hook.cpp"
-    alloc_hook_src.write_text(alloc_hook_code, encoding="utf-8")
-    cpp_src = tmp_path / "cutoff_only_and_bs_cache_test.cpp"
-    cpp_src.write_text(cpp_code, encoding="utf-8")
-    exe_path = tmp_path / "cutoff_only_and_bs_cache_test"
-
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        f"-I{REPO_ROOT / 'cpp' / 'include'}",
-        str(cpp_src),
-        str(alloc_hook_src),
-        f"-L{lib_path.parent}",
-        "-lopenlbm",
-        f"-Wl,-rpath,{lib_path.parent}",
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, check=False, capture_output=True, text=True)
-    assert comp.returncode == 0, (
-        f"Failed to compile cutoff-only / bs_cache test:\n"
-        f"stderr:\n{comp.stderr}\nstdout:\n{comp.stdout}"
+    run_inline_cpp_harness(
+        "cutoff_only_and_bs_cache_test",
+        cpp_code,
+        tmp_path,
+        platform="posix",
+        platform_skip_reason="ELF global operator new interposition test runs on POSIX targets",
+        extra_sources={"cutoff_only_alloc_hook.cpp": alloc_hook_code},
+        extra_compile_flags=("-O2",),
+        expected_stdout="Cutoff-only rebuild and in-place bs_cache tests passed.",
+        failure_context="Cutoff-only / bs_cache test binary failed",
     )
-
-    run = run_native_binary(exe_path)
-    assert run.returncode == 0, (
-        f"Cutoff-only / bs_cache test binary failed:\nstderr:\n{run.stderr}\nstdout:\n{run.stdout}"
-    )
-    assert "Cutoff-only rebuild and in-place bs_cache tests passed." in run.stdout

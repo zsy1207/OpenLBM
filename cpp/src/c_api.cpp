@@ -1193,6 +1193,10 @@ int openlbm_avx2_analysis_panels_enabled(void) {
     return openlbm::detail::use_avx2_fma_analysis_panels() ? 1 : 0;
 }
 
+int openlbm_avx2_analysis_packed_enabled(void) {
+    return openlbm::detail::use_avx2_fma_analysis_packed() ? 1 : 0;
+}
+
 size_t openlbm_memory_bytes(const OpenLBMHandle* handle) {
     if (!handle) {
         set_create_error("null handle");

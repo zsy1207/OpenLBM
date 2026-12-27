@@ -268,6 +268,7 @@ private:
     mutable std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond_;
 
     static constexpr int kApplyTile = 64;
+    static constexpr std::size_t kBsPackedFields = 7;
     static constexpr std::size_t kMaxPooledScratches = 8;
 
     // Aligns data() to a 64-byte cache line plus a caller-supplied relative offset.
@@ -299,32 +300,27 @@ private:
         const double* data() const noexcept { return storage.data() + offset; }
         std::size_t capacity_bytes() const noexcept { return storage.capacity() * sizeof(double); }
     };
-    // Immutable padded 3D basic-state cache populated transactionally on set_basic_state()
-    // for non-resting states. Never mutated by const methods.
-    // Adds (7 * K + 1) * level_stride * sizeof(double) plus per-buffer padding to the
-    // non-rest working set (T - T0[k] is computed inline, so bs_T_anom is omitted), all
-    // accounted for in LinearOperator::memory_bytes().
+    // Immutable tile-major packed 3D basic-state cache populated transactionally on
+    // set_basic_state() for non-resting states. Never mutated by const methods.
+    // Layout is [ntiles][K][7][kApplyTile] ordered by p = 0..K-1 using grid_.top_to_bot[p]:
+    //   0: u, 1: v, 2: abs_vor, 3: div, 4: T, 5: omega_over_p,
+    //   6: sigdot_half_tb[p + 1] (normalized by sigma_half_tb[p + 1], zero when p + 1 == K).
+    // T - T0[k] is computed inline, so bs_T_anom is omitted. Accounted for in
+    // LinearOperator::memory_bytes().
     struct PaddedBasicStateCache {
+        std::size_t ntiles = 0;
+        std::size_t n2d = 0;
         std::size_t level_stride = 0;
-        PaddedBuffer bs_u, bs_v, bs_abs_vor, bs_div;
-        PaddedBuffer bs_T, bs_omega_over_p, bs_sigdot_half_tb;
+        PaddedBuffer packed;
 
         void clear() noexcept {
+            ntiles = 0;
+            n2d = 0;
             level_stride = 0;
-            bs_u.clear();
-            bs_v.clear();
-            bs_abs_vor.clear();
-            bs_div.clear();
-            bs_T.clear();
-            bs_omega_over_p.clear();
-            bs_sigdot_half_tb.clear();
+            packed.clear();
         }
 
-        std::size_t memory_bytes() const noexcept {
-            return bs_u.capacity_bytes() + bs_v.capacity_bytes() + bs_abs_vor.capacity_bytes() +
-                   bs_div.capacity_bytes() + bs_T.capacity_bytes() +
-                   bs_omega_over_p.capacity_bytes() + bs_sigdot_half_tb.capacity_bytes();
-        }
+        std::size_t memory_bytes() const noexcept { return packed.capacity_bytes(); }
     };
     PaddedBasicStateCache bs_cache_;
 

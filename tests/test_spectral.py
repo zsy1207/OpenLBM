@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from _native_helpers import run_inline_cpp_harness
 from openlbm import DryLBM
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -417,22 +418,7 @@ def test_spectral_bad_alloc_fault_recovery_and_cross_team_isolation(tmp_path) ->
     """Subprocess regression: bad_alloc in scratch allocation never calls std::terminate,
     recovers cleanly on retry, and concurrent teams sharing a const SpectralTransform
     never alias scratch buffers."""
-    import os
-    import sys
-
-    if sys.platform == "win32":
-        pytest.skip("C++ operator new fault-injection harness runs on POSIX CI")
-
-    cxx = os.environ.get("CXX", "g++")
-    if shutil.which(cxx) is None:
-        pytest.skip(f"C++ compiler '{cxx}' not available on PATH")
-
-    repo_root = REPO_ROOT
-    cpp_src = tmp_path / "spectral_fault_recovery.cpp"
-    exe_path = tmp_path / "spectral_fault_recovery"
-
-    cpp_src.write_text(
-        r"""
+    cpp_code = r"""
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -764,40 +750,32 @@ int main() {
 
     return 0;
 }
-""",
-        encoding="utf-8",
-    )
+"""
 
-    compile_cmd = [
-        cxx,
-        "-std=c++20",
-        "-O2",
-        "-fopenmp",
-        "-pthread",
-        "-DOPENLBM_STATIC",
-        f"-I{repo_root / 'cpp' / 'include'}",
-        str(cpp_src),
-        str(repo_root / "cpp" / "src" / "cpu_dispatch.cpp"),
-        str(repo_root / "cpp" / "src" / "grid.cpp"),
-        str(repo_root / "cpp" / "src" / "spectral.cpp"),
-        str(repo_root / "cpp" / "src" / "spectral_kernels.cpp"),
-        str(repo_root / "cpp" / "src" / "operator.cpp"),
-        str(repo_root / "cpp" / "src" / "operator_kernels.cpp"),
-        str(repo_root / "cpp" / "src" / "zonal_preconditioner.cpp"),
-        str(repo_root / "cpp" / "src" / "zonal_preconditioner_kernels.cpp"),
-        "-o",
-        str(exe_path),
-    ]
-    comp = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
-    assert comp.returncode == 0, f"Compile failed:\n{comp.stderr}"
-
-    env = os.environ.copy()
-    env["OMP_NUM_THREADS"] = "2"
-    run = subprocess.run([str(exe_path)], env=env, capture_output=True, text=True, check=False)
-    assert run.returncode == 0, (
-        f"Subprocess failed with exit code {run.returncode} "
-        f"(77 indicates std::terminate from uncaught OpenMP exception):\n"
-        f"stdout: {run.stdout}\nstderr: {run.stderr}"
+    run_inline_cpp_harness(
+        "spectral_fault_recovery",
+        cpp_code,
+        tmp_path,
+        platform="posix",
+        platform_skip_reason="C++ operator new fault-injection harness runs on POSIX CI",
+        extra_sources=(
+            REPO_ROOT / "cpp" / "src" / "cpu_dispatch.cpp",
+            REPO_ROOT / "cpp" / "src" / "grid.cpp",
+            REPO_ROOT / "cpp" / "src" / "spectral.cpp",
+            REPO_ROOT / "cpp" / "src" / "spectral_kernels.cpp",
+            REPO_ROOT / "cpp" / "src" / "operator.cpp",
+            REPO_ROOT / "cpp" / "src" / "operator_kernels.cpp",
+            REPO_ROOT / "cpp" / "src" / "zonal_preconditioner.cpp",
+            REPO_ROOT / "cpp" / "src" / "zonal_preconditioner_kernels.cpp",
+        ),
+        extra_compile_flags=("-O2", "-fopenmp", "-pthread", "-DOPENLBM_STATIC"),
+        warnings_as_errors=False,
+        link_openlbm=False,
+        env_overrides={"OMP_NUM_THREADS": "2"},
+        timeout=60,
+        failure_context=(
+            "Subprocess failed (77 indicates std::terminate from uncaught OpenMP exception)"
+        ),
     )
 
 

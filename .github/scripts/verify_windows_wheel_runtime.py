@@ -76,7 +76,7 @@ def expected_c_exports():
     names = re.findall(
         r"\bOPENLBM_C_API\s+[^;()]+?\b(openlbm_[a-z0-9_]+)\s*\(", header.read_text(encoding="utf-8")
     )
-    require(len(names) == 60 and len(set(names)) == 60, "review public C ABI inventory changes")
+    require(len(names) == 61 and len(set(names)) == 61, "review public C ABI inventory changes")
     return sorted(names)
 
 

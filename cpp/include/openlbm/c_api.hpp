@@ -375,7 +375,8 @@ OPENLBM_C_API void openlbm_destroy(OpenLBMHandle* handle);
  *   (openlbm_destroy(NULL), openlbm_free_prepared_basic_state(NULL)),
  *   openlbm_default_config(), pure process-wide metadata queries
  *   (openlbm_version(), openlbm_supports_solver_type(),
- *   openlbm_integrate_skips_null_info(), openlbm_avx2_analysis_panels_enabled()),
+ *   openlbm_integrate_skips_null_info(), openlbm_avx2_analysis_panels_enabled(),
+ *   openlbm_avx2_analysis_packed_enabled()),
  *   and API calls on non-NULL handles (which use that handle's own error slot).
  */
 OPENLBM_C_API const char* openlbm_last_error(const OpenLBMHandle* handle);
@@ -389,6 +390,13 @@ OPENLBM_C_API const char* openlbm_version(void);
  * on AVX2+FMA hardware), or 0 when the established default numerical path is active.
  */
 OPENLBM_C_API int openlbm_avx2_analysis_panels_enabled(void);
+
+/**
+ * Return 1 if the opted-in AVX2+FMA exact-order packed forward Legendre
+ * analysis path is active in this process (e.g. OPENLBM_SIMD=avx2-fma-packed
+ * on AVX2+FMA hardware), or 0 otherwise.
+ */
+OPENLBM_C_API int openlbm_avx2_analysis_packed_enabled(void);
 
 /** Return approximate heap memory footprint of the handle in bytes. */
 OPENLBM_C_API size_t openlbm_memory_bytes(const OpenLBMHandle* handle);

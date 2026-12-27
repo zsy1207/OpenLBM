@@ -63,10 +63,28 @@ typedef struct LargerConfigV2 {
 static double max_abs_diff(const double* a, const double* b, size_t n) {
     double max_d = 0.0;
     for (size_t i = 0; i < n; ++i) {
+        if (!isfinite(a[i]) || !isfinite(b[i])) return INFINITY;
         const double d = fabs(a[i] - b[i]);
+        if (!isfinite(d)) return INFINITY;
         if (d > max_d) max_d = d;
     }
     return max_d;
+}
+
+static int within_abs_tol(const double* a, const double* b, size_t n, double tol) {
+    if (!isfinite(tol) || tol < 0.0) return 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!isfinite(a[i]) || !isfinite(b[i])) return 0;
+        const double d = fabs(a[i] - b[i]);
+        if (!isfinite(d) || !(d <= tol)) return 0;
+    }
+    return 1;
+}
+
+static int scalar_within_abs_tol(double a, double b, double tol) {
+    if (!isfinite(a) || !isfinite(b) || !isfinite(tol) || tol < 0.0) return 0;
+    const double d = fabs(a - b);
+    return isfinite(d) && (d <= tol);
 }
 
 static int test_error_reporting(void) {
@@ -246,6 +264,7 @@ static int test_error_reporting(void) {
     (void)openlbm_supports_solver_type(OPENLBM_SOLVER_GMRES);
     (void)openlbm_integrate_skips_null_info();
     (void)openlbm_avx2_analysis_panels_enabled();
+    (void)openlbm_avx2_analysis_packed_enabled();
     CHECK(openlbm_get_state_size(h_valid) > 0, "valid handle state_size must be positive");
     CHECK(openlbm_get_config_v2(h_valid, NULL) == -1, "valid handle NULL out_cfg must fail");
     CHECK(strstr(openlbm_last_error(h_valid), "out_cfg") != NULL,
@@ -282,7 +301,9 @@ static int test_error_reporting(void) {
     double efold = 0.0;
     CHECK(openlbm_experimental_weak_ft_damping_profiles(2, NULL, r_vor, NULL, NULL, &efold) == 0,
           "valid weak_ft call must succeed");
-    CHECK(efold > 0.0 && r_vor[0] > 0.0, "valid weak_ft outputs must be populated");
+    CHECK(isfinite(efold) && efold > 0.0 && isfinite(r_vor[0]) && r_vor[0] > 0.0 &&
+              isfinite(r_vor[1]) && r_vor[1] > 0.0,
+          "valid weak_ft outputs must be finite and positive");
     CHECK(strcmp(openlbm_last_error(NULL), "null handle") == 0,
           "successful weak_ft call must clear g_create_error");
 
@@ -370,7 +391,8 @@ static int test_grid_restarts(void) {
     ref_info.struct_size = sizeof(ref_info);
     if (openlbm_integrate_spec_ex(h, NULL, f_spec, dt, nsteps_total, OPENLBM_SCHEME_SEMI_IMPLICIT,
                                   x_ref_spec, &ref_info) != 0 ||
-        ref_info.converged != 1 || ref_info.iterations != nsteps_total) {
+        ref_info.converged != 1 || ref_info.iterations != nsteps_total ||
+        !isfinite(ref_info.abs_residual)) {
         fprintf(stderr, "FAIL: continuous integrate_spec_ex failed\n");
         rc = 1;
         goto cleanup;
@@ -389,7 +411,8 @@ static int test_grid_restarts(void) {
     if (openlbm_integrate_grid_from_state_ex(h, NULL, NULL, NULL, NULL, 1, NULL, NULL, f_T, f_ps, 1,
                                              dt, nsteps_chunk1, OPENLBM_SCHEME_SEMI_IMPLICIT, NULL,
                                              NULL, c1_vor, c1_div, c1_T, c1_ps, &info1) != 0 ||
-        info1.converged != 1 || info1.iterations != nsteps_chunk1) {
+        info1.converged != 1 || info1.iterations != nsteps_chunk1 ||
+        !isfinite(info1.abs_residual)) {
         fprintf(stderr, "FAIL: chunk 1 integrate_grid_from_state_ex failed: %s\n",
                 openlbm_last_error(h));
         rc = 1;
@@ -402,7 +425,8 @@ static int test_grid_restarts(void) {
     if (openlbm_integrate_grid_from_state_ex(
             h, c1_vor, c1_div, c1_T, c1_ps, 1, NULL, NULL, f_T, f_ps, 1, dt, nsteps_chunk2,
             OPENLBM_SCHEME_SEMI_IMPLICIT, c2_u, c2_v, c2_vor, c2_div, c2_T, c2_ps, &info2) != 0 ||
-        info2.converged != 1 || info2.iterations != nsteps_chunk2) {
+        info2.converged != 1 || info2.iterations != nsteps_chunk2 ||
+        !isfinite(info2.abs_residual)) {
         fprintf(stderr, "FAIL: chunk 2 integrate_grid_from_state_ex failed: %s\n",
                 openlbm_last_error(h));
         rc = 1;
@@ -410,15 +434,18 @@ static int test_grid_restarts(void) {
     }
 
     const double tol = 1e-11;
-    if (max_abs_diff(c2_u, ref_u, n3d) > tol || max_abs_diff(c2_v, ref_v, n3d) > tol ||
-        max_abs_diff(c2_vor, ref_vor, n3d) > tol || max_abs_diff(c2_div, ref_div, n3d) > tol ||
-        max_abs_diff(c2_T, ref_T, n3d) > tol || max_abs_diff(c2_ps, ref_ps, n2d) > tol ||
-        fabs(info2.abs_residual - ref_info.abs_residual) > tol) {
+    if (!within_abs_tol(c2_u, ref_u, n3d, tol) || !within_abs_tol(c2_v, ref_v, n3d, tol) ||
+        !within_abs_tol(c2_vor, ref_vor, n3d, tol) || !within_abs_tol(c2_div, ref_div, n3d, tol) ||
+        !within_abs_tol(c2_T, ref_T, n3d, tol) || !within_abs_tol(c2_ps, ref_ps, n2d, tol) ||
+        !scalar_within_abs_tol(info2.abs_residual, ref_info.abs_residual, tol)) {
         fprintf(stderr,
-                "FAIL: two-chunk restart diverged from continuous run: du=%.3e dv=%.3e dT=%.3e "
-                "dps=%.3e\n",
+                "FAIL: two-chunk restart diverged or produced non-finite values: "
+                "du=%.3e dv=%.3e dvor=%.3e ddiv=%.3e dT=%.3e dps=%.3e "
+                "res2=%.3e res_ref=%.3e\n",
                 max_abs_diff(c2_u, ref_u, n3d), max_abs_diff(c2_v, ref_v, n3d),
-                max_abs_diff(c2_T, ref_T, n3d), max_abs_diff(c2_ps, ref_ps, n2d));
+                max_abs_diff(c2_vor, ref_vor, n3d), max_abs_diff(c2_div, ref_div, n3d),
+                max_abs_diff(c2_T, ref_T, n3d), max_abs_diff(c2_ps, ref_ps, n2d),
+                info2.abs_residual, ref_info.abs_residual);
         rc = 1;
         goto cleanup;
     }
@@ -432,9 +459,13 @@ static int test_grid_restarts(void) {
         rc = 1;
         goto cleanup;
     }
-    if (max_abs_diff(c1_vor, ref_vor, n3d) > tol || max_abs_diff(c1_div, ref_div, n3d) > tol ||
-        max_abs_diff(c1_T, ref_T, n3d) > tol || max_abs_diff(c1_ps, ref_ps, n2d) > tol) {
-        fprintf(stderr, "FAIL: in-place aliased restart mismatch\n");
+    if (!within_abs_tol(c1_vor, ref_vor, n3d, tol) || !within_abs_tol(c1_div, ref_div, n3d, tol) ||
+        !within_abs_tol(c1_T, ref_T, n3d, tol) || !within_abs_tol(c1_ps, ref_ps, n2d, tol)) {
+        fprintf(stderr,
+                "FAIL: in-place aliased restart mismatch or non-finite values: "
+                "dvor=%.3e ddiv=%.3e dT=%.3e dps=%.3e\n",
+                max_abs_diff(c1_vor, ref_vor, n3d), max_abs_diff(c1_div, ref_div, n3d),
+                max_abs_diff(c1_T, ref_T, n3d), max_abs_diff(c1_ps, ref_ps, n2d));
         rc = 1;
         goto cleanup;
     }

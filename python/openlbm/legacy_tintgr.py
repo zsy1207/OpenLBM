@@ -11,10 +11,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from numbers import Integral, Real
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from ._legacy_pinning import (
     _config as _config,
@@ -34,12 +36,27 @@ from .legacy_history import (
     _copy_f64,
     _readonly,
 )
-from .legacy_time import LegacyVerticalDiffusion, _grid_geometry
-from .model import MAX_TRUNCATION
+from .legacy_time import (
+    _UNSET,
+    LegacyVerticalDiffusion,
+    _grid_geometry,
+    _resolve_alias,
+    _UnsetType,
+)
+from .model import MAX_TRUNCATION, DryLBM
+
+__all__ = [
+    "LegacyDryCheckpoint",
+    "LegacyDryDay",
+    "LegacyTintgrDry",
+    "historical_dry_gravity_split",
+    "historical_dry_rates",
+]
 
 _DAY = 86400
 _VERSION = "experimental-dry-tintgr-1"
 _AVX2_ANALYSIS_PANELS_TAG = "numerical_path:avx2-fma-analysis-panels-1"
+_AVX2_ANALYSIS_PACKED_TAG = "numerical_path:avx2-fma-analysis-packed-1"
 
 
 def _avx2_analysis_panels_enabled(model):
@@ -58,6 +75,22 @@ def _avx2_analysis_panels_enabled(model):
     return False
 
 
+def _avx2_analysis_packed_enabled(model):
+    core_lib = getattr(model, "_core", None)
+    if core_lib is not None:
+        query = getattr(core_lib, "avx2_analysis_packed_enabled", None)
+        if callable(query):
+            return bool(query())
+    lib = getattr(model, "_lib", None)
+    if (
+        core_lib is not None
+        and lib is not None
+        and getattr(core_lib, "has_avx2_analysis_packed_enabled", False)
+    ):
+        return bool(lib.openlbm_avx2_analysis_packed_enabled())
+    return False
+
+
 def _degrees(truncation):
     return np.asarray(
         [
@@ -70,7 +103,11 @@ def _degrees(truncation):
     )
 
 
-def historical_dry_rates(truncation, order, efold_seconds):
+def historical_dry_rates(
+    truncation: int,
+    order: int,
+    efold_seconds: float,
+) -> tuple[np.ndarray, np.ndarray]:
     """Return scalar and native historical shifted momentum rates in s^-1.
 
     This independently mirrors the historical normalization, never applies
@@ -131,7 +168,14 @@ def _positive_log_ratio(left, right):
     return out
 
 
-def historical_dry_gravity_split(sigma, sigma_half, basic_temperature, *, r_gas, cp):
+def historical_dry_gravity_split(
+    sigma: ArrayLike,
+    sigma_half: ArrayLike,
+    basic_temperature: ArrayLike,
+    *,
+    r_gas: float,
+    cp: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Exner-coordinate dry H/M/g, layer thickness and seam-mean T profile.
 
     Compute independently in descending sigma, then restore the requested
@@ -210,6 +254,15 @@ class LegacyDryDay:
     ps_Pa: np.ndarray
     terminal_history: LegacyTimeHistory
 
+    @property
+    def ps(self) -> np.ndarray:
+        """Canonical alias for :attr:`ps_Pa` (surface pressure anomaly in Pa)."""
+        return self.ps_Pa
+
+    def to_grid_dict(self) -> dict[str, np.ndarray]:
+        """Return canonical grid fields ``{'u', 'v', 'T', 'ps'}`` for OpenLBM I/O."""
+        return {"u": self.u, "v": self.v, "T": self.T, "ps": self.ps_Pa}
+
 
 @dataclass(frozen=True, slots=True)
 class LegacyDryCheckpoint:
@@ -238,16 +291,18 @@ class LegacyTintgrDry:
 
     def __init__(
         self,
-        model,
+        model: DryLBM,
         *,
-        delta,
-        f_spec,
-        historic_ke,
-        vor_tau_days=None,
-        div_tau_days=None,
-        temperature_tau_days=None,
-        max_factor_bytes=64 * 1024**2,
-    ):
+        dt: int | _UnsetType = _UNSET,
+        delta: int | _UnsetType = _UNSET,
+        f_spec: ArrayLike,
+        historic_ke: bool,
+        vor_tau_days: float | ArrayLike | None = None,
+        div_tau_days: float | ArrayLike | None = None,
+        temperature_tau_days: float | ArrayLike | None = None,
+        max_factor_bytes: int = 64 * 1024**2,
+    ) -> None:
+        dt_val = _resolve_alias(dt, delta, canonical_name="dt", alias_name="delta")
         if not isinstance(historic_ke, bool):
             raise TypeError("historic_ke must be explicitly true or false")
         pinned = pin_legacy_dry_model(
@@ -262,6 +317,7 @@ class LegacyTintgrDry:
         self._projection = pinned.projection
         self._version = pinned.version
         self._avx2_analysis_panels = _avx2_analysis_panels_enabled(model)
+        self._avx2_analysis_packed = _avx2_analysis_packed_enabled(model)
         self._geometry = pinned.geometry
         self._dimensions = pinned.dimensions
         self._KE = historic_ke
@@ -295,7 +351,7 @@ class LegacyTintgrDry:
         self._tbar = _readonly(tb.copy())
         scalar, historic = historical_dry_rates(
             model.truncation,
-            self._config["hdiff_order"],
+            int(self._config["hdiff_order"]),
             self._config["hdiff_efold_sec"],
         )
         self._lap = _readonly(
@@ -308,7 +364,7 @@ class LegacyTintgrDry:
         )
         self._time = LegacyTwoLevelTime.from_model(
             model,
-            delta=delta,
+            dt=dt_val,
             radius=self._config["radius"],
             hydro=H,
             temperature_divergence=M,
@@ -320,14 +376,14 @@ class LegacyTintgrDry:
             max_factor_bytes=max_factor_bytes,
         )
         self._stages = (
-            self._time.delta / 4,
-            self._time.delta / 2,
-            float(self._time.delta),
+            self._time.dt / 4,
+            self._time.dt / 2,
+            float(self._time.dt),
         )
         self._diff = tuple(
             LegacyVerticalDiffusion.from_model(
                 model,
-                delta=stage,
+                dt=stage,
                 vor_tau_days=vor_tau_days,
                 div_tau_days=div_tau_days,
                 temperature_tau_days=temperature_tau_days,
@@ -373,23 +429,29 @@ class LegacyTintgrDry:
                 _hash_array(digest, key, np.broadcast_to(val, (self._nlev,)))
         if self._avx2_analysis_panels:
             digest.update(_AVX2_ANALYSIS_PANELS_TAG.encode())
+        if self._avx2_analysis_packed:
+            digest.update(_AVX2_ANALYSIS_PACKED_TAG.encode())
         self._fingerprint = digest.hexdigest()
         self._require_fixed()
 
     @property
-    def configuration_sha256(self):
+    def configuration_sha256(self) -> str:
         return self._fingerprint
 
     @property
-    def reference_temperature(self):
+    def reference_temperature(self) -> np.ndarray:
         return self._tbar.copy()
 
     @property
-    def packed_forcing(self):
+    def packed_forcing(self) -> np.ndarray:
         return self._force.copy()
 
     @property
-    def delta(self):
+    def dt(self) -> int:
+        return self._time.dt
+
+    @property
+    def delta(self) -> int:
         return self._time.delta
 
     def _require_fixed(self):
@@ -398,36 +460,43 @@ class LegacyTintgrDry:
             message="model configuration or basic state changed during historical integration",
             extra_checks=(
                 lambda model: _avx2_analysis_panels_enabled(model) is self._avx2_analysis_panels,
+                lambda model: _avx2_analysis_packed_enabled(model) is self._avx2_analysis_packed,
             ),
         )
 
-    def start(self):
+    def start(self) -> LegacyTimeHistory:
         """Start only the verified zero-perturbation bootstrap."""
         self._require_fixed()
         return self._time.start()
 
-    def advance(self, state):
+    def advance(
+        self,
+        history: LegacyTimeHistory | _UnsetType = _UNSET,
+        *,
+        state: LegacyTimeHistory | _UnsetType = _UNSET,
+    ) -> LegacyTimeHistory:
+        hist = _resolve_alias(history, state, canonical_name="history", alias_name="state")
         self._require_fixed()
-        self._time._check_history(state)
+        self._time._check_history(hist)
         if any(
             a.flags.writeable
             for a in (
-                state.current_spec,
-                state.previous_spec,
-                state.current_pressure_anomaly_pa,
-                state.previous_pressure_anomaly_pa,
+                hist.current_spec,
+                hist.previous_spec,
+                hist.current_pressure_anomaly_pa,
+                hist.previous_pressure_anomaly_pa,
             )
         ):
             raise ValueError(
                 "use only readonly historical states returned by start, advance, or restore"
             )
         K, nm = self._nlev, self._nmodes
-        x = state.current_spec.reshape(3 * K + 1, nm)
+        x = hist.current_spec.reshape(3 * K + 1, nm)
         if np.any(x[: 2 * K, 0] != 0.0):
             raise ValueError("nonzero global-mean wind coefficients")
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             total = _copy_f64(
-                self._model.apply_operator(state.current_spec),
+                self._model.apply_operator(hist.current_spec),
                 "dry native tendency",
                 (x.size,),
             )
@@ -446,8 +515,8 @@ class LegacyTintgrDry:
                 del speed_squared
             if not np.isfinite(total).all() or np.any(tendency[: 2 * K, 0] != 0.0):
                 raise ValueError("invalid dry historical tendency")
-            next_state = self._time.advance(state, total)
-            mixed = self._diff[state.bootstrap_stages].apply(next_state.current_spec)
+            next_state = self._time.advance(hist, total)
+            mixed = self._diff[hist.bootstrap_stages].apply(next_state.current_spec)
             if not np.array_equal(mixed[-nm:], next_state.current_spec[-nm:]):
                 raise RuntimeError("vertical post-step unexpectedly modified log pressure")
             if np.any(mixed.reshape(x.shape)[: 2 * K, 0] != 0.0):
@@ -458,25 +527,26 @@ class LegacyTintgrDry:
             self._require_fixed()
             return replace(next_state, current_spec=_readonly(mixed))
 
-    def checkpoint(self, state):
+    def checkpoint(
+        self,
+        history: LegacyTimeHistory | _UnsetType = _UNSET,
+        *,
+        state: LegacyTimeHistory | _UnsetType = _UNSET,
+    ) -> LegacyDryCheckpoint:
+        hist = _resolve_alias(history, state, canonical_name="history", alias_name="state")
         self._require_fixed()
-        self._time._check_history(state)
+        self._time._check_history(hist)
         return LegacyDryCheckpoint(
             self._fingerprint,
-            *(
-                _readonly(a.copy())
-                for a in (
-                    state.current_spec,
-                    state.previous_spec,
-                    state.current_pressure_anomaly_pa,
-                    state.previous_pressure_anomaly_pa,
-                )
-            ),
-            state.bootstrap_stages,
-            state.nominal_step,
+            _readonly(hist.current_spec.copy()),
+            _readonly(hist.previous_spec.copy()),
+            _readonly(hist.current_pressure_anomaly_pa.copy()),
+            _readonly(hist.previous_pressure_anomaly_pa.copy()),
+            hist.bootstrap_stages,
+            hist.nominal_step,
         )
 
-    def restore(self, saved):
+    def restore(self, saved: LegacyDryCheckpoint) -> LegacyTimeHistory:
         """Validate and clone both levels for continuation on identical input."""
         self._require_fixed()
         if (
@@ -527,7 +597,12 @@ class LegacyTintgrDry:
             raise ValueError("checkpoint changed the initial zero state")
         return result
 
-    def days(self, *, total_days, history=None):
+    def days(
+        self,
+        *,
+        total_days: int,
+        history: LegacyTimeHistory | None = None,
+    ) -> Iterator[LegacyDryDay]:
         """Yield complete daily means, retaining full history at each boundary."""
         self._require_fixed()
         state = self.start() if history is None else history
