@@ -1582,3 +1582,213 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
         f_T[0, :, :] = 1e-5 * np.cos(np.deg2rad(model.lat))[:, None]
         with pytest.raises(NotImplementedError, match="gmres_lowmem"):
             model.solve_steady(forcing_T=f_T, tol=1e-8, max_iter=50, solver="gmres_lowmem")
+
+
+def test_grid_sizing_older_native_library_compatibility(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit grid_sizing='smooth' must fail clearly on older native libraries
+    (v0.1, 160-byte V2, and 168-byte V2) lacking openlbm_get_grid_sizing_mode,
+    while omitting grid_sizing (default) or passing 'legacy_pow2' preserves the
+    LEGACY_POW2 compatibility path.
+    """
+    import openlbm.model as model_mod
+    from openlbm import DryLBM, GridSizingMode, HdiffMomentumMode, VerticalScheme
+
+    real_core = core.get_lib()
+    real_lib = real_core.lib
+    assert real_core.has_grid_sizing_mode is True
+
+    # --- 1. Genuine 168-byte V2 native library (v0.2.0-era: has hdiff_mode, no grid_sizing) ---
+    pre_grid_sizing_size = core.OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE
+    assert pre_grid_sizing_size == 168
+
+    class _CallableSlot:
+        def __init__(self, fn) -> None:
+            self._fn = fn
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self._fn(*args)
+
+    class _Old168ByteV2Proxy:
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+            self.default_v2_sizes: list[int] = []
+            self.create_v2_sizes: list[int] = []
+            self._last_create_err: bytes = b""
+            self.openlbm_default_config_v2 = _CallableSlot(self._default_config_v2)
+            self.openlbm_create_v2 = _CallableSlot(self._create_v2)
+            self.openlbm_last_error = _CallableSlot(self._last_error)
+
+        def _default_config_v2(self, cfg_ref, struct_size: int, truncation: int, nlev: int) -> int:
+            self.default_v2_sizes.append(int(struct_size))
+            return int(
+                self._wrapped.openlbm_default_config_v2(cfg_ref, struct_size, truncation, nlev)
+            )
+
+        def _create_v2(self, cfg_ref):
+            cfg = cfg_ref._obj
+            self.create_v2_sizes.append(int(cfg.struct_size))
+            self._last_create_err = b""
+            if cfg.struct_size > pre_grid_sizing_size:
+                raw = bytes(cfg)
+                if any(b != 0 for b in raw[pre_grid_sizing_size : cfg.struct_size]):
+                    self._last_create_err = (
+                        b"unsupported non-zero trailing fields in OpenLBMConfigV2"
+                    )
+                    return None
+            forwarded = core.OpenLBMConfigV2()
+            ctypes.memmove(
+                ctypes.byref(forwarded),
+                ctypes.byref(cfg),
+                min(cfg.struct_size, pre_grid_sizing_size),
+            )
+            forwarded.struct_size = ctypes.sizeof(core.OpenLBMConfigV2)
+            forwarded.grid_sizing_mode = int(GridSizingMode.LEGACY_POW2)
+            return self._wrapped.openlbm_create_v2(ctypes.byref(forwarded))
+
+        def _last_error(self, handle):
+            if not handle and self._last_create_err:
+                return self._last_create_err
+            return self._wrapped.openlbm_last_error(handle)
+
+        def __getattr__(self, name: str) -> object:
+            if name == "openlbm_get_grid_sizing_mode":
+                raise AttributeError(f"function '{name}' not found")
+            return getattr(self._wrapped, name)
+
+    proxy_168 = _Old168ByteV2Proxy(real_lib)
+    core_168 = object.__new__(core.OpenLBMLib)
+    core_168.path = real_core.path
+    core_168.lib = proxy_168
+    core_168._bind()
+    assert core_168.has_config_v2 is True
+    assert core_168.has_hdiff_momentum_mode is True
+    assert core_168.has_grid_sizing_mode is False
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: core_168)
+
+    # Explicit smooth (str or enum) must reject clearly before calling native create
+    for smooth_arg in ("smooth", GridSizingMode.SMOOTH):
+        with pytest.raises(RuntimeError, match="openlbm_get_grid_sizing_mode"):
+            DryLBM(truncation=31, nlev=5, grid_sizing=smooth_arg)
+    assert proxy_168.create_v2_sizes == []
+
+    # Default omitted grid_sizing preserves the LEGACY_POW2 compatibility path (T31 -> 64x128)
+    with DryLBM(truncation=31, nlev=5) as m_default:
+        assert (m_default.nlat, m_default.nlon) == (64, 128)
+        assert m_default.grid_sizing_mode == GridSizingMode.LEGACY_POW2
+    assert proxy_168.default_v2_sizes[-1] == pre_grid_sizing_size
+    assert proxy_168.create_v2_sizes[-1] == pre_grid_sizing_size
+
+    # Explicit legacy_pow2 also succeeds cleanly
+    for legacy_arg in ("legacy_pow2", GridSizingMode.LEGACY_POW2):
+        with DryLBM(truncation=31, nlev=5, grid_sizing=legacy_arg) as m_legacy:
+            assert (m_legacy.nlat, m_legacy.nlon) == (64, 128)
+            assert m_legacy.grid_sizing_mode == GridSizingMode.LEGACY_POW2
+
+    # --- 2. 160-byte V2 native library (no hdiff_mode, no grid_sizing) ---
+    pre_hdiff_size = core.OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
+
+    class _Old160Proxy:
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+            self.create_v2_sizes: list[int] = []
+            self.openlbm_create_v2 = _CallableSlot(self._create_v2)
+
+        def _create_v2(self, cfg_ref):
+            cfg = cfg_ref._obj
+            self.create_v2_sizes.append(int(cfg.struct_size))
+            forwarded = core.OpenLBMConfigV2()
+            ctypes.memmove(
+                ctypes.byref(forwarded),
+                ctypes.byref(cfg),
+                min(cfg.struct_size, pre_hdiff_size),
+            )
+            forwarded.struct_size = ctypes.sizeof(core.OpenLBMConfigV2)
+            forwarded.hdiff_momentum_mode = int(HdiffMomentumMode.LEGACY)
+            forwarded.grid_sizing_mode = int(GridSizingMode.LEGACY_POW2)
+            return self._wrapped.openlbm_create_v2(ctypes.byref(forwarded))
+
+        def __getattr__(self, name: str) -> object:
+            if name in ("openlbm_get_hdiff_momentum_mode", "openlbm_get_grid_sizing_mode"):
+                raise AttributeError(f"function '{name}' not found")
+            return getattr(self._wrapped, name)
+
+    proxy_160 = _Old160Proxy(real_lib)
+    core_160 = object.__new__(core.OpenLBMLib)
+    core_160.path = real_core.path
+    core_160.lib = proxy_160
+    core_160._bind()
+    assert core_160.has_config_v2 is True
+    assert core_160.has_hdiff_momentum_mode is False
+    assert core_160.has_grid_sizing_mode is False
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: core_160)
+
+    with pytest.raises(RuntimeError, match="openlbm_get_grid_sizing_mode"):
+        DryLBM(
+            truncation=31,
+            nlev=5,
+            hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+            grid_sizing="smooth",
+        )
+    assert proxy_160.create_v2_sizes == []
+
+    with DryLBM(truncation=31, nlev=5, hdiff_momentum_mode=HdiffMomentumMode.LEGACY) as m_160:
+        assert (m_160.nlat, m_160.nlon) == (64, 128)
+        assert m_160.grid_sizing_mode == GridSizingMode.LEGACY_POW2
+    assert proxy_160.create_v2_sizes == [pre_hdiff_size]
+
+    # --- 3. v0.1 native library (no openlbm_create_v2, no grid_sizing) ---
+    class _OldV01Proxy:
+        def __init__(self, wrapped: ctypes.CDLL) -> None:
+            self._wrapped = wrapped
+            self.v01_create_calls = 0
+            self.openlbm_create = _CallableSlot(self._create)
+
+        def _create(self, cfg_ref):
+            self.v01_create_calls += 1
+            return self._wrapped.openlbm_create(cfg_ref)
+
+        def __getattr__(self, name: str) -> object:
+            if name in (
+                "openlbm_default_config_v2",
+                "openlbm_create_v2",
+                "openlbm_get_hdiff_momentum_mode",
+                "openlbm_get_grid_sizing_mode",
+            ):
+                raise AttributeError(f"function '{name}' not found")
+            return getattr(self._wrapped, name)
+
+    proxy_v01 = _OldV01Proxy(real_lib)
+    core_v01 = object.__new__(core.OpenLBMLib)
+    core_v01.path = real_core.path
+    core_v01.lib = proxy_v01
+    core_v01._bind()
+    assert core_v01.has_config_v2 is False
+    assert core_v01.has_grid_sizing_mode is False
+
+    monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: core_v01)
+
+    with pytest.raises(RuntimeError, match="openlbm_get_grid_sizing_mode"):
+        DryLBM(
+            truncation=31,
+            nlev=5,
+            vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+            hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+            grid_sizing=GridSizingMode.SMOOTH,
+        )
+    assert proxy_v01.v01_create_calls == 0
+
+    with DryLBM(
+        truncation=31,
+        nlev=5,
+        vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+    ) as m_v01:
+        assert (m_v01.nlat, m_v01.nlon) == (64, 128)
+        assert m_v01.grid_sizing_mode == GridSizingMode.LEGACY_POW2
+    assert proxy_v01.v01_create_calls == 1

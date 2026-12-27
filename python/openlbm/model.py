@@ -1195,9 +1195,33 @@ class DryLBM:
     nlev : int, default 20
         Number of vertical sigma levels.
     nlat : int, default 0
-        Number of Gaussian latitudes (0 = automatic).
+        Number of Gaussian latitudes, even and ``>= truncation + 1``
+        (0 = automatic, chosen according to ``grid_sizing``).
     nlon : int, default 0
-        Number of longitudes, power of 2 (0 = automatic).
+        Number of longitudes, 5-smooth (``2^a * 3^b * 5^c``), ``>= 4``, and
+        ``>= 2 * truncation + 2`` (0 = automatic, chosen according to
+        ``grid_sizing``). Older native libraries without mixed-radix FFT
+        support require a power-of-two ``nlon``.
+    grid_sizing : GridSizingMode or str, optional
+        Automatic default Gaussian grid sizing policy used when ``nlat=0`` or
+        ``nlon=0``:
+
+        - ``GridSizingMode.SMOOTH`` (``"smooth"``, default on current native
+          libraries): picks the smallest even 5-smooth ``nlon >= 3*T + 1``
+          (minimum 8) and smallest even ``nlat >= ceil((3*T + 1) / 2)``
+          (e.g. T31 ``48x96``, T63 ``96x192``, T106 ``160x320``,
+          T127 ``192x384``; T21 ``32x64``, T42 ``64x128``, and T85
+          ``128x256`` are unchanged).
+        - ``GridSizingMode.LEGACY_POW2`` (``"legacy_pow2"``): preserves the
+          v0.1/v0.2.0 power-of-two ``nlon`` and ``nlat = nlon // 2`` defaults
+          (e.g. T31 ``64x128``, T63 ``128x256``) for reproducing earlier
+          experiments or matching legacy checkpoints and forcing grids.
+
+        When omitted (``None``), older native libraries lacking
+        ``openlbm_get_grid_sizing_mode`` fall back to ``LEGACY_POW2``; an
+        explicit ``grid_sizing="smooth"`` / ``GridSizingMode.SMOOTH`` raises
+        ``RuntimeError`` on older native libraries rather than silently
+        falling back.
     sigma : np.ndarray, optional
         Custom 1D sigma levels in ``(0, 1)`` of length ``nlev``.
     sigma_half : np.ndarray, optional
@@ -1313,7 +1337,7 @@ class DryLBM:
         *,
         nlat: int = 0,
         nlon: int = 0,
-        grid_sizing: GridSizingMode | str = GridSizingMode.SMOOTH,
+        grid_sizing: GridSizingMode | str | None = None,
         sigma: np.ndarray | None = None,
         sigma_half: np.ndarray | None = None,
         vertical_scheme: VerticalScheme | int | str = VerticalScheme.SIMMONS_BURRIDGE,
@@ -1331,7 +1355,12 @@ class DryLBM:
         physical_constants: Mapping[str, Real] | None = None,
         lib_path: str | Path | None = None,
     ) -> None:
-        grid_sizing_enum = _parse_grid_sizing_mode(grid_sizing)
+        grid_sizing_explicit = grid_sizing is not None
+        grid_sizing_enum = (
+            _parse_grid_sizing_mode(grid_sizing)
+            if grid_sizing is not None
+            else GridSizingMode.SMOOTH
+        )
         truncation, nlev, nlat, nlon = _validate_dimensions(
             truncation, nlev, nlat, nlon, grid_sizing=grid_sizing_enum
         )
@@ -1375,6 +1404,19 @@ class DryLBM:
             _require_transient_only_native(self._core)
         has_hdiff_mode = self._core.has_hdiff_momentum_mode
         has_grid_sizing_mode = self._core.has_grid_sizing_mode
+        if not has_grid_sizing_mode:
+            if grid_sizing_explicit and grid_sizing_enum == GridSizingMode.SMOOTH:
+                raise RuntimeError(
+                    "The loaded native OpenLBM library does not export "
+                    "'openlbm_get_grid_sizing_mode' (required for "
+                    "grid_sizing='smooth'); rebuild or upgrade libopenlbm, "
+                    "or pass grid_sizing=GridSizingMode.LEGACY_POW2."
+                )
+            grid_sizing_enum = GridSizingMode.LEGACY_POW2
+            if not grid_sizing_explicit and (nlat == 0 or nlon == 0):
+                truncation, nlev, nlat, nlon = _validate_dimensions(
+                    truncation, nlev, nlat, nlon, grid_sizing=grid_sizing_enum
+                )
         cfg: OpenLBMConfig | OpenLBMConfigV2
         if not use_v2:
             if sigma_half is not None:

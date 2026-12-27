@@ -31,7 +31,7 @@ python3 -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2
 python -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2.0/openlbm-0.2.0-py3-none-win_amd64.whl
 ```
 
-> **Released `0.2.0` vs. `main`**: `pip install openlbm` installs `0.2.0`. Post-`0.2.0` features on `main` (`VerticalScheme.ARAKAWA_SUAREZ`, `hdiff_momentum_mode="historical_shifted"`, `transient_only`, NetCDF4/xarray persistence of damping/hyper-diffusion settings and custom six-constant `physical_constants`, and newer CLI flags) require a `main` source install.
+> **Released `0.2.0` vs. `main`**: `pip install openlbm` installs `0.2.0`. Post-`0.2.0` features on `main` (`GridSizingMode` and 5-smooth quadratic default grids, `VerticalScheme.ARAKAWA_SUAREZ`, `hdiff_momentum_mode="historical_shifted"`, `transient_only`, NetCDF4/xarray persistence of damping/hyper-diffusion settings and custom six-constant `physical_constants`, and newer CLI flags) require a `main` source install.
 
 For editable development from a local checkout (adding test, lint, and formatting tools):
 
@@ -104,6 +104,17 @@ steady preconditioner tables lazily. Pass the option explicitly again when reloa
 saved basic state using `from_netcdf`, `from_xarray`, or `from_grib`; it is not a
 persisted physical state or a total memory limit. Older native libraries raise
 `NotImplementedError`. See [Solver memory](docs/building-from-source.md#solver-memory).
+
+On `main` (post-`0.2.0`), `DryLBM` supports any 5-smooth longitude count
+(`nlon = 2^a * 3^b * 5^c >= 4` and `>= 2*T + 2`) via a mixed-radix 2/3/5 Stockham FFT
+and defaults to `grid_sizing=GridSizingMode.SMOOTH` (`"smooth"`), selecting the
+smallest even 5-smooth quadratic grid (e.g., T31 `48x96`, T63 `96x192`, T106
+`160x320`, T127 `192x384`; T21 `32x64`, T42 `64x128`, and T85 `128x256` are
+unchanged). To reproduce `v0.1`/`v0.2.0` power-of-two default grids (such as T31
+`64x128` or T63 `128x256`) or match existing checkpoints and forcing grids, pass
+`grid_sizing=GridSizingMode.LEGACY_POW2` (`"legacy_pow2"`) or explicit `nlat`/`nlon`;
+`DryLBM.from_netcdf()`, `from_xarray()`, and `from_grib()` reload saved files on
+their exact stored grid. See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#smooth-default-grids--mixed-radix-fft-post-020-main-development-branch).
 
 ## Command-Line Interface
 
