@@ -60,7 +60,9 @@ struct ZonalBuildScratchView {
     double* baroc;
     double* div_entry;
     double* work;
-    double* dense;
+    void* dense_pool;
+    double* (*acquire_dense)(void* pool, std::size_t min_elements) noexcept;
+    void (*release_dense)(void* pool, double* buf) noexcept;
     double* row_scale;
     double* col_scale;
     double* coef;
