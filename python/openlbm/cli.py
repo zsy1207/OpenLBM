@@ -11,39 +11,16 @@ import warnings
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import TracebackType
-from typing import Any
-
-import numpy as np
+from typing import TYPE_CHECKING, Any
 
 from . import __version__
-from .io import (
-    FIELD_META,
-    _contradicts_field,
-    _decode_str_attr,
-    _is_si_unit,
-    _is_time_dim,
-    _known_role,
-    _normalize_cf_time_for_write,
-    _resolve_selected_time_coord,
-    _validate_damping_profile_metadata,
-    _validate_io_field_axes,
-    convert_fields_to_si,
-    is_grib_path,
-    read_grib,
-    read_netcdf,
-    write_grib,
-    write_netcdf,
-)
-from .model import (
-    _INT32_MAX,
-    DryLBM,
-    _check_grib_nonroundtrippable_config,
-    _format_sim_time,
-    _resolve_selected_sigma,
-    _supports_transient_only_native,
-    _validate_vertical_coord_types,
-)
 
+if TYPE_CHECKING:
+    import numpy as np
+
+    from .model import DryLBM
+
+_INT32_MAX: int = (1 << 31) - 1
 _HEARTBEAT_INTERVAL_SEC = 0.5
 
 
@@ -166,11 +143,15 @@ def _c_int_range(min_value: int, max_value: int = _INT32_MAX) -> Callable[[str],
 
 
 def _read_any(path: Path):
+    from .io import is_grib_path, read_grib, read_netcdf
+
     return read_grib(path) if is_grib_path(path) else read_netcdf(path)
 
 
 def _has_leading_time_axis(name: str, arr: np.ndarray, data: Mapping[str, Any]) -> bool:
     """Return True if ``arr`` carries a leading time dimension in ``data``."""
+    from .io import _is_time_dim
+
     if arr.ndim not in (3, 4):
         return False
     var_dims = data.get("var_dims") or {}
@@ -194,6 +175,11 @@ def _select_sigma_fields(
     Model fields on other than sigma levels are an error. Other variables that do not fit
     the sigma levels of the model fields are left out with a warning.
     """
+    import numpy as np
+
+    from .io import _known_role
+    from .model import _resolve_selected_sigma, _validate_vertical_coord_types
+
     level_types = data.get("var_vertical_coord_types") or {}
     var_sigma = data.get("var_sigma") or {}
 
@@ -284,6 +270,14 @@ def _select_sigma_fields(
 
 def _prepare_conversion(data: Mapping[str, Any], to_grib: bool) -> dict[str, Any]:
     """Convert known fields to SI units and reject data that does not fit the output."""
+    from .io import (
+        FIELD_META,
+        _contradicts_field,
+        _decode_str_attr,
+        _is_si_unit,
+        convert_fields_to_si,
+    )
+
     fields, var_attrs = convert_fields_to_si(data["fields"], data.get("var_attrs"))
     output = _select_sigma_fields(data, fields, var_attrs)
     fields = output["fields"]
@@ -318,6 +312,19 @@ def _write_any(
     time_index: int | None = None,
     dropped_attrs: list[str] | None = None,
 ) -> bool:
+    import numpy as np
+
+    from .io import (
+        _normalize_cf_time_for_write,
+        _resolve_selected_time_coord,
+        _validate_damping_profile_metadata,
+        _validate_io_field_axes,
+        is_grib_path,
+        write_grib,
+        write_netcdf,
+    )
+    from .model import _check_grib_nonroundtrippable_config
+
     _validate_io_field_axes(data, tuple(data["fields"]), allow_time_axis=True)
     damping_profiles = data.get("damping_profiles") or {}
     _validate_damping_profile_metadata(
@@ -460,6 +467,8 @@ def _write_model_output(
     *,
     time_origin: str | None = None,
 ) -> None:
+    from .io import is_grib_path
+
     if is_grib_path(path):
         if time_origin is not None:
             raise ValueError(
@@ -605,6 +614,9 @@ def _open_model(
     spectral_truncate: bool = False,
     transient_only: bool = False,
 ) -> DryLBM:
+    from .io import is_grib_path
+    from .model import DryLBM
+
     extra_kwargs: dict[str, Any] = {}
     if damping_preset is not None:
         extra_kwargs["damping_preset"] = damping_preset
@@ -655,8 +667,9 @@ def _open_model(
 
 
 def _run_command(args: argparse.Namespace) -> int:
-
     if args.cmd == "info":
+        from .model import DryLBM
+
         with DryLBM(truncation=args.truncation, nlev=args.nlev, num_threads=args.threads) as model:
             print(
                 f"OpenLBM v{model.version} | T{model.truncation}L{model.nlev} "
@@ -666,6 +679,8 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "convert":
+        from .io import is_grib_path
+
         to_grib = is_grib_path(args.output)
         data = _prepare_conversion(_read_any(args.input), to_grib)
         dropped_attrs = (
@@ -689,6 +704,11 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd in ("solve", "integrate"):
+        import numpy as np
+
+        from .io import is_grib_path
+        from .model import _format_sim_time, _supports_transient_only_native
+
         if args.cmd == "integrate" and args.forcing is None and args.initial_state is None:
             raise ValueError(
                 "openlbm integrate requires at least one of --forcing or --initial-state"
