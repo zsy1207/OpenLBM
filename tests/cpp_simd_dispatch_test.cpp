@@ -1190,6 +1190,24 @@ int main() {
             CHECK(cpuid_features_support_avx2_dispatch(f, false));
             CHECK(!cpuid_features_support_avx2_dispatch(f, true));
         }
+        // F16C dispatch requires kF16c (CPUID leaf 1 ECX bit 29) in BOTH GCC/Clang and MSVC modes.
+        {
+            using openlbm::detail::cpuid_features_support_f16c_dispatch;
+            CHECK(cpuid_features_support_f16c_dispatch(full_msvc, false));
+            CHECK(cpuid_features_support_f16c_dispatch(full_msvc, true));
+            auto no_f16c = full_msvc;
+            no_f16c.leaf1_ecx &= ~kF16c;
+            CHECK(!cpuid_features_support_f16c_dispatch(no_f16c, false));
+            CHECK(!cpuid_features_support_f16c_dispatch(no_f16c, true));
+            auto no_avx2 = full_msvc;
+            no_avx2.leaf7_ebx &= ~kAvx2;
+            CHECK(!cpuid_features_support_f16c_dispatch(no_avx2, false));
+            CHECK(!cpuid_features_support_f16c_dispatch(no_avx2, true));
+            auto bad_xcr0 = full_msvc;
+            bad_xcr0.xcr0 = 0x2ULL;
+            CHECK(!cpuid_features_support_f16c_dispatch(bad_xcr0, false));
+            CHECK(!cpuid_features_support_f16c_dispatch(bad_xcr0, true));
+        }
         for (const std::uint32_t bit : {kBmi1, kBmi2}) {
             auto f = full_msvc;
             f.leaf7_ebx &= ~bit;
@@ -1221,6 +1239,7 @@ int main() {
     CHECK(openlbm_avx2_analysis_packed_enabled() == (expected_initial_packed ? 1 : 0));
     openlbm::detail::set_force_baseline_for_testing(true);
     CHECK(!openlbm::detail::use_avx2_fma());
+    CHECK(!openlbm::detail::use_avx2_fma_f16c());
     CHECK(!openlbm::detail::use_avx2_fma_analysis_panels());
     CHECK(openlbm_avx2_analysis_panels_enabled() == 0);
     CHECK(!openlbm::detail::use_avx2_fma_analysis_packed());

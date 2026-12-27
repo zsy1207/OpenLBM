@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <vector>
@@ -332,7 +333,10 @@ void verify_sigma_order_invariance(int T, int nlat, int nlon, int nlev,
     }
     std::memcpy(z_rev_unflipped.pi(), z_rev.pi(), nm * sizeof(double));
     const double rel_z = max_rel_diff(z_std.data, z_rev_unflipped.data);
-    CHECK(rel_z < 1e-5); // single-precision zonal preconditioner tables
+    const char* schur_prec = std::getenv("OPENLBM_SCHUR_PRECISION");
+    const bool fp32_schur = schur_prec != nullptr && std::strcmp(schur_prec, "fp32") == 0;
+    const double z_tol = fp32_schur ? 1e-5 : 1e-2;
+    CHECK(rel_z < z_tol); // FP32 (1e-5) or scaled-FP16 (1e-2) zonal preconditioner tables
 }
 
 void verify_reverse_sigma_tail_bitwise(openlbm::VerticalScheme scheme) {

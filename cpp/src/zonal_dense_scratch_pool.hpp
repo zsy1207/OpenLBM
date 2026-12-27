@@ -261,6 +261,92 @@ struct DenseScratchPool {
     }
 };
 
+inline int lu_float_slot_n(int s, int n_schur) noexcept {
+    if (s < 3 || n_schur < 8) {
+        return std::max(1, n_schur - s);
+    }
+    const int capped = std::max(1, (n_schur * 3) / 4);
+    return std::min(capped, std::max(1, n_schur - s));
+}
+
+// Bounded pool of transient FP32 dense LU scratch buffers used only during FP16 Schur packing
+// so the FP64 DenseScratchPool slot can be released before split_lu_factor without adding
+// per-thread FP32 matrices.
+struct LuFloatScratchPool {
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<UninitBuffer<float>> slots;
+    std::vector<std::uint8_t> in_use;
+
+    void allocate(int n_slots, int B, int n_schur) {
+        slots.clear();
+        in_use.clear();
+        if (n_slots <= 0 || n_schur <= 0) return;
+        slots.resize(static_cast<std::size_t>(n_slots));
+        in_use.assign(static_cast<std::size_t>(n_slots), 0);
+        for (int s = 0; s < n_slots; ++s) {
+            const int dim = B * lu_float_slot_n(s, n_schur);
+            slots[static_cast<std::size_t>(s)].allocate(split_size(dim, dim));
+        }
+    }
+
+    float* acquire(std::size_t min_elements) noexcept {
+        std::unique_lock<std::mutex> lock(mutex);
+        std::size_t chosen = slots.size();
+        cv.wait(lock, [&]() noexcept {
+            for (std::size_t s = slots.size(); s > 0; --s) {
+                const std::size_t idx = s - 1;
+                if (!in_use[idx] && slots[idx].size() >= min_elements) {
+                    chosen = idx;
+                    return true;
+                }
+            }
+            return false;
+        });
+        in_use[chosen] = 1;
+        return slots[chosen].data();
+    }
+
+    void release(float* buf) noexcept {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (std::size_t s = 0; s < slots.size(); ++s) {
+                if (slots[s].data() == buf) {
+                    in_use[s] = 0;
+                    break;
+                }
+            }
+        }
+        cv.notify_all();
+    }
+
+    static float* acquire_hook(void* pool, std::size_t min_elements) noexcept {
+        return static_cast<LuFloatScratchPool*>(pool)->acquire(min_elements);
+    }
+
+    static void release_hook(void* pool, float* buf) noexcept {
+        static_cast<LuFloatScratchPool*>(pool)->release(buf);
+    }
+};
+
+inline constexpr int kMaxLuFloatPoolSlots = 4;
+
+inline int choose_lu_float_pool_slots(int nthreads, int B, int n_schur) noexcept {
+    if (n_schur <= 0 || nthreads <= 0) return 0;
+    const int max_slots = std::min({nthreads, kMaxLuFloatPoolSlots, n_schur});
+    const std::size_t budget = kMaxBuildScratchBytes / 2;
+    std::size_t used = 0;
+    int slots = 0;
+    for (int s = 0; s < max_slots; ++s) {
+        const int dim = B * lu_float_slot_n(s, n_schur);
+        const std::size_t need = split_size(dim, dim) * sizeof(float);
+        if (slots > 0 && used + need > budget) break;
+        used += need;
+        ++slots;
+    }
+    return slots;
+}
+
 } // namespace openlbm::detail
 
 #endif // OPENLBM_ZONAL_DENSE_SCRATCH_POOL_HPP

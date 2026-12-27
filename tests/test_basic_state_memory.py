@@ -652,3 +652,40 @@ def test_default_checked_setter_matches_unchecked_footprint_and_preserves_early_
         assert m_checked.memory_bytes == m_unchecked.memory_bytes
         np.testing.assert_array_equal(m_checked.get_basic_state()["u"], u_unresolved)
         np.testing.assert_array_equal(m_checked.apply_operator(x), m_unchecked.apply_operator(x))
+
+
+def test_schur_fp16_memory_reduction_and_fp32_env_toggle(monkeypatch) -> None:
+    """Verify scaled-FP16 Schur storage reduces T42L20 schur_lu by >= 45% and respects fp32 toggle."""
+    x_template = None
+    mem_by_prec: dict[str, int] = {}
+    cold_by_prec: dict[str, int] = {}
+
+    for prec in ("fp32", "fp16"):
+        if prec == "fp32":
+            monkeypatch.setenv("OPENLBM_SCHUR_PRECISION", "fp32")
+        else:
+            monkeypatch.delenv("OPENLBM_SCHUR_PRECISION", raising=False)
+        with DryLBM(truncation=42, nlev=20, num_threads=2) as m:
+            bs = make_3d_basic_state(m.lat, m.lon, m.sigma)
+            m.set_basic_state(spectral_truncate=True, **bs)
+            if x_template is None:
+                x_template = np.zeros(m.state_size, dtype=np.float64)
+                x_template[1] = 1e-6
+            _ = m.apply_operator(x_template)
+            cold_by_prec[prec] = m.memory_bytes
+            _ = m.solve_steady_spec(x_template, max_iter=1)
+            mem_by_prec[prec] = m.memory_bytes
+
+    # Non-preconditioner handle memory must be identical across FP32 and FP16 modes.
+    assert cold_by_prec["fp16"] == cold_by_prec["fp32"]
+
+    # Preconditioner delta drops from ~97.8 MiB (FP32) to ~56.9 MiB (FP16), saving ~40.9 MiB
+    # (> 45% of the ~86.6 MiB schur_lu table at T42L20 full cutoff).
+    fp32_precond = mem_by_prec["fp32"] - cold_by_prec["fp32"]
+    fp16_precond = mem_by_prec["fp16"] - cold_by_prec["fp16"]
+    saved_bytes = fp32_precond - fp16_precond
+    assert saved_bytes >= 39.0 * _MIB, (
+        f"Expected >= 39.0 MiB Schur FP16 savings at T42L20, got {saved_bytes / _MIB:.2f} MiB "
+        f"(fp32_precond={fp32_precond / _MIB:.2f} MiB, fp16_precond={fp16_precond / _MIB:.2f} MiB)"
+    )
+

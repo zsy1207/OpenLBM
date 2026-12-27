@@ -456,7 +456,20 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
     for (std::size_t i = 0; i < usz(dim); ++i) {
         sc.row_scale[i] = (sc.row_scale[i] > 0.0) ? 1.0 / sc.row_scale[i] : 1.0;
     }
-    float* lu = ctx.schur_lu + ctx.schur_offset[usz(m)];
+    struct ScopedLuFloatBuffer {
+        const detail::ZonalBuildScratchView& sc;
+        float* ptr = nullptr;
+        void release() noexcept {
+            if (ptr != nullptr) {
+                sc.release_lu_float(sc.lu_float_pool, ptr);
+                ptr = nullptr;
+            }
+        }
+        ~ScopedLuFloatBuffer() { release(); }
+    };
+    ScopedLuFloatBuffer lu_guard{
+        sc, ctx.use_fp16_schur ? sc.acquire_lu_float(sc.lu_float_pool, dense_elems) : nullptr};
+    float* lu = ctx.use_fp16_schur ? lu_guard.ptr : (ctx.schur_lu + ctx.schur_offset[usz(m)]);
     for (std::size_t j = 0; j < usz(dim); ++j) {
         const double* re = dense + 2 * j * lds;
         const double* im = re + lds;
@@ -485,6 +498,13 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
         ctx.schur_col[scale_off + i] = static_cast<float>(sc.col_scale[i]);
     }
     split_lu_factor(dim, lu, lds, ctx.schur_perm + scale_off);
+    if (ctx.use_fp16_schur) {
+        float* scale_l = ctx.schur_panel_scale + 2 * scale_off;
+        float* scale_u = scale_l + usz(dim);
+        split_lu_pack_fp16(dim, lu, lds, ctx.schur_lu_fp16 + ctx.schur_offset[usz(m)],
+                           ctx.schur_diag + ctx.schur_diag_offset[usz(m)], scale_l, scale_u);
+        lu_guard.release();
+    }
 }
 
 void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ctx, const double* r,
@@ -640,8 +660,17 @@ void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ct
                     part[v * Ns + i] = row[v * Ns + i] * src[i];
             }
         }
-        split_lu_solve(dim, ctx.schur_lu + ctx.schur_offset[usz(m)], lds,
-                       ctx.schur_perm + ctx.scale_offset[usz(m)], x, x + lds, work, work + lds);
+        const std::size_t scale_off = ctx.scale_offset[usz(m)];
+        if (ctx.use_fp16_schur) {
+            const float* scale_l = ctx.schur_panel_scale + 2 * scale_off;
+            const float* scale_u = scale_l + usz(dim);
+            split_lu_solve_fp16(dim, ctx.schur_lu_fp16 + ctx.schur_offset[usz(m)],
+                                ctx.schur_diag + ctx.schur_diag_offset[usz(m)], scale_l, scale_u,
+                                lds, ctx.schur_perm + scale_off, x, x + lds, work, work + lds);
+        } else {
+            split_lu_solve(dim, ctx.schur_lu + ctx.schur_offset[usz(m)], lds,
+                           ctx.schur_perm + scale_off, x, x + lds, work, work + lds);
+        }
         for (int c = 0; c < 2; ++c) {
             const float* part = x + usz(c) * lds;
             for (int v = 0; v < B; ++v) {

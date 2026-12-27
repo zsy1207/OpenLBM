@@ -2,6 +2,7 @@
 #define OPENLBM_ZONAL_PRECONDITIONER_HPP
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -79,6 +80,13 @@ public:
     /** Heap memory of the tables for a given cutoff in 0..T. */
     static std::size_t table_bytes(const Grid& grid, int schur_cutoff) noexcept;
 
+    /** Heap memory of the tables for a given cutoff and explicit Schur precision mode. */
+    static std::size_t table_bytes(const Grid& grid, int schur_cutoff, bool use_fp16) noexcept;
+
+    /** Whether OPENLBM_SCHUR_PRECISION selects compact scaled FP16 Schur storage (default: true).
+     */
+    static bool use_fp16_schur_from_env() noexcept;
+
     /** Largest cutoff in 0..max_cutoff whose tables fit into max_bytes, -1 if none does. */
     static int cutoff_for_budget(const Grid& grid, int max_cutoff, std::size_t max_bytes) noexcept;
 
@@ -86,6 +94,8 @@ public:
     static std::size_t scratch_size_for(const Grid& grid, int schur_cutoff) noexcept;
 
     int schur_cutoff() const noexcept { return n_schur_; }
+
+    bool uses_fp16_schur() const noexcept { return use_fp16_schur_; }
 
     /** Number of floats of the scratch buffer passed to apply(). */
     std::size_t scratch_size() const noexcept;
@@ -116,9 +126,11 @@ private:
     struct LevelTables;
 
     ZonalPreconditioner(CutoffStageTag, const Grid& grid,
-                        std::shared_ptr<const LevelTables> level_tables, int schur_cutoff);
+                        std::shared_ptr<const LevelTables> level_tables, int schur_cutoff,
+                        bool use_fp16_schur);
 
     using UninitFloatBuffer = UninitBuffer<float>;
+    using UninitU16Buffer = UninitBuffer<std::uint16_t>;
 
     void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in) const;
     template <typename Visit>
@@ -127,29 +139,34 @@ private:
                                        std::vector<int>& tail_offset, std::vector<TailBlock>& tail,
                                        UninitFloatBuffer& cutoff_mat);
     static void init_build_scratch(std::vector<BuildScratch>& scratch, DenseScratchPool& dense_pool,
-                                   int K, int B, int T, int n_schur);
+                                   LuFloatScratchPool& lu_float_pool, int K, int B, int T,
+                                   int n_schur, bool use_fp16_schur);
     void run_build_loop(const BuildInput& in, SpectralTransform::TeamScratchLease& lease,
                         std::vector<BuildScratch>& scratch, DenseScratchPool& dense_pool,
-                        LevelTables* writable_levels) noexcept;
+                        LuFloatScratchPool& lu_float_pool, LevelTables* writable_levels) noexcept;
     void build_wavenumber(int m, const BuildInput& in, BuildScratch& sc,
-                          DenseScratchPool& dense_pool, LevelTables* writable_levels) noexcept;
+                          DenseScratchPool& dense_pool, LuFloatScratchPool& lu_float_pool,
+                          LevelTables* writable_levels) noexcept;
 
     const Grid& grid_;
     int K_ = 0;
     int B_ = 0; // K + 1
     int T_ = 0;
     int n_schur_ = 0;
+    bool use_fp16_schur_ = true;
 
     // Cutoff-independent couplings and per-(m, level) tables shared immutably across
     // cutoff-only budget switches.
     std::shared_ptr<const LevelTables> level_tables_;
 
-    // Equilibrated dense (div, pi) Schur complement per m and tail groups of chain (m, parity)
-    // packed contiguously into a single cutoff-dependent buffer (Schur LU at [0, schur_total),
-    // tail blocks at [schur_total, total)) so budget transitions allocate and release all cutoff
-    // matrices in one block without fragmenting the heap.
-    std::vector<std::size_t> schur_offset_; // per m, floats
-    std::vector<std::size_t> scale_offset_; // per m, elements
+    // Equilibrated dense (div, pi) Schur complement per m and tail groups of chain (m, parity).
+    // In FP32 mode, cutoff_mat_ holds [schur_lu (FP32) | tail_mat] and schur_fp16_ is empty.
+    // In FP16 mode, schur_fp16_ holds scaled FP16 off-diagonal L/U panels while cutoff_mat_ holds
+    // [schur_diag (FP32) | schur_panel_scales (FP32 L/U) | tail_mat].
+    std::vector<std::size_t> schur_offset_;      // per m: floats (FP32) or uint16_t (FP16)
+    std::vector<std::size_t> schur_diag_offset_; // per m: floats in cutoff_mat_ (FP16 mode only)
+    std::vector<std::size_t> scale_offset_;      // per m, elements
+    std::size_t schur_scale_base_ = 0;           // float offset in cutoff_mat_ for L/U panel scales
     std::vector<float> schur_row_, schur_col_;
     std::vector<int> schur_perm_;
 
@@ -157,6 +174,7 @@ private:
     std::vector<int> tail_offset_;
     std::vector<TailBlock> tail_;
     UninitFloatBuffer cutoff_mat_;
+    UninitU16Buffer schur_fp16_;
 };
 
 } // namespace openlbm::detail

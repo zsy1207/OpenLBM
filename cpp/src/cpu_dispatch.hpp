@@ -21,15 +21,30 @@ struct CpuIdFeatures {
 bool cpuid_features_support_avx2_dispatch(const CpuIdFeatures& features,
                                           bool require_msvc_arch_avx2_extensions) noexcept;
 
+// Evaluates whether a CPUID/XCR0 snapshot supports AVX2+FMA plus F16C (leaf 1
+// ECX bit 29) required by F16C-enabled AVX2 translation units.
+bool cpuid_features_support_f16c_dispatch(const CpuIdFeatures& features,
+                                          bool require_msvc_arch_avx2_extensions) noexcept;
+
 // Returns true when the current x86-64 CPU and OS support the full instruction
 // set required by the AVX2+FMA translation units (cached once on first call).
 // Always false on non-x86-64 targets or when dual-ISA dispatch is not compiled in.
 bool cpu_supports_avx2_fma() noexcept;
 
+// Returns true when the current x86-64 CPU and OS support AVX2+FMA and F16C
+// (cached once on first call). Always false on non-x86-64 targets or when
+// dual-ISA dispatch is not compiled in.
+bool cpu_supports_avx2_fma_f16c() noexcept;
+
 // Returns true when runtime dispatch should route hot kernels to the AVX2+FMA
 // translation units. Respects OPENLBM_SIMD ("sse2", "baseline", "off", "0")
 // and the internal testing override hook.
 bool use_avx2_fma() noexcept;
+
+// Returns true when runtime dispatch should route F16C-enabled kernels to the
+// AVX2+FMA+F16C translation units. Requires cpu_supports_avx2_fma_f16c() and
+// respects OPENLBM_SIMD ("sse2", "baseline", "off", "0") and testing overrides.
+bool use_avx2_fma_f16c() noexcept;
 
 // Returns true when the opted-in AVX2+FMA horizontal-reduction forward Legendre
 // analysis panels should be used. Requires use_avx2_fma() == true AND either
@@ -72,6 +87,9 @@ void set_avx2_fma_analysis_packed_for_testing(bool enable) noexcept;
 #define OPENLBM_DETAIL_DISPATCH_CALL(kernel_name, args)                                            \
     return ::openlbm::detail::use_avx2_fma() ? ::openlbm::kernels::avx2::kernel_name args          \
                                              : ::openlbm::kernels::baseline::kernel_name args
+#define OPENLBM_DETAIL_DISPATCH_F16C_CALL(kernel_name, args)                                       \
+    return ::openlbm::detail::use_avx2_fma_f16c() ? ::openlbm::kernels::avx2::kernel_name args     \
+                                                  : ::openlbm::kernels::baseline::kernel_name args
 #define OPENLBM_DETAIL_DISPATCH_PANEL_CALL(kernel_name, panel_kernel_name, packed_kernel_name,     \
                                            args)                                                   \
     if (::openlbm::detail::use_avx2_fma_analysis_panels()) {                                       \
@@ -84,6 +102,8 @@ void set_avx2_fma_analysis_packed_for_testing(bool enable) noexcept;
 #else
 #define OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(ret_type, kernel_name, params, qualifiers)
 #define OPENLBM_DETAIL_DISPATCH_CALL(kernel_name, args)                                            \
+    return ::openlbm::kernels::baseline::kernel_name args
+#define OPENLBM_DETAIL_DISPATCH_F16C_CALL(kernel_name, args)                                       \
     return ::openlbm::kernels::baseline::kernel_name args
 #define OPENLBM_DETAIL_DISPATCH_PANEL_CALL(kernel_name, panel_kernel_name, packed_kernel_name,     \
                                            args)                                                   \
@@ -123,6 +143,23 @@ void set_avx2_fma_analysis_packed_for_testing(bool enable) noexcept;
 
 #define OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(ret_type, dispatch_name, kernel_name, params, args)       \
     OPENLBM_DETAIL_DUAL_ISA_KERNEL(ret_type, dispatch_name, kernel_name, params, args, noexcept)
+
+#define OPENLBM_DETAIL_DUAL_ISA_F16C_KERNEL(ret_type, dispatch_name, kernel_name, params, args,    \
+                                            qualifiers)                                            \
+    OPENLBM_DETAIL_DECLARE_DUAL_ISA_KERNEL(ret_type, kernel_name, params, qualifiers)              \
+    namespace openlbm::detail {                                                                    \
+    inline ret_type dispatch_name params qualifiers {                                              \
+        OPENLBM_DETAIL_DISPATCH_F16C_CALL(kernel_name, args);                                      \
+    }                                                                                              \
+    }                                                                                              \
+    static_assert(true)
+
+#define OPENLBM_DUAL_ISA_F16C_KERNEL(ret_type, dispatch_name, kernel_name, params, args)           \
+    OPENLBM_DETAIL_DUAL_ISA_F16C_KERNEL(ret_type, dispatch_name, kernel_name, params, args, )
+
+#define OPENLBM_DUAL_ISA_F16C_KERNEL_NOEXCEPT(ret_type, dispatch_name, kernel_name, params, args)  \
+    OPENLBM_DETAIL_DUAL_ISA_F16C_KERNEL(ret_type, dispatch_name, kernel_name, params, args,        \
+                                        noexcept)
 
 // Declares a dual-ISA kernel plus opt-in AVX2+FMA analysis-panel and packed
 // variants in openlbm::kernels::avx2 (under OPENLBM_ENABLE_AVX2_DISPATCH) and

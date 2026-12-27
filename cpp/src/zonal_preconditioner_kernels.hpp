@@ -2,6 +2,7 @@
 #define OPENLBM_ZONAL_PRECONDITIONER_KERNELS_HPP
 
 #include <cstddef>
+#include <cstdint>
 
 #include "cpu_dispatch.hpp"
 #include "zonal_preconditioner.hpp"
@@ -15,6 +16,7 @@ struct ZonalBuildKernelContext {
     int B;
     int T;
     int n_schur;
+    bool use_fp16_schur;
 
     const double* omega_z;
     const double* beta_eff;
@@ -35,6 +37,7 @@ struct ZonalBuildKernelContext {
 
     const std::size_t* level_offset;
     const std::size_t* schur_offset;
+    const std::size_t* schur_diag_offset;
     const std::size_t* scale_offset;
     const int* tail_offset;
     const ZonalPreconditioner::TailBlock* tail;
@@ -43,6 +46,9 @@ struct ZonalBuildKernelContext {
     float* temp_inv;
     float* vor_to_temp;
     float* schur_lu;
+    std::uint16_t* schur_lu_fp16;
+    float* schur_diag;
+    float* schur_panel_scale;
     float* schur_row;
     float* schur_col;
     int* schur_perm;
@@ -63,6 +69,9 @@ struct ZonalBuildScratchView {
     void* dense_pool;
     double* (*acquire_dense)(void* pool, std::size_t min_elements) noexcept;
     void (*release_dense)(void* pool, double* buf) noexcept;
+    void* lu_float_pool;
+    float* (*acquire_lu_float)(void* pool, std::size_t min_elements) noexcept;
+    void (*release_lu_float)(void* pool, float* buf) noexcept;
     double* row_scale;
     double* col_scale;
     double* coef;
@@ -80,6 +89,7 @@ struct ZonalApplyKernelContext {
     int B;
     int T;
     int n_schur;
+    bool use_fp16_schur;
     int nmodes;
     int ridx;
     int cidx;
@@ -94,8 +104,12 @@ struct ZonalApplyKernelContext {
     const float* temp_inv;
     const float* vor_to_temp;
     const std::size_t* schur_offset;
+    const std::size_t* schur_diag_offset;
     const std::size_t* scale_offset;
     const float* schur_lu;
+    const std::uint16_t* schur_lu_fp16;
+    const float* schur_diag;
+    const float* schur_panel_scale;
     const float* schur_row;
     const float* schur_col;
     const int* schur_perm;
@@ -106,15 +120,15 @@ struct ZonalApplyKernelContext {
 
 } // namespace openlbm::detail
 
-OPENLBM_DUAL_ISA_KERNEL(void, dispatch_zonal_build_wavenumber,
-                        zonal_preconditioner_build_wavenumber,
-                        (int m, const detail::ZonalBuildKernelContext& ctx,
-                         const detail::ZonalBuildScratchView& sc),
-                        (m, ctx, sc));
+OPENLBM_DUAL_ISA_F16C_KERNEL(void, dispatch_zonal_build_wavenumber,
+                             zonal_preconditioner_build_wavenumber,
+                             (int m, const detail::ZonalBuildKernelContext& ctx,
+                              const detail::ZonalBuildScratchView& sc),
+                             (m, ctx, sc));
 
-OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_zonal_apply, zonal_preconditioner_apply,
-                                 (int m, const detail::ZonalApplyKernelContext& ctx,
-                                  const double* r, double* z, float* scratch),
-                                 (m, ctx, r, z, scratch));
+OPENLBM_DUAL_ISA_F16C_KERNEL_NOEXCEPT(void, dispatch_zonal_apply, zonal_preconditioner_apply,
+                                      (int m, const detail::ZonalApplyKernelContext& ctx,
+                                       const double* r, double* z, float* scratch),
+                                      (m, ctx, r, z, scratch));
 
 #endif // OPENLBM_ZONAL_PRECONDITIONER_KERNELS_HPP
