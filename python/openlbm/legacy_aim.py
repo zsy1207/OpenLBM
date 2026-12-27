@@ -18,13 +18,105 @@ from ._legacy_pinning import (
     verify_arakawa_suarez_matrices,
 )
 from ._legacy_pressure import pressure_physical_from_log
-from .legacy_history import _copy_f64, _ModeLU, _readonly
+from .legacy_history import _copy_f64, _readonly
 from .legacy_time import LegacyVerticalDiffusion
 from .legacy_tintgr import (
     _degrees,
     historical_dry_gravity_split,
     historical_dry_rates,
 )
+
+try:
+    from scipy.linalg.lapack import dgetrs as _scipy_dgetrs
+except ImportError:
+    _scipy_dgetrs = None
+
+
+def _factorize_lu(a):
+    if a.ndim != 2 or a.shape[0] != a.shape[1] or not np.isfinite(a).all():
+        raise ValueError("historical midpoint matrix must be finite and square")
+    lu = a.copy(order="C")
+    p = np.arange(len(lu), dtype=np.int64)
+    piv = np.empty(len(lu), dtype=np.int32)
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        for col in range(len(lu)):
+            row = col + int(np.argmax(np.abs(lu[col:, col])))
+            if lu[row, col] == 0.0:
+                raise ValueError("historical midpoint block is singular")
+            piv[col] = row
+            if row != col:
+                lu[[col, row]] = lu[[row, col]]
+                p[[col, row]] = p[[row, col]]
+            if col + 1 < len(lu):
+                lu[col + 1 :, col] /= lu[col, col]
+                lu[col + 1 :, col + 1 :] -= np.outer(lu[col + 1 :, col], lu[col, col + 1 :])
+    if not np.isfinite(lu).all():
+        raise ValueError("historical midpoint factor is not finite")
+    return lu, p, piv
+
+
+def _triangular_solve_inplace(lu, x):
+    n = len(x)
+    for row in range(1, n):
+        x[row] -= lu[row, :row] @ x[:row]
+    x[n - 1] /= lu[n - 1, n - 1]
+    for row in range(n - 2, -1, -1):
+        x[row] = (x[row] - lu[row, row + 1 :] @ x[row + 1 :]) / lu[row, row]
+
+
+class _AIMModeLU:
+    """Reusable AIM-specific small dense partial-pivoting factor."""
+
+    @staticmethod
+    def estimated_bytes(k: int) -> int:
+        """Retained factor and pivot/permutation bytes for the active backend."""
+        index_itemsize = 4 if _scipy_dgetrs is not None else 8
+        return k * k * 8 + k * index_itemsize
+
+    def __init__(self, a):
+        lu, p, piv = _factorize_lu(a)
+        if _scipy_dgetrs is not None:
+            # Fortran order avoids per-call transposition copies in LAPACK dgetrs.
+            self._lu = _readonly(np.asfortranarray(lu))
+            self._piv: np.ndarray | None = _readonly(piv)
+            self._permutation: np.ndarray | None = None
+        else:
+            self._lu = _readonly(lu)
+            self._piv = None
+            self._permutation = _readonly(p)
+
+    @property
+    def nbytes(self) -> int:
+        index_bytes = (
+            self._piv.nbytes
+            if self._piv is not None
+            else (self._permutation.nbytes if self._permutation is not None else 0)
+        )
+        return int(self._lu.nbytes + index_bytes)
+
+    def solve(self, rhs, *, check_finite: bool = True):
+        if _scipy_dgetrs is not None and self._piv is not None:
+            x, info = _scipy_dgetrs(self._lu, self._piv, rhs, overwrite_b=0)
+            if info != 0:
+                raise FloatingPointError(f"historical midpoint solve failed (info={info})")
+        else:
+            perm = self._permutation
+            if perm is None:
+                if self._piv is None:
+                    raise RuntimeError("missing pivot indices")
+                perm = np.arange(len(self._lu), dtype=np.int64)
+                for col, row in enumerate(self._piv):
+                    if row != col:
+                        perm[col], perm[row] = perm[row], perm[col]
+            x = np.array(rhs[perm], dtype=np.float64, order="C", copy=True)
+            if check_finite:
+                with np.errstate(over="raise", invalid="raise", divide="raise"):
+                    _triangular_solve_inplace(self._lu, x)
+            else:
+                _triangular_solve_inplace(self._lu, x)
+        if check_finite and not np.isfinite(x).all():
+            raise FloatingPointError("nonfinite historical midpoint solution")
+        return x
 
 
 class LegacyAIMDry:
@@ -200,7 +292,7 @@ class LegacyAIMDry:
             self._m0_mean_weights = _readonly(weights)
         else:
             self._m0_mean_weights = None
-        self._factor_bytes = len(self._groups) * _ModeLU.estimated_bytes(self._K)
+        self._factor_bytes = len(self._groups) * _AIMModeLU.estimated_bytes(self._K)
         if self._factor_bytes > max_factor_bytes:
             raise ValueError("historical AIM factors exceed requested memory budget")
         HM = H @ M
@@ -210,7 +302,7 @@ class LegacyAIMDry:
                 B = 1 + 2 * self._delta * self._rd[:, j]
                 C = 1 + 2 * self._delta * self._rt[:, j]
                 Q = np.diag(B * C) - self._delta**2 * lap * (HM + np.outer(C * g, ds))
-                factors.append(_ModeLU(Q))
+                factors.append(_AIMModeLU(Q))
         self._factors = tuple(factors)
         self._diffusion = LegacyVerticalDiffusion.from_model(
             model,

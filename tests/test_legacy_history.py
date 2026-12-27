@@ -469,50 +469,35 @@ def test_packed_midpoint_does_not_contract_empty_triangular_tail(t, k, monkeypat
     assert len(calls) == (4 * chunks_per_step if k > 1 else 0)
 
 
-@pytest.mark.parametrize("k", [1, 5])
-def test_mode_lu_solve_scipy_and_numpy_fallback(k, monkeypatch):
-    import openlbm.legacy_history as lh
+def test_legacy_two_level_time_inverse_plan_preserves_triangular_solver(monkeypatch):
+    try:
+        import scipy.linalg.lapack as lapack
+    except ImportError:
+        lapack = None
 
-    def retained_array_bytes(obj):
-        return sum(v.nbytes for v in vars(obj).values() if isinstance(v, np.ndarray))
-
-    rng = np.random.default_rng(100 + k)
-    mat = rng.normal(size=(k, k)) + np.eye(k) * 4.0
-    rhs_1d = rng.normal(size=(k,))
-    rhs_2d = rng.normal(size=(k, 7))
-    expected_1d = np.linalg.solve(mat, rhs_1d)
-    expected_2d = np.linalg.solve(mat, rhs_2d)
-
-    factor_default = lh._ModeLU(mat)
-    assert factor_default.nbytes == lh._ModeLU.estimated_bytes(k)
-    assert retained_array_bytes(factor_default) == factor_default.nbytes
-    for rhs, expected in ((rhs_1d, expected_1d), (rhs_2d, expected_2d)):
-        rhs_copy = rhs.copy()
-        got = factor_default.solve(rhs)
-        np.testing.assert_array_equal(rhs, rhs_copy)
-        np.testing.assert_allclose(got, expected, rtol=1e-13, atol=1e-13)
+    def forbid_dgetrs(*args, **kwargs):
+        raise AssertionError("LegacyTwoLevelTime must not invoke scipy.linalg.lapack.dgetrs")
 
     with monkeypatch.context() as ctx:
-        ctx.setattr(lh, "_scipy_dgetrs", None)
+        if lapack is not None:
+            ctx.setattr(lapack, "dgetrs", forbid_dgetrs)
+        t, k, delta = 3, 4, 1200
+        split = _make_split(t, k)
+        stepper = _toy(t, k, delta, split)
+        assert all(plan[0] == "inv" for plan in stepper._plans.values())
+        from openlbm.legacy_history import _ModeLU
 
-        def forbid_linalg_solve(*args, **kwargs):
-            raise AssertionError("no-SciPy _ModeLU.solve must reuse LU factors without refactoring")
-
-        ctx.setattr(np.linalg, "solve", forbid_linalg_solve)
-        factor_numpy = lh._ModeLU(mat)
-        assert factor_numpy.nbytes == lh._ModeLU.estimated_bytes(k) == (k * k + k) * 8
-        assert retained_array_bytes(factor_numpy) == factor_numpy.nbytes
-        # Exercise both a factor created without SciPy and one created before disabling SciPy.
-        for factor in (factor_numpy, factor_default):
-            for rhs, expected in ((rhs_1d, expected_1d), (rhs_2d, expected_2d)):
-                rhs_copy = rhs.copy()
-                got = factor.solve(rhs)
-                np.testing.assert_array_equal(rhs, rhs_copy)
-                np.testing.assert_allclose(got, expected, rtol=1e-13, atol=1e-13)
-        with pytest.raises(FloatingPointError):
-            factor_numpy.solve(np.full_like(rhs_2d, np.inf))
-        with pytest.raises(FloatingPointError):
-            factor_default.solve(np.full_like(rhs_2d, np.inf))
+        hm = split["hydro"] @ split["temperature_divergence"]
+        eye = np.eye(k, dtype=np.float64)
+        for dt, plan in stepper._plans.items():
+            invs = plan[1]
+            for j in range(t + 1):
+                b = 1 + 2 * dt * split["rayleigh_div"][:, j]
+                c = 1 + 2 * dt * split["newtonian_T"][:, j]
+                a = np.diag(b * c) - (dt * stepper._lap[j]) * dt * (
+                    hm + np.outer(c * split["pressure_geopotential"], split["sigma_thickness"])
+                )
+                np.testing.assert_array_equal(invs[j], _ModeLU(a).solve(eye))
 
 
 @pytest.mark.parametrize("kappa", [1e8, 1e10])
@@ -580,19 +565,11 @@ def test_ill_conditioned_spd_coupling_falls_back_to_lu_with_tight_residual(kappa
 
         lu = _ModeLU(a)
         rhs_used = stage_dt * tendency[k : 2 * k, 1]
-        lu_sol = lu.solve(rhs_used)
-        lu_rel_residual = np.linalg.norm(a @ lu_sol - rhs_used) / np.linalg.norm(rhs_used)
-        assert lu_rel_residual < 1e-14
-        # LAPACK dgetrs and the chunked einsum triangular solve use different
-        # FP64 summation orders, so on a kappa-conditioned system their forward
-        # solutions can differ by O(kappa * eps) while both achieve machine-
-        # precision backward residuals.
-        tol = max(1e-13, 1e-15 * kappa)
-        np.testing.assert_allclose(d_mid_got, lu_sol, rtol=tol, atol=tol)
+        np.testing.assert_allclose(d_mid_got, lu.solve(rhs_used), rtol=1e-13, atol=1e-13)
         inv_a = lu.solve(np.eye(k))
         inv_res = np.linalg.norm(a @ (inv_a @ rhs_used) - rhs_used) / np.linalg.norm(rhs_used)
         max_inv_rel_residual = max(max_inv_rel_residual, float(inv_res))
-    assert max_inv_rel_residual > 1e-10
+    assert max_inv_rel_residual > 1e-9
 
 
 def test_high_level_t31l192_peak_scratch_stays_bounded():

@@ -640,9 +640,57 @@ def test_continuous_same_order_mean_weights_and_zero_wind_ke_skip(monkeypatch, r
             )
 
 
+@pytest.mark.parametrize("k", [1, 5])
+def test_aim_mode_lu_solve_scipy_and_numpy_fallback(k, monkeypatch):
+    import openlbm.legacy_aim as la
+
+    def retained_array_bytes(obj):
+        return sum(v.nbytes for v in vars(obj).values() if isinstance(v, np.ndarray))
+
+    rng = np.random.default_rng(100 + k)
+    mat = rng.normal(size=(k, k)) + np.eye(k) * 4.0
+    rhs_1d = rng.normal(size=(k,))
+    rhs_2d = rng.normal(size=(k, 7))
+    expected_1d = np.linalg.solve(mat, rhs_1d)
+    expected_2d = np.linalg.solve(mat, rhs_2d)
+
+    factor_default = la._AIMModeLU(mat)
+    assert factor_default.nbytes == la._AIMModeLU.estimated_bytes(k)
+    assert retained_array_bytes(factor_default) == factor_default.nbytes
+    for rhs, expected in ((rhs_1d, expected_1d), (rhs_2d, expected_2d)):
+        rhs_copy = rhs.copy()
+        got = factor_default.solve(rhs)
+        np.testing.assert_array_equal(rhs, rhs_copy)
+        np.testing.assert_allclose(got, expected, rtol=1e-13, atol=1e-13)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(la, "_scipy_dgetrs", None)
+
+        def forbid_linalg_solve(*args, **kwargs):
+            raise AssertionError(
+                "no-SciPy _AIMModeLU.solve must reuse LU factors without refactoring"
+            )
+
+        ctx.setattr(np.linalg, "solve", forbid_linalg_solve)
+        factor_numpy = la._AIMModeLU(mat)
+        assert factor_numpy.nbytes == la._AIMModeLU.estimated_bytes(k) == (k * k + k) * 8
+        assert retained_array_bytes(factor_numpy) == factor_numpy.nbytes
+        # Exercise both a factor created without SciPy and one created before disabling SciPy.
+        for factor in (factor_numpy, factor_default):
+            for rhs, expected in ((rhs_1d, expected_1d), (rhs_2d, expected_2d)):
+                rhs_copy = rhs.copy()
+                got = factor.solve(rhs)
+                np.testing.assert_array_equal(rhs, rhs_copy)
+                np.testing.assert_allclose(got, expected, rtol=1e-13, atol=1e-13)
+        with pytest.raises(FloatingPointError):
+            factor_numpy.solve(np.full_like(rhs_2d, np.inf))
+        with pytest.raises(FloatingPointError):
+            factor_default.solve(np.full_like(rhs_2d, np.inf))
+
+
 @pytest.mark.parametrize("disable_scipy", [False, True])
 def test_aim_factor_budget_matches_retained_bytes_per_backend(monkeypatch, disable_scipy):
-    import openlbm.legacy_history as lh
+    import openlbm.legacy_aim as la
 
     def retained_factor_bytes(aim):
         return sum(
@@ -654,12 +702,12 @@ def test_aim_factor_budget_matches_retained_bytes_per_backend(monkeypatch, disab
 
     with monkeypatch.context() as ctx:
         if disable_scipy:
-            ctx.setattr(lh, "_scipy_dgetrs", None)
+            ctx.setattr(la, "_scipy_dgetrs", None)
         with _model() as model:
-            expected = (model.truncation + 1) * lh._ModeLU.estimated_bytes(model.nlev)
+            expected = (model.truncation + 1) * la._AIMModeLU.estimated_bytes(model.nlev)
             if disable_scipy:
                 assert expected == 384
-            elif lh._scipy_dgetrs is not None:
+            elif la._scipy_dgetrs is not None:
                 assert expected == 336
 
             with pytest.raises(ValueError, match="memory budget"):
