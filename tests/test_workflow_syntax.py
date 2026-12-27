@@ -676,6 +676,67 @@ def test_run_with_sccache_wrapper_behavior(tmp_path):
     assert missing_ver.returncode != 0
 
 
+def test_workflow_and_shell_lint_parity():
+    yaml = pytest.importorskip("yaml")
+    repo_root = Path(__file__).resolve().parents[1]
+
+    lint_doc = yaml.load(
+        (repo_root / ".github/workflows/lint.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    assert lint_doc["permissions"] == {"contents": "read"}
+    lint_steps = lint_doc["jobs"]["lint"]["steps"]
+
+    py_cpp_pip_step = next(
+        s for s in lint_steps if s.get("name") == "Install Ruff, clang-format, and mypy"
+    )
+    for pinned_pkg in ("ruff==0.17.6", "clang-format==18.1.8", "mypy==2.4.1"):
+        assert pinned_pkg in py_cpp_pip_step["run"]
+
+    actionlint_step = next(
+        s for s in lint_steps if s.get("name") == "Install actionlint and ShellCheck"
+    )
+    assert (
+        "python -m pip install --no-cache-dir --only-binary=:all: shellcheck-py==0.12.0.1"
+        in actionlint_step["run"]
+    )
+    assert actionlint_step["env"]["ACTIONLINT_VERSION"] == "1.7.12"
+    assert re.fullmatch(r"[0-9a-f]{64}", actionlint_step["env"]["ACTIONLINT_SHA256"])
+    assert "sha256sum -c -" in actionlint_step["run"]
+    assert 'echo "${install_dir}" >> "$GITHUB_PATH"' in actionlint_step["run"]
+
+    assert any(s.get("run") == "make lint-ci" for s in lint_steps)
+
+    makefile = (repo_root / "Makefile").read_text(encoding="utf-8")
+    lint_ci_recipe = _makefile_recipe(makefile, "lint-ci")
+    assert "git ls-files -z" in lint_ci_recipe
+    assert "$(ACTIONLINT)" in lint_ci_recipe
+    assert "$(SHELLCHECK)" in lint_ci_recipe
+
+    pre_commit_doc = yaml.safe_load(
+        (repo_root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    )
+    repos = {entry["repo"]: entry for entry in pre_commit_doc["repos"]}
+    for repo_url, hook_id in (
+        ("https://github.com/rhysd/actionlint", "actionlint"),
+        ("https://github.com/shellcheck-py/shellcheck-py", "shellcheck"),
+    ):
+        assert repo_url in repos
+        assert re.fullmatch(r"[0-9a-f]{40}", repos[repo_url]["rev"])
+        assert any(h["id"] == hook_id for h in repos[repo_url]["hooks"])
+
+    rpm_script = (repo_root / ".github/scripts/verify_libgomp_source_rpm.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "export GNUPGHOME=$(" not in rpm_script
+    assert "GNUPGHOME=$(mktemp -d)\nexport GNUPGHOME\n" in rpm_script
+
+    agents_md = (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+    assert "make lint-ci" in agents_md
+    assert "actionlint" in agents_md
+    assert "shellcheck" in agents_md
+
+
 MAX_WORKFLOW_JOB_TIMEOUT_MINUTES = 30
 
 
