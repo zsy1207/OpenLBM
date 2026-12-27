@@ -407,9 +407,17 @@ def test_readme_python_and_cli_snippets_run() -> None:
         )
 
 
-# Explicit allowlist for package metadata exported in openlbm.__all__
-# that does not require dedicated narrative docs.
-_UNDOCUMENTED_PUBLIC_EXPORTS_ALLOWLIST = frozenset({"__version__"})
+# Explicit allowlist for low-level ctypes/C ABI wrappers and package metadata
+# exported in openlbm.__all__ that do not require dedicated narrative docs.
+_UNDOCUMENTED_PUBLIC_EXPORTS_ALLOWLIST = frozenset(
+    {
+        "__version__",
+        "find_library",
+        "OpenLBMSolveInfo",
+        "OpenLBMSolveInfoEx",
+        "OpenLBMResidualDiagnostics",
+    }
+)
 
 # Explicit allowlist for low-level spectral transform / internal helper methods
 # on DryLBM that are not required to appear in top-level user guides.

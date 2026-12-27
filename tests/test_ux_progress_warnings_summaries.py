@@ -28,16 +28,27 @@ _DEPRECATED_CORE_SYMBOLS = (
 )
 
 
-def test_public_all_excludes_internal_ctypes_symbols_with_deprecation_shim() -> None:
+def test_public_all_preserves_deprecated_ctypes_symbols_with_deprecation_shim() -> None:
     import openlbm.core as core_mod
 
+    public_dir = dir(openlbm)
     for sym in _DEPRECATED_CORE_SYMBOLS:
-        assert sym not in openlbm.__all__, f"{sym} should not be in openlbm.__all__"
-        assert sym not in dir(openlbm), f"{sym} should not appear in dir(openlbm)"
+        assert sym in openlbm.__all__, f"{sym} should remain in openlbm.__all__ during deprecation"
+        assert sym in public_dir, f"{sym} should remain in dir(openlbm) during deprecation"
         direct = getattr(core_mod, sym)
         with pytest.warns(DeprecationWarning, match=f"{sym}.*openlbm\\.core"):
             shimmed = getattr(openlbm, sym)
         assert shimmed is direct
+
+    wildcard_ns: dict[str, Any] = {}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        exec("from openlbm import *", wildcard_ns)  # noqa: S102
+    dep_messages = [str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)]
+    for sym in _DEPRECATED_CORE_SYMBOLS:
+        assert sym in wildcard_ns
+        assert wildcard_ns[sym] is getattr(core_mod, sym)
+        assert any(sym in msg for msg in dep_messages)
 
     with pytest.raises(AttributeError, match="no attribute"):
         _ = openlbm._definitely_nonexistent_openlbm_attr
@@ -209,6 +220,156 @@ def test_integrate_progress_single_snapshot_and_trajectory(
 
         with pytest.raises(TypeError, match="progress must be a bool or callable"):
             model.integrate(forcing_T=Q, dt=600.0, nsteps=2, progress=123)  # type: ignore[arg-type]
+
+        # Combining #273 trajectory restart options with progress callback
+        restart_events: list[dict[str, Any]] = []
+        restarted = model.integrate(
+            forcing_T=Q,
+            initial_state=traj,
+            initial_time_index=-1,
+            dt=600.0,
+            nsteps=4,
+            progress=restart_events.append,
+        )
+        assert restarted["info"].nsteps == 4
+        assert restart_events[0]["event"] == "start"
+        assert restart_events[-1]["event"] == "done"
+
+        with pytest.raises(ValueError, match="initial_time_index"):
+            model.integrate(
+                forcing_T=Q,
+                initial_state=traj,
+                initial_time_index=99,
+                dt=600.0,
+                nsteps=4,
+                progress=True,
+            )
+
+
+def test_progress_callback_enforces_lifecycle_and_basic_state_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. solve_steady: closing model in 'start' callback aborts before native dispatch
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        called = False
+
+        def fail_if_called(*args: Any, **kwargs: Any) -> Any:
+            nonlocal called
+            called = True
+            raise AssertionError("native steady solve should not be called after close()")
+
+        monkeypatch.setattr(model, "_dispatch_steady_solve", fail_if_called)
+
+        def close_on_start(ev: dict[str, Any]) -> None:
+            if ev["event"] == "start":
+                model.close()
+
+        with pytest.raises(RuntimeError, match="closed by progress callback during solve_steady"):
+            model.solve_steady(forcing_T=Q, tol=1e-6, max_iter=10, progress=close_on_start)
+        assert not called
+
+    # 2. solve_steady: mutating basic state in 'start' callback aborts before native dispatch
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        called = False
+
+        def fail_if_called_bs(*args: Any, **kwargs: Any) -> Any:
+            nonlocal called
+            called = True
+            raise AssertionError("native steady solve should not be called after basic-state edit")
+
+        monkeypatch.setattr(model, "_dispatch_steady_solve", fail_if_called_bs)
+
+        def mutate_on_start(ev: dict[str, Any]) -> None:
+            if ev["event"] == "start":
+                model.set_basic_state_rest()
+
+        with pytest.raises(
+            RuntimeError, match="basic state was modified by progress callback during solve_steady"
+        ):
+            model.solve_steady(forcing_T=Q, tol=1e-6, max_iter=10, progress=mutate_on_start)
+        assert not called
+
+    # 3. integrate (single-snapshot): closing on 'start' aborts before native work
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+
+        def close_int_start(ev: dict[str, Any]) -> None:
+            if ev["event"] == "start":
+                model.close()
+
+        with pytest.raises(RuntimeError, match="closed by progress callback during integrate"):
+            model.integrate(forcing_T=Q, dt=600.0, nsteps=6, progress=close_int_start)
+
+    # 4. integrate (single-snapshot): closing on first 'step' aborts before next chunk
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        seen_steps: list[int] = []
+
+        def close_on_first_step(ev: dict[str, Any]) -> None:
+            if ev["event"] == "step":
+                seen_steps.append(ev["step"])
+                model.close()
+
+        with pytest.raises(RuntimeError, match="closed by progress callback during integrate"):
+            model.integrate(forcing_T=Q, dt=600.0, nsteps=10, progress=close_on_first_step)
+        assert len(seen_steps) == 1
+
+    # 5. integrate (single-snapshot): closing on final 'step' aborts before state_spec_to_grid
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+
+        def close_on_final_step(ev: dict[str, Any]) -> None:
+            if ev["event"] == "step" and ev["step"] == ev["nsteps"]:
+                model.close()
+
+        with pytest.raises(RuntimeError, match="closed by progress callback during integrate"):
+            model.integrate(forcing_T=Q, dt=600.0, nsteps=2, progress=close_on_final_step)
+
+    # 6. integrate (single-snapshot): mutating basic state on 'step' aborts cleanly
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+
+        def mutate_on_step(ev: dict[str, Any]) -> None:
+            if ev["event"] == "step":
+                model.set_basic_state_rest()
+
+        with pytest.raises(
+            RuntimeError, match="basic state was modified by progress callback during integrate"
+        ):
+            model.integrate(forcing_T=Q, dt=600.0, nsteps=10, progress=mutate_on_step)
+
+    # 7. integrate (trajectory): closing on 'start' aborts before initial snapshot / native work
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+
+        def close_traj_start(ev: dict[str, Any]) -> None:
+            if ev["event"] == "start":
+                model.close()
+
+        with pytest.raises(RuntimeError, match="closed by progress callback during integrate"):
+            model.integrate(
+                forcing_T=Q, dt=600.0, nsteps=6, output_interval=2, progress=close_traj_start
+            )
+
+    # 8. integrate (trajectory): mutating basic state on first 'step' aborts before next chunk
+    with DryLBM(truncation=4, nlev=2) as model:
+        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
+        traj_steps: list[int] = []
+
+        def mutate_traj_step(ev: dict[str, Any]) -> None:
+            if ev["event"] == "step":
+                traj_steps.append(ev["step"])
+                model.set_basic_state_rest()
+
+        with pytest.raises(
+            RuntimeError, match="basic state was modified by progress callback during integrate"
+        ):
+            model.integrate(
+                forcing_T=Q, dt=600.0, nsteps=6, output_interval=2, progress=mutate_traj_step
+            )
+        assert traj_steps == [2]
 
 
 def test_cli_integrate_progress_verbose_quiet(

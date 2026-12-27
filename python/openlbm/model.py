@@ -1817,6 +1817,38 @@ class DryLBM:
             raise RuntimeError("DryLBM handle is closed")
         return self._handle
 
+    def _ensure_progress_contract(
+        self,
+        expected_handle: int,
+        expected_revision: int,
+        *,
+        operation: str,
+    ) -> int:
+        """Verify model lifecycle and basic-state revision after a progress callback.
+
+        Raises :class:`RuntimeError` before continuing native work if a user
+        ``progress`` callback closed the model, replaced its native handle, or
+        mutated its basic state while ``operation`` was running.
+        """
+        current_handle = self._handle
+        if not current_handle:
+            raise RuntimeError(
+                f"DryLBM handle was closed by progress callback during {operation}; "
+                "aborting before further native work"
+            )
+        if current_handle != expected_handle:
+            raise RuntimeError(
+                f"DryLBM native handle changed during progress callback in {operation}; "
+                "aborting before further native work"
+            )
+        if self._basic_state_revision != expected_revision:
+            raise RuntimeError(
+                f"DryLBM basic state was modified by progress callback during {operation} "
+                f"(revision {expected_revision} -> {self._basic_state_revision}); "
+                "aborting before further native work"
+            )
+        return current_handle
+
     def _check(self, rc: int) -> None:
         if rc != 0:
             msg = ""
@@ -2817,8 +2849,16 @@ class DryLBM:
         :class:`TypeError`; non-finite values raise :class:`ValueError`). For v0.1
         compatibility, finite values with ``tol <= 0`` (e.g., ``0.0`` or ``-1.0``)
         are accepted and select the default ``1e-8`` tolerance in the native C solver.
+
+        Optional ``progress`` reporting accepts ``False`` (default), ``True`` (writes
+        status lines to ``stderr``), or a callable receiving a status ``dict``.
+        Progress callbacks must treat this :class:`DryLBM` instance as read-only for
+        the duration of the solve and must not close the model or mutate its basic
+        state; violating this contract raises :class:`RuntimeError` and stops cleanly
+        before continuing native work.
         """
         h = self._require_handle()
+        initial_revision = self._basic_state_revision
         if self.transient_only:
             raise RuntimeError("steady solve unavailable on a transient-only model")
         progress_cb = _resolve_progress_callback(progress)
@@ -2852,6 +2892,7 @@ class DryLBM:
                     "elapsed_sec": 0.0,
                 }
             )
+            h = self._ensure_progress_contract(h, initial_revision, operation="solve_steady")
         info = self._dispatch_steady_solve(
             with_norm_symbol="openlbm_solve_steady_grid_with_norm",
             has_with_norm=self._core.has_solve_steady_grid_with_norm,
@@ -3177,8 +3218,14 @@ class DryLBM:
 
         The global means of ``forcing_vor`` and ``forcing_div`` (and any
         ``initial_state`` ``vor``/``div``) are removed as in :meth:`solve_steady`.
+
+        Progress callbacks must treat this :class:`DryLBM` instance as read-only
+        while integration is running and must not close the model or mutate its
+        basic state; violating this contract raises :class:`RuntimeError` and
+        stops cleanly before continuing native work.
         """
         h = self._require_handle()
+        initial_revision = self._basic_state_revision
         progress_cb = _resolve_progress_callback(progress)
         scheme_enum, dt_val, nsteps = self._parse_integrate_args(scheme, dt, nsteps)
 
@@ -3296,6 +3343,7 @@ class DryLBM:
             steps_done = 0
             converged = True
             if not single_chunks:
+                h = self._ensure_progress_contract(h, initial_revision, operation="integrate")
                 last_info = self._dispatch_integrate(
                     ex_symbol="openlbm_integrate_spec_ex",
                     has_ex=self._core.has_integrate_spec_ex,
@@ -3325,6 +3373,7 @@ class DryLBM:
                     elapsed_sec=0.0,
                 )
                 for idx, chunk in enumerate(single_chunks):
+                    h = self._ensure_progress_contract(h, initial_revision, operation="integrate")
                     if skip_intermediate_info and idx < last_chunk_idx:
                         self._check(
                             integrate_spec_fn(
@@ -3386,6 +3435,7 @@ class DryLBM:
                 scheme=scheme_name,
                 total_time_sec=total_time_sec,
             )
+            h = self._ensure_progress_contract(h, initial_revision, operation="integrate")
             outputs = self.state_spec_to_grid(x_curr)
             progress_cb(
                 {
@@ -3484,6 +3534,7 @@ class DryLBM:
                     "fraction": 1.0 if nsteps == 0 else 0.0,
                 }
             )
+            h = self._ensure_progress_contract(h, initial_revision, operation="integrate")
         slot = 0
         if include_initial:
             _store_snapshot(slot, x_curr_p, 0.0)
@@ -3512,6 +3563,8 @@ class DryLBM:
             matvecs_per_step = 4 if scheme_enum == TimeScheme.RK4 else 2
             last_chunk_idx = len(chunks) - 1
             for idx, chunk in enumerate(chunks):
+                if progress_cb is not None:
+                    h = self._ensure_progress_contract(h, initial_revision, operation="integrate")
                 if skip_intermediate_info and idx < last_chunk_idx:
                     self._check(
                         integrate_spec_fn(
