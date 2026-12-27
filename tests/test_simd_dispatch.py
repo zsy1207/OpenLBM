@@ -138,6 +138,9 @@ def test_simd_dispatch_auto_vs_sse2_parity():
 _AVX2_SECTION_NAME = ".text.openlbm.avx2"
 _YMM_RE = re.compile(r"\bymm\d+\b")
 _FMA_RE = re.compile(r"^vf(?:n)?m(?:add|sub)\d*(?:pd|ps|sd|ss)$")
+_PACKED_PD_FMA_RE = re.compile(r"^vf(?:n)?madd\d*pd$")
+_SCALAR_231SD_FMA_RE = re.compile(r"^vf(?:n)?madd231sd$")
+_JUMP_TARGET_RE = re.compile(r"^j[a-z]+\s+([0-9a-f]+)\b")
 _INSN_RE = re.compile(r"^\s*([0-9a-f]+):\t[^\t]+\t(.+)$")
 _SECTION_RE = re.compile(
     r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+[0-9a-f]+\s+(\S+)"
@@ -285,6 +288,9 @@ def _audit_elf_isa_isolation(
     avx2_kernel_stats: dict[str, list[int]] = {
         name: [0, 0, 0] for _, _, name in avx2_syms_for_stats
     }
+    avx2_kernel_insns: dict[str, list[tuple[int, str]]] = {
+        name: [] for _, _, name in avx2_syms_for_stats
+    }
 
     for sec_name in sorted(exec_sections):
         disasm = subprocess.check_output(
@@ -316,6 +322,7 @@ def _audit_elf_isa_isolation(
                 if idx >= 0:
                     _, end, sym_name = avx2_syms_for_stats[idx]
                     if pc < end:
+                        avx2_kernel_insns[sym_name].append((pc, insn))
                         if has_ymm:
                             avx2_kernel_stats[sym_name][0] += 1
                         if has_fma:
@@ -354,6 +361,8 @@ def _audit_elf_isa_isolation(
             "zonal_preconditioner_build_wavenumber",
             "apply_phase2_tile_impl",
             "apply_phase4_tile_impl",
+            "update_basis_tile_4way_impl",
+            "float_basis_combine_tile_impl",
             "solve_bicgstab_ex_impl",
         ]
         for kernel in required_avx2_entrypoints:
@@ -368,11 +377,50 @@ def _audit_elf_isa_isolation(
             "zonal_preconditioner_build_wavenumber",
             "apply_phase2_tile_impl",
             "apply_phase4_tile_impl",
+            "update_basis_tile_4way_impl",
+            "float_basis_combine_tile_impl",
             "solve_bicgstab_ex_impl",
         ):
             matches = [counts for fn, counts in avx2_kernel_stats.items() if kernel in fn]
             assert sum(c[0] for c in matches) > 0, f"Expected YMM instructions in avx2::{kernel}"
             assert sum(c[1] for c in matches) > 0, f"Expected FMA instructions in avx2::{kernel}"
+
+        # Guard against GCC -floop-unroll-and-jam breaking inner-loop AVX2 vectorization
+        # in basis tile kernels (falling back to scalar vfnmadd231sd / vfmadd231sd loops).
+        avx2_sym_bounds = {name: (start, end) for start, end, name in avx2_syms_for_stats}
+        for kernel in ("update_basis_tile_4way_impl", "float_basis_combine_tile_impl"):
+            sym_matches = [fn for fn in avx2_kernel_insns if kernel in fn]
+            assert sym_matches, f"Missing avx2 kernel symbol for {kernel} in {lib_path}"
+            packed_pd_ymm_count = 0
+            scalar_231sd_loops: list[tuple[str, str, str]] = []
+            for fn in sym_matches:
+                sym_start, _ = avx2_sym_bounds[fn]
+                insns = avx2_kernel_insns[fn]
+                for pc, insn in insns:
+                    mnemonic = insn.split()[0]
+                    if _YMM_RE.search(insn) and _PACKED_PD_FMA_RE.match(mnemonic):
+                        packed_pd_ymm_count += 1
+                    jm = _JUMP_TARGET_RE.match(insn)
+                    if jm:
+                        target = int(jm.group(1), 16)
+                        if sym_start <= target < pc:
+                            body = [bi for bpc, bi in insns if target <= bpc <= pc]
+                            has_scalar_231sd = any(
+                                _SCALAR_231SD_FMA_RE.match(bi.split()[0]) for bi in body
+                            )
+                            has_packed_pd_ymm = any(
+                                _YMM_RE.search(bi) and _PACKED_PD_FMA_RE.match(bi.split()[0])
+                                for bi in body
+                            )
+                            if has_scalar_231sd and not has_packed_pd_ymm:
+                                scalar_231sd_loops.append((fn, hex(target), hex(pc)))
+            assert packed_pd_ymm_count > 0, (
+                f"Expected packed 256-bit vfnmadd*pd/vfmadd*pd YMM instructions in avx2::{kernel}"
+            )
+            assert not scalar_231sd_loops, (
+                f"Unexpected scalar vfnmadd231sd/vfmadd231sd loop in avx2::{kernel}: "
+                f"{scalar_231sd_loops}"
+            )
 
     return section_counts
 
