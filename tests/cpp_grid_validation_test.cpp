@@ -57,10 +57,13 @@ void test_valid_scientific_configs() {
         int expected_nlon;
     };
     const Case smooth_cases[] = {
+        {3, 2, 6, 12},
+        {16, 2, 26, 54},
         {21, 20, 32, 64},
         {31, 20, 48, 96},
         {42, 20, 64, 128},
         {63, 20, 96, 192},
+        {83, 2, 126, 256},
         {85, 60, 128, 256},
         {106, 20, 160, 320},
         {127, 90, 192, 384},
@@ -76,6 +79,20 @@ void test_valid_scientific_configs() {
         check(dims.nlon == c.expected_nlon, "smooth nlon matches for T" + std::to_string(c.T));
         check(dims.nmodes == (c.T + 1) * (c.T + 1), "nmodes matches");
         check(dims.state_size == (3 * c.L + 1) * dims.nmodes, "state_size matches");
+    }
+
+    // Scientific aspect-ratio & quadratic-dealiasing invariant across T=1..128:
+    // Smooth automatic grids must always satisfy nlon >= 2 * nlat (dlon <= dlat at equator)
+    // as well as 2 * nlat >= 3 * T + 1 and nlon >= 3 * T + 1.
+    for (int T = 1; T <= 128; ++T) {
+        const auto dims =
+            openlbm::validate_grid_dimensions(T, 0, 0, 2, openlbm::GridSizingMode::Smooth);
+        check((dims.nlat % 2) == 0 && (dims.nlon % 2) == 0,
+              "smooth default grid is even for T" + std::to_string(T));
+        check(2 * dims.nlat >= 3 * T + 1 && dims.nlon >= 3 * T + 1,
+              "smooth default grid is quadratic for T" + std::to_string(T));
+        check(dims.nlon >= 2 * dims.nlat,
+              "smooth default grid satisfies nlon >= 2*nlat for T" + std::to_string(T));
     }
 
     const Case legacy_cases[] = {

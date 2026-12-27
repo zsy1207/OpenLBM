@@ -61,10 +61,13 @@ def test_drylbm_rejects_invalid_and_overflow_dimensions(kwargs: dict, match: str
 @pytest.mark.parametrize(
     ("truncation", "smooth_grid", "legacy_grid"),
     [
+        (3, (6, 12), (8, 16)),
+        (16, (26, 54), (32, 64)),
         (21, (32, 64), (32, 64)),
         (31, (48, 96), (64, 128)),
         (42, (64, 128), (64, 128)),
         (63, (96, 192), (128, 256)),
+        (83, (126, 256), (128, 256)),
         (85, (128, 256), (128, 256)),
         (106, (160, 320), (256, 512)),
         (127, (192, 384), (256, 512)),
@@ -79,11 +82,23 @@ def test_smooth_and_legacy_default_grids(
         assert (m_smooth.nlat, m_smooth.nlon) == smooth_grid
         assert m_smooth.grid_sizing_mode == GridSizingMode.SMOOTH
         assert m_smooth.is_quadratic_grid
+        assert m_smooth.nlon >= 2 * m_smooth.nlat
 
     with DryLBM(truncation=truncation, nlev=2, grid_sizing="legacy_pow2") as m_legacy:
         assert (m_legacy.nlat, m_legacy.nlon) == legacy_grid
         assert m_legacy.grid_sizing_mode == GridSizingMode.LEGACY_POW2
         assert m_legacy.is_quadratic_grid
+
+
+def test_smooth_default_grid_aspect_ratio_invariant() -> None:
+    from openlbm.model import _min_quadratic_grid
+
+    for truncation in range(1, 257):
+        nlat, nlon = _min_quadratic_grid(truncation)
+        assert nlat % 2 == 0 and nlon % 2 == 0
+        assert 2 * nlat >= 3 * truncation + 1
+        assert nlon >= 3 * truncation + 1
+        assert nlon >= 2 * nlat
 
 
 def test_five_smooth_explicit_nlon_accepted() -> None:

@@ -547,6 +547,16 @@ def _add_model_run_args(
         ),
     )
     subparser.add_argument(
+        "--grid-sizing",
+        choices=["smooth", "legacy_pow2"],
+        default=None,
+        help=(
+            "Automatic default grid sizing mode when --basic-state is not given: "
+            "'smooth' (default; smallest even 5-smooth quadratic grid with nlon >= 2*nlat) "
+            "or 'legacy_pow2' (v0.1/v0.2.0 power-of-two quadratic grid)"
+        ),
+    )
+    subparser.add_argument(
         "--hdiff-order",
         type=_c_int_range(0),
         default=None,
@@ -613,6 +623,7 @@ def _open_model(
     hdiff_momentum_mode: str | None = None,
     *,
     vertical_scheme: str | None = None,
+    grid_sizing: str | None = None,
     hdiff_order: int | None = None,
     hdiff_efold_sec: float | None = None,
     precond_max_bytes: int | None = None,
@@ -626,6 +637,8 @@ def _open_model(
         extra_kwargs["damping_preset"] = damping_preset
     if vertical_scheme is not None:
         extra_kwargs["vertical_scheme"] = vertical_scheme
+    if grid_sizing is not None:
+        extra_kwargs["grid_sizing"] = grid_sizing
     if hdiff_momentum_mode is not None:
         extra_kwargs["hdiff_momentum_mode"] = hdiff_momentum_mode
     if hdiff_order is not None:
@@ -1245,6 +1258,7 @@ def _run_command(args: argparse.Namespace) -> int:
             damping_preset=args.damping_preset,
             hdiff_momentum_mode=args.hdiff_momentum_mode,
             vertical_scheme=args.vertical_scheme,
+            grid_sizing=args.grid_sizing,
             hdiff_order=args.hdiff_order,
             hdiff_efold_sec=args.hdiff_efold_sec,
             precond_max_bytes=args.precond_max_bytes if args.cmd == "solve" else None,

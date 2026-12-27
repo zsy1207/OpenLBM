@@ -176,42 +176,17 @@ ValidatedGridDimensions validate_grid_dimensions(int truncation, int nlat_in, in
     }
 
     const std::uint64_t T64 = static_cast<std::uint64_t>(truncation);
-    int nlon = 0;
     if (nlon_in < 0) {
         throw std::invalid_argument("nlon must be 0 (auto) or positive");
-    } else if (nlon_in == 0) {
-        const std::uint64_t min_nlon = 3ULL * T64 + 1ULL;
-        if (grid_sizing_mode == GridSizingMode::LegacyPow2) {
-            nlon = next_power_of_two(min_nlon);
-            if (nlon < 8) nlon = 8;
-        } else {
-            nlon = next_even_five_smooth(min_nlon);
-        }
-    } else {
-        if (nlon_in > kMaxNlon) {
-            throw std::invalid_argument("nlon must be <= " + std::to_string(kMaxNlon));
-        }
-        if (nlon_in < 4 || !is_five_smooth(static_cast<unsigned int>(nlon_in)) ||
-            static_cast<std::uint64_t>(nlon_in) < 2ULL * T64 + 2ULL) {
-            throw std::invalid_argument(
-                "nlon must be 5-smooth (2^a * 3^b * 5^c), >= 4, and >= 2*T + 2");
-        }
-        nlon = nlon_in;
+    }
+    if (nlat_in < 0) {
+        throw std::invalid_argument("nlat must be 0 (auto) or positive");
     }
 
     int nlat = 0;
-    if (nlat_in < 0) {
-        throw std::invalid_argument("nlat must be 0 (auto) or positive");
-    } else if (nlat_in == 0) {
-        if (grid_sizing_mode == GridSizingMode::LegacyPow2) {
-            nlat = nlon / 2;
-            if (static_cast<std::uint64_t>(nlat) < T64 + 2ULL) {
-                nlat = static_cast<int>(((T64 + 3ULL) / 2ULL) * 2ULL);
-            }
-            if ((nlat % 2) != 0) {
-                ++nlat;
-            }
-        } else {
+    int nlon = 0;
+    if (grid_sizing_mode == GridSizingMode::Smooth) {
+        if (nlat_in == 0) {
             std::uint64_t min_nlat = (3ULL * T64 + 2ULL) / 2ULL; // ceil((3*T + 1) / 2)
             if ((min_nlat & 1ULL) != 0ULL) {
                 ++min_nlat;
@@ -221,19 +196,74 @@ ValidatedGridDimensions validate_grid_dimensions(int truncation, int nlat_in, in
                                             std::to_string(kMaxNlat) + ")");
             }
             nlat = static_cast<int>(min_nlat);
+        } else {
+            if (nlat_in > kMaxNlat) {
+                throw std::invalid_argument("nlat must be <= " + std::to_string(kMaxNlat));
+            }
+            if (static_cast<std::uint64_t>(nlat_in) < T64 + 1ULL || (nlat_in % 2) != 0) {
+                throw std::invalid_argument("nlat must be even and >= T + 1");
+            }
+            nlat = nlat_in;
         }
-        if (nlat > kMaxNlat) {
-            throw std::invalid_argument("computed nlat exceeds maximum allowed nlat (" +
-                                        std::to_string(kMaxNlat) + ")");
+
+        if (nlon_in == 0) {
+            std::uint64_t min_nlon = 3ULL * T64 + 1ULL;
+            if (nlat_in == 0) {
+                const std::uint64_t twice_nlat = 2ULL * static_cast<std::uint64_t>(nlat);
+                if (twice_nlat > min_nlon) {
+                    min_nlon = twice_nlat;
+                }
+            }
+            nlon = next_even_five_smooth(min_nlon);
+        } else {
+            if (nlon_in > kMaxNlon) {
+                throw std::invalid_argument("nlon must be <= " + std::to_string(kMaxNlon));
+            }
+            if (nlon_in < 4 || !is_five_smooth(static_cast<unsigned int>(nlon_in)) ||
+                static_cast<std::uint64_t>(nlon_in) < 2ULL * T64 + 2ULL) {
+                throw std::invalid_argument(
+                    "nlon must be 5-smooth (2^a * 3^b * 5^c), >= 4, and >= 2*T + 2");
+            }
+            nlon = nlon_in;
         }
     } else {
-        if (nlat_in > kMaxNlat) {
-            throw std::invalid_argument("nlat must be <= " + std::to_string(kMaxNlat));
+        if (nlon_in == 0) {
+            const std::uint64_t min_nlon = 3ULL * T64 + 1ULL;
+            nlon = next_power_of_two(min_nlon);
+            if (nlon < 8) nlon = 8;
+        } else {
+            if (nlon_in > kMaxNlon) {
+                throw std::invalid_argument("nlon must be <= " + std::to_string(kMaxNlon));
+            }
+            if (nlon_in < 4 || !is_five_smooth(static_cast<unsigned int>(nlon_in)) ||
+                static_cast<std::uint64_t>(nlon_in) < 2ULL * T64 + 2ULL) {
+                throw std::invalid_argument(
+                    "nlon must be 5-smooth (2^a * 3^b * 5^c), >= 4, and >= 2*T + 2");
+            }
+            nlon = nlon_in;
         }
-        if (static_cast<std::uint64_t>(nlat_in) < T64 + 1ULL || (nlat_in % 2) != 0) {
-            throw std::invalid_argument("nlat must be even and >= T + 1");
+
+        if (nlat_in == 0) {
+            nlat = nlon / 2;
+            if (static_cast<std::uint64_t>(nlat) < T64 + 2ULL) {
+                nlat = static_cast<int>(((T64 + 3ULL) / 2ULL) * 2ULL);
+            }
+            if ((nlat % 2) != 0) {
+                ++nlat;
+            }
+            if (nlat > kMaxNlat) {
+                throw std::invalid_argument("computed nlat exceeds maximum allowed nlat (" +
+                                            std::to_string(kMaxNlat) + ")");
+            }
+        } else {
+            if (nlat_in > kMaxNlat) {
+                throw std::invalid_argument("nlat must be <= " + std::to_string(kMaxNlat));
+            }
+            if (static_cast<std::uint64_t>(nlat_in) < T64 + 1ULL || (nlat_in % 2) != 0) {
+                throw std::invalid_argument("nlat must be even and >= T + 1");
+            }
+            nlat = nlat_in;
         }
-        nlat = nlat_in;
     }
 
     const std::size_t t_plus_1 = static_cast<std::size_t>(truncation) + 1U;

@@ -63,6 +63,58 @@ def test_package_exports() -> None:
     assert int(VerticalScheme.LEGACY_MIDPOINT) == 1
 
 
+def test_package_init_preserves_lazy_loading_legacy_exports_and_grid_sizing_mode() -> None:
+    """Importing openlbm & GridSizingMode must keep optional I/O lazy and retain all 8 deprecated exports."""
+    script = """
+import sys
+import warnings
+import openlbm
+
+deferred = ("xarray", "pandas", "netCDF4", "cftime", "eccodes", "openlbm.reanalysis")
+for mod in deferred:
+    assert mod not in sys.modules, f"{mod} eagerly loaded on import openlbm"
+
+# GridSizingMode is eagerly exported and documented in __all__
+assert "GridSizingMode" in openlbm.__all__
+assert int(openlbm.GridSizingMode.SMOOTH) == 0
+assert int(openlbm.GridSizingMode.LEGACY_POW2) == 1
+for mod in deferred:
+    assert mod not in sys.modules, f"{mod} loaded on GridSizingMode access"
+
+# All 8 legacy-compatible deprecated core exports remain accessible with DeprecationWarning
+legacy_names = (
+    "OPENLBM_CONFIG_V2_ABI_VERSION",
+    "OpenLBMConfig",
+    "OpenLBMConfigV2",
+    "OpenLBMSolveInfo",
+    "OpenLBMSolveInfoEx",
+    "OpenLBMResidualDiagnostics",
+    "OpenLBMLib",
+    "find_library",
+)
+pkg_dir = set(dir(openlbm))
+for name in legacy_names:
+    assert name in openlbm.__all__, f"{name} missing from __all__"
+    assert name in pkg_dir, f"{name} missing from dir(openlbm)"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        obj = getattr(openlbm, name)
+        assert obj is not None
+        assert any(issubclass(w.category, DeprecationWarning) for w in caught), name
+
+for mod in deferred:
+    assert mod not in sys.modules, f"{mod} loaded on legacy export access"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"Subprocess failed:\n{proc.stderr}"
+
+
 def test_precommit_ruff_check_hook() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     precommit_text = (repo_root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
@@ -3021,6 +3073,8 @@ def test_cli_integrate_falls_back_on_older_native_libraries(tmp_io_dir: Path, mo
             "legacy_midpoint",
             "--hdiff-momentum-mode",
             "legacy",
+            "--grid-sizing",
+            "legacy_pow2",
             "--forcing",
             str(forcing_v1_nc),
             "--output",

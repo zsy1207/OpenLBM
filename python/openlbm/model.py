@@ -463,40 +463,62 @@ def _validate_dimensions(
     lat_val = _validate_c_int(nlat, "nlat", min_value=0, max_value=min(MAX_NLAT, _INT32_MAX))
     lon_val = _validate_c_int(nlon, "nlon", min_value=0, max_value=min(MAX_NLON, _INT32_MAX))
 
-    if lon_val == 0:
-        min_nlon = 3 * t_val + 1
-        if grid_sizing == GridSizingMode.LEGACY_POW2:
-            eff_nlon = max(8, 1 << (min_nlon - 1).bit_length())
-        else:
-            eff_nlon = max(8, _next_even_five_smooth(min_nlon))
-        if eff_nlon > MAX_NLON:
-            raise ValueError(f"computed nlon={eff_nlon} exceeds maximum allowed nlon ({MAX_NLON})")
-    else:
+    if lon_val != 0:
         if not _is_five_smooth(lon_val) or lon_val < 4 or lon_val < 2 * t_val + 2:
             raise ValueError(
                 f"nlon={lon_val} must be 5-smooth (2^a * 3^b * 5^c), >= 4, "
                 f"and >= 2*T + 2 ({2 * t_val + 2})"
             )
-        eff_nlon = lon_val
 
-    if lat_val == 0:
-        if grid_sizing == GridSizingMode.LEGACY_POW2:
+    if grid_sizing == GridSizingMode.SMOOTH:
+        if lat_val == 0:
+            min_nlat = (3 * t_val + 2) // 2
+            eff_nlat = min_nlat + (min_nlat & 1)
+            if eff_nlat < t_val + 1:
+                eff_nlat = t_val + 1 + ((t_val + 1) & 1)
+            if eff_nlat > MAX_NLAT:
+                raise ValueError(
+                    f"computed nlat={eff_nlat} exceeds maximum allowed nlat ({MAX_NLAT})"
+                )
+        else:
+            if lat_val < t_val + 1 or (lat_val % 2) != 0:
+                raise ValueError(f"nlat={lat_val} must be even and >= T + 1 ({t_val + 1})")
+            eff_nlat = lat_val
+
+        if lon_val == 0:
+            min_nlon = max(3 * t_val + 1, 2 * eff_nlat) if lat_val == 0 else (3 * t_val + 1)
+            eff_nlon = max(8, _next_even_five_smooth(min_nlon))
+            if eff_nlon > MAX_NLON:
+                raise ValueError(
+                    f"computed nlon={eff_nlon} exceeds maximum allowed nlon ({MAX_NLON})"
+                )
+        else:
+            eff_nlon = lon_val
+    else:
+        if lon_val == 0:
+            min_nlon = 3 * t_val + 1
+            eff_nlon = max(8, 1 << (min_nlon - 1).bit_length())
+            if eff_nlon > MAX_NLON:
+                raise ValueError(
+                    f"computed nlon={eff_nlon} exceeds maximum allowed nlon ({MAX_NLON})"
+                )
+        else:
+            eff_nlon = lon_val
+
+        if lat_val == 0:
             eff_nlat = eff_nlon // 2
             if eff_nlat < t_val + 2:
                 eff_nlat = ((t_val + 3) // 2) * 2
             if (eff_nlat % 2) != 0:
                 eff_nlat += 1
+            if eff_nlat > MAX_NLAT:
+                raise ValueError(
+                    f"computed nlat={eff_nlat} exceeds maximum allowed nlat ({MAX_NLAT})"
+                )
         else:
-            min_nlat = (3 * t_val + 2) // 2
-            eff_nlat = min_nlat + (min_nlat & 1)
-            if eff_nlat < t_val + 1:
-                eff_nlat = t_val + 1 + ((t_val + 1) & 1)
-        if eff_nlat > MAX_NLAT:
-            raise ValueError(f"computed nlat={eff_nlat} exceeds maximum allowed nlat ({MAX_NLAT})")
-    else:
-        if lat_val < t_val + 1 or (lat_val % 2) != 0:
-            raise ValueError(f"nlat={lat_val} must be even and >= T + 1 ({t_val + 1})")
-        eff_nlat = lat_val
+            if lat_val < t_val + 1 or (lat_val % 2) != 0:
+                raise ValueError(f"nlat={lat_val} must be even and >= T + 1 ({t_val + 1})")
+            eff_nlat = lat_val
 
     nmodes = (t_val + 1) * (t_val + 1)
     if nmodes > _INT32_MAX:
@@ -525,7 +547,7 @@ def _min_quadratic_grid(truncation: int) -> tuple[int, int]:
     min_nlat = (min_quad + 1) // 2
     if min_nlat % 2 != 0:
         min_nlat += 1
-    min_nlon = max(8, _next_even_five_smooth(min_quad))
+    min_nlon = max(8, _next_even_five_smooth(max(min_quad, 2 * min_nlat)))
     return min_nlat, min_nlon
 
 
@@ -1425,21 +1447,23 @@ class DryLBM:
         ``nlon=0``:
 
         - ``GridSizingMode.SMOOTH`` (``"smooth"``, default on current native
-          libraries): picks the smallest even 5-smooth ``nlon >= 3*T + 1``
-          (minimum 8) and smallest even ``nlat >= ceil((3*T + 1) / 2)``
-          (e.g. T31 ``48x96``, T63 ``96x192``, T106 ``160x320``,
-          T127 ``192x384``; T21 ``32x64``, T42 ``64x128``, and T85
-          ``128x256`` are unchanged).
+          libraries): picks the smallest even ``nlat >= ceil((3*T + 1) / 2)``
+          and smallest even 5-smooth ``nlon >= max(3*T + 1, 2*nlat)``
+          (minimum 8) when both are automatic (e.g. T31 ``48x96``, T63
+          ``96x192``, T106 ``160x320``, T127 ``192x384``; T21 ``32x64``, T42
+          ``64x128``, and T85 ``128x256`` are unchanged).
         - ``GridSizingMode.LEGACY_POW2`` (``"legacy_pow2"``): preserves the
           v0.1/v0.2.0 power-of-two ``nlon`` and ``nlat = nlon // 2`` defaults
           (e.g. T31 ``64x128``, T63 ``128x256``) for reproducing earlier
           experiments or matching legacy checkpoints and forcing grids.
 
-        When omitted (``None``), older native libraries lacking
-        ``openlbm_get_grid_sizing_mode`` fall back to ``LEGACY_POW2``; an
-        explicit ``grid_sizing="smooth"`` / ``GridSizingMode.SMOOTH`` raises
-        ``RuntimeError`` on older native libraries rather than silently
-        falling back.
+        Against older native libraries lacking ``openlbm_get_grid_sizing_mode``,
+        ``DryLBM`` fails fast with ``RuntimeError`` whenever ``grid_sizing`` is
+        explicitly ``"smooth"`` or omitted with automatic grid sizing
+        (``nlat=0`` or ``nlon=0``) rather than silently downgrading to
+        ``LEGACY_POW2``; pass ``grid_sizing=GridSizingMode.LEGACY_POW2`` (or
+        explicit power-of-two ``nlat``/``nlon``) explicitly to run on older
+        native libraries.
     sigma : np.ndarray, optional
         Custom 1D sigma levels in ``(0, 1)`` of length ``nlev``.
     sigma_half : np.ndarray, optional
@@ -1622,19 +1646,6 @@ class DryLBM:
             _require_transient_only_native(self._core)
         has_hdiff_mode = self._core.has_hdiff_momentum_mode
         has_grid_sizing_mode = self._core.has_grid_sizing_mode
-        if not has_grid_sizing_mode:
-            if grid_sizing_explicit and grid_sizing_enum == GridSizingMode.SMOOTH:
-                raise RuntimeError(
-                    "The loaded native OpenLBM library does not export "
-                    "'openlbm_get_grid_sizing_mode' (required for "
-                    "grid_sizing='smooth'); rebuild or upgrade libopenlbm, "
-                    "or pass grid_sizing=GridSizingMode.LEGACY_POW2."
-                )
-            grid_sizing_enum = GridSizingMode.LEGACY_POW2
-            if not grid_sizing_explicit and (nlat == 0 or nlon == 0):
-                truncation, nlev, nlat, nlon = _validate_dimensions(
-                    truncation, nlev, nlat, nlon, grid_sizing=grid_sizing_enum
-                )
         cfg: OpenLBMConfig | OpenLBMConfigV2
         if not use_v2:
             if sigma_half is not None:
@@ -1656,17 +1667,36 @@ class DryLBM:
                     "'openlbm_get_hdiff_momentum_mode'; rebuild or upgrade libopenlbm, "
                     "or pass hdiff_momentum_mode=HdiffMomentumMode.LEGACY."
                 )
+        elif not has_hdiff_mode and hdiff_mom_enum != HdiffMomentumMode.LEGACY:
+            raise RuntimeError(
+                "The loaded native OpenLBM library does not export "
+                "'openlbm_get_hdiff_momentum_mode' (required for "
+                f"hdiff_momentum_mode={hdiff_mom_enum.name.lower()!r}); "
+                "rebuild or upgrade libopenlbm, "
+                "or pass hdiff_momentum_mode=HdiffMomentumMode.LEGACY."
+            )
+        if not has_grid_sizing_mode:
+            if grid_sizing_enum == GridSizingMode.SMOOTH and (
+                grid_sizing_explicit or nlat == 0 or nlon == 0
+            ):
+                raise RuntimeError(
+                    "The loaded native OpenLBM library does not export "
+                    "'openlbm_get_grid_sizing_mode' (required for "
+                    "grid_sizing='smooth'); rebuild or upgrade libopenlbm, "
+                    "or pass grid_sizing=GridSizingMode.LEGACY_POW2."
+                )
+            if nlon > 0 and (nlon & (nlon - 1)) != 0:
+                raise RuntimeError(
+                    f"nlon={nlon} is not a power of two; the loaded native OpenLBM "
+                    "library does not export 'openlbm_get_grid_sizing_mode' (mixed-radix "
+                    "5-smooth FFT support). Rebuild or upgrade libopenlbm, or pass a "
+                    "power-of-two nlon."
+                )
+            grid_sizing_enum = GridSizingMode.LEGACY_POW2
+        if not use_v2:
             cfg = OpenLBMConfig()
             self._lib.openlbm_default_config(ctypes.byref(cfg), int(truncation), int(nlev))
         else:
-            if not has_hdiff_mode and hdiff_mom_enum != HdiffMomentumMode.LEGACY:
-                raise RuntimeError(
-                    "The loaded native OpenLBM library does not export "
-                    "'openlbm_get_hdiff_momentum_mode' (required for "
-                    f"hdiff_momentum_mode={hdiff_mom_enum.name.lower()!r}); "
-                    "rebuild or upgrade libopenlbm, "
-                    "or pass hdiff_momentum_mode=HdiffMomentumMode.LEGACY."
-                )
             cfg = OpenLBMConfigV2()
             if not has_hdiff_mode:
                 v2_struct_size = OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE

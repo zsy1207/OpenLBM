@@ -1007,12 +1007,16 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
             vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
         )
 
-    # Explicit LEGACY_MIDPOINT + LEGACY hdiff without custom sigma_half works end-to-end via v0.1 openlbm_create
+    # Explicit LEGACY_MIDPOINT + LEGACY hdiff + LEGACY_POW2 grid_sizing without custom sigma_half
+    # works end-to-end via v0.1 openlbm_create
+    from openlbm import GridSizingMode
+
     with DryLBM(
         truncation=7,
         nlev=20,
         vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
         hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        grid_sizing=GridSizingMode.LEGACY_POW2,
     ) as m_old:
         assert m_old.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
         assert m_old.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
@@ -1032,6 +1036,7 @@ def test_drylbm_fallback_with_v01_library_without_v2_symbols(
         nlev=20,
         vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
         hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        grid_sizing=GridSizingMode.LEGACY_POW2,
         num_threads=3,
     ) as m_old_explicit:
         assert m_old_explicit.num_threads == 3
@@ -1064,7 +1069,7 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_and_falls_back_for_legacy
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Older v0.1 shared libraries without V2 symbols bind cleanly and support LEGACY fallback."""
-    from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme
+    from openlbm import DryLBM, GridSizingMode, HdiffMomentumMode, VerticalScheme
 
     so_path = _touch_with_mtime(tmp_path / "libopenlbm.so", 1_000_000_000)
     monkeypatch.setattr(sys, "platform", "linux")
@@ -1103,6 +1108,7 @@ def test_openlbmlib_feature_detects_missing_v2_symbols_and_falls_back_for_legacy
         nlev=2,
         vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
         hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        grid_sizing=GridSizingMode.LEGACY_POW2,
     ) as model:
         assert model.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
         assert model.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
@@ -1237,11 +1243,14 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
     assert proxy_lib.create_v2_sizes == []
 
     # 2. LEGACY sends the 160-byte prefix and preserves Simmons-Burridge L20 vertical scheme
+    from openlbm import GridSizingMode
+
     with DryLBM(
         truncation=7,
         nlev=20,
         vertical_scheme=VerticalScheme.SIMMONS_BURRIDGE,
         hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        grid_sizing=GridSizingMode.LEGACY_POW2,
     ) as m_sb:
         assert m_sb.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
         assert m_sb.vertical_scheme == VerticalScheme.SIMMONS_BURRIDGE
@@ -1259,6 +1268,7 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
         sigma_half=sh3,
         vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
         hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        grid_sizing=GridSizingMode.LEGACY_POW2,
     ) as m_custom:
         assert m_custom.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
         assert m_custom.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
@@ -1275,6 +1285,7 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
         hdiff_order=2,
         hdiff_efold_sec=efold_sec,
         hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        grid_sizing=GridSizingMode.LEGACY_POW2,
         rayleigh_vor=zeros,
         rayleigh_div=zeros,
         newtonian_T=zeros,
@@ -1670,10 +1681,11 @@ def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
 def test_grid_sizing_older_native_library_compatibility(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Explicit grid_sizing='smooth' must fail clearly on older native libraries
-    (v0.1, 160-byte V2, and 168-byte V2) lacking openlbm_get_grid_sizing_mode,
-    while omitting grid_sizing (default) or passing 'legacy_pow2' preserves the
-    LEGACY_POW2 compatibility path.
+    """On older native libraries (v0.1, 160-byte V2, and 168-byte V2) lacking
+    openlbm_get_grid_sizing_mode, both omitted grid_sizing with automatic grid
+    dimensions and explicit grid_sizing='smooth' must fail closed rather than
+    silently switching to LEGACY_POW2, while explicit grid_sizing='legacy_pow2'
+    (or explicit power-of-two nlat/nlon with omitted grid_sizing) works cleanly.
     """
     import openlbm.model as model_mod
     from openlbm import DryLBM, GridSizingMode, HdiffMomentumMode, VerticalScheme
@@ -1767,24 +1779,35 @@ def test_grid_sizing_older_native_library_compatibility(
 
     monkeypatch.setattr(model_mod, "get_lib", lambda _path=None: core_168)
 
-    # Explicit smooth (str or enum) must reject clearly before calling native create
+    # Omitted grid_sizing with automatic grid sizing AND explicit smooth (str or enum)
+    # must fail closed before calling native create — never silently changing T31 to 64x128.
+    with pytest.raises(RuntimeError, match="openlbm_get_grid_sizing_mode"):
+        DryLBM(truncation=31, nlev=5)
     for smooth_arg in ("smooth", GridSizingMode.SMOOTH):
         with pytest.raises(RuntimeError, match="openlbm_get_grid_sizing_mode"):
             DryLBM(truncation=31, nlev=5, grid_sizing=smooth_arg)
+        with pytest.raises(RuntimeError, match="openlbm_get_grid_sizing_mode"):
+            DryLBM(truncation=31, nlev=5, nlat=64, nlon=128, grid_sizing=smooth_arg)
+    # Explicit non-power-of-two nlon (even with omitted grid_sizing) must also fail closed
+    with pytest.raises(RuntimeError, match="power-of-two"):
+        DryLBM(truncation=31, nlev=5, nlat=48, nlon=96)
     assert proxy_168.create_v2_sizes == []
 
-    # Default omitted grid_sizing preserves the LEGACY_POW2 compatibility path (T31 -> 64x128)
-    with DryLBM(truncation=31, nlev=5) as m_default:
-        assert (m_default.nlat, m_default.nlon) == (64, 128)
-        assert m_default.grid_sizing_mode == GridSizingMode.LEGACY_POW2
-    assert proxy_168.default_v2_sizes[-1] == pre_grid_sizing_size
-    assert proxy_168.create_v2_sizes[-1] == pre_grid_sizing_size
-
-    # Explicit legacy_pow2 also succeeds cleanly
+    # Explicit legacy_pow2 succeeds cleanly with the 168-byte prefix (T31 -> 64x128)
     for legacy_arg in ("legacy_pow2", GridSizingMode.LEGACY_POW2):
         with DryLBM(truncation=31, nlev=5, grid_sizing=legacy_arg) as m_legacy:
             assert (m_legacy.nlat, m_legacy.nlon) == (64, 128)
             assert m_legacy.grid_sizing_mode == GridSizingMode.LEGACY_POW2
+    assert proxy_168.default_v2_sizes[-1] == pre_grid_sizing_size
+    assert proxy_168.create_v2_sizes[-1] == pre_grid_sizing_size
+
+    # Omitted grid_sizing with explicit power-of-two nlat & nlon (e.g. saved file reload)
+    # succeeds cleanly without changing grid geometry.
+    with DryLBM(truncation=31, nlev=5, nlat=64, nlon=128) as m_explicit_pow2:
+        assert (m_explicit_pow2.nlat, m_explicit_pow2.nlon) == (64, 128)
+        assert m_explicit_pow2.grid_sizing_mode == GridSizingMode.LEGACY_POW2
+    assert proxy_168.default_v2_sizes[-1] == pre_grid_sizing_size
+    assert proxy_168.create_v2_sizes[-1] == pre_grid_sizing_size
 
     # --- 2. 160-byte V2 native library (no hdiff_mode, no grid_sizing) ---
     pre_hdiff_size = core.OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
@@ -1830,11 +1853,22 @@ def test_grid_sizing_older_native_library_compatibility(
             truncation=31,
             nlev=5,
             hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        )
+    with pytest.raises(RuntimeError, match="openlbm_get_grid_sizing_mode"):
+        DryLBM(
+            truncation=31,
+            nlev=5,
+            hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
             grid_sizing="smooth",
         )
     assert proxy_160.create_v2_sizes == []
 
-    with DryLBM(truncation=31, nlev=5, hdiff_momentum_mode=HdiffMomentumMode.LEGACY) as m_160:
+    with DryLBM(
+        truncation=31,
+        nlev=5,
+        hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        grid_sizing=GridSizingMode.LEGACY_POW2,
+    ) as m_160:
         assert (m_160.nlat, m_160.nlon) == (64, 128)
         assert m_160.grid_sizing_mode == GridSizingMode.LEGACY_POW2
     assert proxy_160.create_v2_sizes == [pre_hdiff_size]
@@ -1876,6 +1910,13 @@ def test_grid_sizing_older_native_library_compatibility(
             nlev=5,
             vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
             hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        )
+    with pytest.raises(RuntimeError, match="openlbm_get_grid_sizing_mode"):
+        DryLBM(
+            truncation=31,
+            nlev=5,
+            vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
+            hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
             grid_sizing=GridSizingMode.SMOOTH,
         )
     assert proxy_v01.v01_create_calls == 0
@@ -1885,6 +1926,7 @@ def test_grid_sizing_older_native_library_compatibility(
         nlev=5,
         vertical_scheme=VerticalScheme.LEGACY_MIDPOINT,
         hdiff_momentum_mode=HdiffMomentumMode.LEGACY,
+        grid_sizing=GridSizingMode.LEGACY_POW2,
     ) as m_v01:
         assert (m_v01.nlat, m_v01.nlon) == (64, 128)
         assert m_v01.grid_sizing_mode == GridSizingMode.LEGACY_POW2

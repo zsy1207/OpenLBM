@@ -108,10 +108,11 @@ persisted physical state or a total memory limit. Older native libraries raise
 On `main` (post-`0.2.0`), `DryLBM` supports any 5-smooth longitude count
 (`nlon = 2^a * 3^b * 5^c >= 4` and `>= 2*T + 2`) via a mixed-radix 2/3/5 Stockham FFT
 and defaults to `grid_sizing=GridSizingMode.SMOOTH` (`"smooth"`), selecting the
-smallest even 5-smooth quadratic grid (e.g., T31 `48x96`, T63 `96x192`, T106
-`160x320`, T127 `192x384`; T21 `32x64`, T42 `64x128`, and T85 `128x256` are
-unchanged). To reproduce `v0.1`/`v0.2.0` power-of-two default grids (such as T31
-`64x128` or T63 `128x256`) or match existing checkpoints and forcing grids, pass
+smallest even 5-smooth quadratic grid with `nlon >= max(3*T + 1, 2*nlat)` (e.g., T31
+`48x96`, T63 `96x192`, T106 `160x320`, T127 `192x384`; T21 `32x64`, T42 `64x128`, and
+T85 `128x256` are unchanged). To reproduce `v0.1`/`v0.2.0` power-of-two default grids
+(such as T31 `64x128` or T63 `128x256`), match existing checkpoints and forcing grids,
+or run against older native libraries lacking `openlbm_get_grid_sizing_mode`, pass
 `grid_sizing=GridSizingMode.LEGACY_POW2` (`"legacy_pow2"`) or explicit `nlat`/`nlon`;
 `DryLBM.from_netcdf()`, `from_xarray()`, and `from_grib()` reload saved files on
 their exact stored grid. See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#smooth-default-grids--mixed-radix-fft-post-020-main-development-branch).
@@ -152,7 +153,7 @@ When installed from a local development checkout (`python -m pip install -e '.[d
 - File-aware `openlbm info <file>` (with optional `--json`) to inspect NetCDF4 or GRIB2 grid dimensions, vertical coordinates, sigma range, persisted physics metadata, and non-SI unit advisories without constructing a solver.
 - `--convert-units` on `openlbm solve` and `openlbm integrate` to opt into automatic CF unit conversion (e.g. `hPa`, `degC`, `K day-1`) for `--basic-state`, `--forcing`, and `--initial-state`.
 
-`openlbm solve` and `openlbm integrate` also accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode historical_shifted`, `--hdiff-order`, `--hdiff-efold-sec` (`<= 0` disables), and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary (these flags are not yet in the published `v0.2.0` wheel). Steady-state preconditioner budgeting via `--precond-max-bytes` applies only to `openlbm solve`. `openlbm integrate` constructs a `transient_only=True` model when supported by the loaded native library (falling back to a standard model on older native libraries) and additionally supports multi-step trajectory output and restarts via `--output-interval`, `--initial-state`, `--time-index`, `--include-initial` / `--no-include-initial`, and `--time-origin` (NetCDF4 output only):
+`openlbm solve` and `openlbm integrate` also accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--grid-sizing` (`smooth`, `legacy_pow2`), `--hdiff-momentum-mode historical_shifted`, `--hdiff-order`, `--hdiff-efold-sec` (`<= 0` disables), and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary (these flags are not yet in the published `v0.2.0` wheel). Steady-state preconditioner budgeting via `--precond-max-bytes` applies only to `openlbm solve`. `openlbm integrate` constructs a `transient_only=True` model when supported by the loaded native library (falling back to a standard model on older native libraries) and additionally supports multi-step trajectory output and restarts via `--output-interval`, `--initial-state`, `--time-index`, `--include-initial` / `--no-include-initial`, and `--time-origin` (NetCDF4 output only):
 
 ```bash
 # Development source (main) only — prepare a native-sigma basic state (demo mode) and inspect NetCDF4 metadata
