@@ -405,6 +405,28 @@ int main() {
         CHECK(std::abs(y_forced.data[i] - (y.data[i] + f.data[i])) <= 1e-15);
     }
 
+    // No operator application may overwrite one of its inputs. The two read-only
+    // inputs to apply_with_forcing may, however, refer to the same State.
+    const auto reject_without_write = [&](auto call, State& output) {
+        const auto original = output.data;
+        bool rejected = false;
+        try {
+            call();
+        } catch (const std::invalid_argument& e) {
+            rejected = std::string(e.what()).find("overlap") != std::string::npos;
+        }
+        CHECK(rejected);
+        CHECK(output.data == original);
+    };
+    reject_without_write([&] { op.apply(x, x); }, x);
+    reject_without_write([&] { op.apply_steady(x, x); }, x);
+    reject_without_write([&] { op.apply_with_forcing(x, f, x); }, x);
+    reject_without_write([&] { op.apply_with_forcing(x, f, f); }, f);
+    op.apply_with_forcing(x, x, y_forced);
+    for (std::size_t i = 0; i < y_forced.size(); ++i) {
+        CHECK(y_forced.data[i] == y.data[i] + x.data[i]);
+    }
+
     // LinearOperator::apply_preconditioner(const State&, State&) matches raw-pointer overload
     State z(grid);
     op.apply_preconditioner(f, z);

@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -1071,6 +1072,10 @@ void LinearOperator::apply_steady(const State& x, State& y) const {
 }
 
 void LinearOperator::apply_with_forcing(const State& x, const State& f, State& y) const {
+    if (&f == &y) {
+        throw std::invalid_argument(
+            "LinearOperator::apply_with_forcing: forcing and output overlap");
+    }
     apply(x.data.data(), y.data.data());
     const std::size_t N = y.data.size();
     for (std::size_t i = 0; i < N; ++i) {
@@ -1081,6 +1086,13 @@ void LinearOperator::apply_with_forcing(const State& x, const State& f, State& y
 void LinearOperator::apply(const double* x, double* y) const {
     if (!bs_) {
         throw std::runtime_error("LinearOperator::apply: basic state not set");
+    }
+    // Valid inputs each span state_size doubles. Compare half-open ranges with the
+    // pointer total order, without subtracting unrelated pointers or counting bytes.
+    const auto n = static_cast<std::size_t>(grid_.state_size);
+    const std::less<const double*> before;
+    if (before(x, y + n) && before(y, x + n)) {
+        throw std::invalid_argument("LinearOperator::apply: input and output overlap");
     }
 
     const int K = grid_.nlev;

@@ -593,6 +593,9 @@ OPENLBM_C_API int openlbm_state_spec_to_grid(const OpenLBMHandle* handle, const 
 
 /**
  * Apply the linearized dry primitive-equation operator: y_spec = L(x_spec).
+ * Each buffer must span openlbm_get_state_size(handle) doubles. The buffers must
+ * not overlap, even partially. On overlap returns -1, sets openlbm_last_error(),
+ * and leaves the caller's buffers unchanged.
  * Strictly linear: L(a*x + b*y) = a*L(x) + b*L(y).
  */
 OPENLBM_C_API int openlbm_apply_operator(const OpenLBMHandle* handle, const double* x_spec,

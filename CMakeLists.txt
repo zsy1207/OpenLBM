@@ -836,6 +836,11 @@ else()
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_abi_current_header.c"
         )
         _openlbm_add_c_test(
+            c_apply_overlap_test
+            openlbm
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_apply_overlap_test.c"
+        )
+        _openlbm_add_c_test(
             c_abi_size_neg_test
             openlbm
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_abi_size_neg_test.c"

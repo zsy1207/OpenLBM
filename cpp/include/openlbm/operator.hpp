@@ -58,15 +58,18 @@ public:
         return bs_ && schur_cutoff_ != kTransientOnlySchurCutoff;
     }
 
-    /** Apply L(x) -> y (raw spectral state pointers, length grid.state_size). */
+    /** Apply L(x) -> y. Each pointer must span grid.state_size doubles.
+     * Overlapping ranges throw std::invalid_argument before the output is modified.
+     */
     OPENLBM_API void apply(const double* x, double* y) const;
 
-    /** Apply L(x) -> y (State wrapper). */
+    /** Apply L(x) -> y (State wrapper; x and y must be distinct). */
     OPENLBM_API void apply(const State& x, State& y) const;
 
     /**
      * Apply L(x) -> y with additive n=0 surface-pressure gauge pinning
      * (-pi0_damping_ * x_pi[0] when cfg_.pi_damping <= 1e-12) for steady-state Krylov solves.
+     * The input and output ranges must be disjoint, as for apply().
      */
     OPENLBM_API void apply_steady(const double* x, double* y) const;
 
@@ -81,7 +84,9 @@ public:
         return (cfg_.pi_damping <= 1e-12) ? pi0_damping_ : 0.0;
     }
 
-    /** Apply L(x) + f -> y (State wrapper). */
+    /** Apply L(x) + f -> y. Inputs x and f may be the same State; passing either as y
+     * throws std::invalid_argument before the output is modified.
+     */
     OPENLBM_API void apply_with_forcing(const State& x, const State& f, State& y) const;
 
     /**
