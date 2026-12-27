@@ -14,15 +14,24 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from numbers import Integral, Real
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from ._legacy_pressure import pressure_log_from_physical, pressure_physical_from_log
+from .legacy_time import _UNSET, _resolve_alias, _UnsetType
 from .model import MAX_NLEV, MAX_TRUNCATION
 
 if TYPE_CHECKING:
+    from numpy.typing import ArrayLike
+
     from .model import DryLBM
+
+__all__ = [
+    "LegacyDailySample",
+    "LegacyTimeHistory",
+    "LegacyTwoLevelTime",
+]
 
 _DAY = 86400
 _BETA = 0.05 / (1.0 - 0.05)
@@ -162,20 +171,22 @@ class LegacyTwoLevelTime:
         self,
         *,
         truncation: int,
-        delta: int,
+        dt: int | _UnsetType = _UNSET,
+        delta: int | _UnsetType = _UNSET,
         radius: float,
-        hydro,
-        temperature_divergence,
-        pressure_geopotential,
-        sigma_thickness,
-        rayleigh_vor,
-        rayleigh_div,
-        newtonian_T,
-        basic_pressure_pa,
+        hydro: ArrayLike,
+        temperature_divergence: ArrayLike,
+        pressure_geopotential: ArrayLike,
+        sigma_thickness: ArrayLike,
+        rayleigh_vor: ArrayLike,
+        rayleigh_div: ArrayLike,
+        newtonian_T: ArrayLike,
+        basic_pressure_pa: ArrayLike,
         synthesize_log_pressure: Callable[[np.ndarray], np.ndarray],
         analyze_log_pressure: Callable[[np.ndarray], np.ndarray],
         max_factor_bytes: int = 64 * 1024**2,
     ) -> None:
+        dt_val = _resolve_alias(dt, delta, canonical_name="dt", alias_name="delta")
         if (
             isinstance(truncation, (bool, np.bool_))
             or not isinstance(truncation, Integral)
@@ -183,12 +194,14 @@ class LegacyTwoLevelTime:
         ):
             raise ValueError("truncation is outside the public model's valid bounds")
         if (
-            isinstance(delta, (bool, np.bool_))
-            or not isinstance(delta, Integral)
-            or not 0 < delta < _DAY
-            or _DAY % delta
+            isinstance(dt_val, (bool, np.bool_))
+            or not isinstance(dt_val, Integral)
+            or not 0 < dt_val < _DAY
+            or _DAY % dt_val
         ):
-            raise ValueError("delta must be a positive integer number of seconds dividing a day")
+            raise ValueError(
+                "dt (delta) must be a positive integer number of seconds dividing a day"
+            )
         if isinstance(radius, (bool, np.bool_)) or not isinstance(radius, Real):
             raise ValueError("radius must be positive and finite")
         try:
@@ -198,7 +211,7 @@ class LegacyTwoLevelTime:
         if not math.isfinite(r) or r <= 0.0:
             raise ValueError("radius must be positive and finite")
         self._truncation: int = int(truncation)
-        self._delta: int = int(delta)
+        self._delta: int = int(dt_val)
         self._steps_per_day: int = _DAY // self.delta
         self._h: np.ndarray = _readonly(_copy_f64(hydro, "hydro"))
         if (
@@ -292,6 +305,10 @@ class LegacyTwoLevelTime:
         return self._truncation
 
     @property
+    def dt(self) -> int:
+        return self._delta
+
+    @property
     def delta(self) -> int:
         return self._delta
 
@@ -313,7 +330,14 @@ class LegacyTwoLevelTime:
         return self._factor_bytes
 
     @classmethod
-    def from_model(cls, model: DryLBM, *, delta: int, **split):
+    def from_model(
+        cls,
+        model: DryLBM,
+        *,
+        dt: int | _UnsetType = _UNSET,
+        delta: int | _UnsetType = _UNSET,
+        **split: Any,
+    ) -> LegacyTwoLevelTime:
         """Bind to a fixed model's public scalar transforms and basic pressure.
 
         The caller supplies the split coefficients explicitly in the
@@ -321,10 +345,11 @@ class LegacyTwoLevelTime:
         grid during a trajectory. The model's operator, physics and
         forcing are not modified or inferred.
         """
+        dt_val = _resolve_alias(dt, delta, canonical_name="dt", alias_name="delta")
         basic = model.get_basic_state()
         result = cls(
             truncation=model.truncation,
-            delta=delta,
+            dt=dt_val,
             basic_pressure_pa=basic["ps"],
             synthesize_log_pressure=model.spec_to_grid_2d,
             analyze_log_pressure=model.grid_to_spec_2d,
@@ -348,7 +373,7 @@ class LegacyTwoLevelTime:
         pi = _copy_f64(self._synthesize(coeff), "synthesized log pressure", self._base.shape)
         return pressure_physical_from_log(self._base, pi)
 
-    def start(self, initial_spec=None):
+    def start(self, initial_spec: ArrayLike | None = None) -> LegacyTimeHistory:
         """Make independent previous/current states at nominal time zero."""
         if initial_spec is None:
             x = np.zeros(self.state_size)
@@ -448,7 +473,11 @@ class LegacyTwoLevelTime:
             raise FloatingPointError("historical midpoint produced a nonfinite state")
         return out.ravel()
 
-    def advance(self, state: LegacyTimeHistory, continuous_tendency: np.ndarray):
+    def advance(
+        self,
+        state: LegacyTimeHistory,
+        continuous_tendency: ArrayLike,
+    ) -> LegacyTimeHistory:
         """Advance one historical stage; leave every input history untouched.
 
         During bootstrap previous stays unchanged and nominal_step stays zero.
@@ -493,7 +522,12 @@ class LegacyTwoLevelTime:
             self._owner,
         )
 
-    def sample_clock(self, state: LegacyTimeHistory, *, total_days: int):
+    def sample_clock(
+        self,
+        state: LegacyTimeHistory,
+        *,
+        total_days: int,
+    ) -> LegacyDailySample | None:
         """Describe the old daily pre-step sample, or None at the terminal time.
 
         Sampling is only defined once the two startup stages are complete.
