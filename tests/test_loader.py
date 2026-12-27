@@ -1037,6 +1037,7 @@ def test_pyproject_configures_windows_delvewheel_repair() -> None:
     win = cibw["windows"]
     assert "delvewheel==1.13.4" in win["before-build"]
     assert "pefile==2024.8.26" in win["before-build"]
+    assert "capstone==5.0.9" in win["before-build"]
     repair_cmd = win["repair-wheel-command"]
     assert ".github/scripts/repair_windows_wheel.py" in repair_cmd
     repair = (REPO_ROOT / ".github/scripts/repair_windows_wheel.py").read_text(encoding="utf-8")

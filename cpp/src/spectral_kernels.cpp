@@ -2,12 +2,14 @@
 #define OPENLBM_KERNEL_NAMESPACE baseline
 #endif
 
+#include "baseline_isa_guard.hpp"
+
 #if defined(OPENLBM_AVX2_ANALYSIS_PANELS_TU) || defined(OPENLBM_AVX2_ANALYSIS_PACKED_TU)
 #define OPENLBM_AVX2_ANALYSIS_OPTIN_TU 1
 #endif
 
-#include "spectral_kernels.hpp"
 #include "openlbm/portability.hpp"
+#include "spectral_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
