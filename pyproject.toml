@@ -8,7 +8,32 @@ version = "0.2.0"
 description = "High-performance C++20/Python Dry Linear Baroclinic Model (LBM) with matrix-free Krylov solver and NetCDF/GRIB2 I/O"
 readme = "README.md"
 license = {file = "LICENSE"}
-classifiers = ["License :: OSI Approved :: MIT License"]
+authors = [{name = "zsy1207"}]
+keywords = [
+    "atmospheric-science",
+    "climate",
+    "meteorology",
+    "linear-baroclinic-model",
+    "lbm",
+    "spectral-model",
+    "netcdf",
+    "grib2",
+]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+    "Topic :: Scientific/Engineering :: Physics",
+]
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
@@ -16,6 +41,12 @@ dependencies = [
     "xarray>=2023.1",
     "eccodes>=2.43.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/zsy1207/OpenLBM"
+Repository = "https://github.com/zsy1207/OpenLBM"
+Documentation = "https://github.com/zsy1207/OpenLBM#documentation-index"
+Issues = "https://github.com/zsy1207/OpenLBM/issues"
 
 [project.optional-dependencies]
 # Preserve extra names for compatibility; these dependencies are now defaults.
