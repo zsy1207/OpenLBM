@@ -266,6 +266,7 @@ openlbm_destroy
 openlbm_experimental_weak_ft_damping_profiles
 openlbm_free_prepared_basic_state
 openlbm_get_basic_state_grid
+openlbm_get_config_v2
 openlbm_get_damping_profiles
 openlbm_get_grid
 openlbm_get_hdiff_momentum_mode
@@ -282,10 +283,13 @@ openlbm_grid_to_spec_2d
 openlbm_grid_to_spec_3d
 openlbm_integrate_grid
 openlbm_integrate_grid_ex
+openlbm_integrate_grid_from_state_ex
 openlbm_integrate_skips_null_info
 openlbm_integrate_spec
 openlbm_integrate_spec_ex
+openlbm_is_basic_state_rest
 openlbm_is_grid_quadratic
+openlbm_is_transient_only
 openlbm_last_error
 openlbm_memory_bytes
 openlbm_prepare_basic_state_grid_checked
@@ -313,7 +317,7 @@ openlbm_vordiv_to_uv""".split()
 
 
 def test_public_c_abi_inventory():
-    assert len(EXPECTED_C_EXPORTS) == 56
+    assert len(EXPECTED_C_EXPORTS) == 60
     assert set(_load().expected_c_exports()) == EXPECTED_C_EXPORTS
 
 
