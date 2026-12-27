@@ -107,10 +107,9 @@ python -c "import numpy as np; from openlbm import DryLBM, write_netcdf; m = Dry
 # Solve steady linear response from NetCDF4 or GRIB2 forcing (and optional --basic-state)
 openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --restart 60
 
-# Override vertical physics, momentum hyper-diffusion, preconditioner memory budget, or pi damping
+# Solve with an explicit basic state and momentum hyper-diffusion mode
 openlbm solve --basic-state basic_state.nc --forcing forcing.nc --output response.nc \
-  --vertical-scheme simmons_burridge --hdiff-momentum-mode shifted \
-  --precond-max-bytes 268435456 --pi-damping 1e-6
+  --hdiff-momentum-mode shifted
 
 # Opt into legacy v0.1 raw Euclidean 2-norm convergence gating when migrating existing tolerances
 openlbm solve -T 21 -L 20 --forcing forcing.nc --output response.nc --tol 1e-9 --residual-norm unscaled
@@ -122,9 +121,18 @@ openlbm integrate -T 21 -L 20 --forcing forcing.nc --output transient.nc --dt 18
 openlbm convert response.nc response.grib2
 ```
 
-Both `openlbm solve` and `openlbm integrate` accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode` (`shifted`, `legacy`, `historical_shifted`), `--precond-max-bytes`, and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary.
-
 If integration produces a non-finite state, residual, or output field, `openlbm integrate` exits with status 2 before writing the output. Any existing output file is preserved. Try reducing `--dt`.
+
+### Development-Source CLI Options (`main`)
+
+When installed from a local development checkout (`python -m pip install -e '.[dev]'`), `openlbm solve` and `openlbm integrate` additionally accept `--vertical-scheme` (`simmons_burridge`, `legacy_midpoint`, `arakawa_suarez`), `--hdiff-momentum-mode historical_shifted`, `--precond-max-bytes`, and `--pi-damping`, and print the active `vertical_scheme` and `hdiff_momentum_mode` in their completion summary (these flags are not yet in the published `v0.2.0` wheel):
+
+```bash
+# Development source (main) only — override vertical physics, preconditioner memory budget, or pi damping
+openlbm solve --basic-state basic_state.nc --forcing forcing.nc --output response.nc \
+  --vertical-scheme simmons_burridge --hdiff-momentum-mode shifted \
+  --precond-max-bytes 268435456 --pi-damping 1e-6
+```
 
 ### Residual Norms, Migration & Stored Metadata
 
