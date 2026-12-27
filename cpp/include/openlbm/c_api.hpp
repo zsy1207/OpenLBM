@@ -627,7 +627,8 @@ OPENLBM_C_API int openlbm_supports_solver_type(int solver_type);
  * steady solution) is distinguished by converged == 0 while pinned_converged == 1
  * (returned via openlbm_solve_steady_spec_ex() / openlbm_solve_steady_spec_with_norm()).
  * - f_spec[state_size]: forcing tendency vector.
- * - x_spec[state_size]: output steady-state spectral perturbation (initialized to 0 internally).
+ * - x_spec[state_size]: output steady-state spectral perturbation. May overlap f_spec; the
+ *   solver captures the forcing before initializing the solution to zero.
  * - tol: unscaled relative residual tolerance ||L(x) + f||_2 / ||f||_2 (<=0 defaults to 1e-8).
  * - max_iter: maximum iterations (<=0 defaults to 200).
  * - restart: GMRES/GCRO-DR Krylov restart dimension m (<=0 defaults to 30; ignored by BiCGSTAB).

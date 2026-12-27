@@ -8,6 +8,9 @@
 
 namespace openlbm {
 
+// For all steady spectral solvers below, f_spec and x_spec each span grid.state_size
+// doubles. Their ranges may overlap; the forcing is captured before x_spec is written.
+
 /**
  * Right-preconditioned flexible GMRES for L(x) + f = 0 (L(x) = -f).
  * Preserves the v0.1 C++ ABI symbol and uses OPENLBM_NORM_UNSCALED (legacy default);
