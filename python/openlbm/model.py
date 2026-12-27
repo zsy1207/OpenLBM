@@ -2658,11 +2658,22 @@ class DryLBM:
 
             shape3 = (self.nlev, self.nlat, self.nlon)
             shape2 = (self.nlat, self.nlon)
+            field_specs: tuple[tuple[str, tuple[int, ...]], ...] = (
+                ("vor", shape3),
+                ("div", shape3),
+                ("u", shape3),
+                ("v", shape3),
+                ("T", shape3),
+                ("ps", shape2),
+            )
 
-            def _check_grid_field(name: str, expected_shape: tuple[int, ...]) -> np.ndarray | None:
+            raw_fields: dict[str, np.ndarray] = {}
+            time_lengths: dict[str, int] = {}
+            static_fields: list[str] = []
+            for name, expected_shape in field_specs:
                 val = present_valid.get(name)
                 if val is None:
-                    return None
+                    continue
                 _reject_xarray_field(val, f"initial_state['{name}']")
                 arr = _unmask_float64(val)
                 if arr.ndim == len(expected_shape) + 1:
@@ -2673,20 +2684,70 @@ class DryLBM:
                             f"{expected_shape}), pass initial_time_index=-1 (or another snapshot "
                             f"index), or slice the dict arrays along axis 0"
                         )
-                    ntime = int(arr.shape[0])
-                    if ntime == 0 or time_index < -ntime or time_index >= ntime:
+                    time_lengths[name] = int(arr.shape[0])
+                elif arr.ndim == len(expected_shape):
+                    static_fields.append(name)
+                raw_fields[name] = arr
+
+            time_val = initial_state.get("time")
+            time_coord_len: int | None = None
+            if time_val is not None:
+                _reject_xarray_field(time_val, "initial_state['time']")
+                time_arr = np.asarray(time_val)
+                if time_arr.ndim == 1:
+                    time_coord_len = int(time_arr.shape[0])
+                elif time_arr.ndim == 0:
+                    if time_lengths:
                         raise ValueError(
-                            f"initial_time_index={time_index} is out of bounds for "
-                            f"initial_state['{name}'] with time dimension of length {ntime}"
+                            "initial_state['time'] must be 1D when time-varying state fields "
+                            f"are provided, got scalar shape {time_arr.shape}"
                         )
+                else:
+                    raise ValueError(
+                        f"initial_state['time'] must be 1D, got shape {time_arr.shape}"
+                    )
+
+            if time_lengths:
+                ref_name, common_ntime = next(iter(time_lengths.items()))
+                for name, ntime in time_lengths.items():
+                    if ntime != common_ntime:
+                        raise ValueError(
+                            f"initial_state time-varying fields have inconsistent time lengths: "
+                            f"initial_state['{ref_name}'] has length {common_ntime}, "
+                            f"while initial_state['{name}'] has length {ntime}"
+                        )
+                if time_coord_len is not None and time_coord_len != common_ntime:
+                    raise ValueError(
+                        f"initial_state['time'] has length {time_coord_len}, which does not match "
+                        f"time-varying field initial_state['{ref_name}'] of length {common_ntime}"
+                    )
+                assert time_index is not None  # noqa: S101
+                if common_ntime == 0 or time_index < -common_ntime or time_index >= common_ntime:
+                    raise ValueError(
+                        f"initial_time_index={time_index} is out of bounds for "
+                        f"initial_state time dimension of length {common_ntime}"
+                    )
+            elif time_coord_len is not None and time_coord_len != 1:
+                raise ValueError(
+                    f"initial_state['time'] has length {time_coord_len}, which is inconsistent "
+                    f"with single-snapshot state fields without a time dimension"
+                )
+
+            if time_index is not None and time_index not in (0, -1):
+                for name in static_fields:
+                    raise ValueError(
+                        f"initial_time_index={time_index} cannot be applied to "
+                        f"single-snapshot field initial_state['{name}'] without a time "
+                        f"dimension"
+                    )
+
+            def _check_grid_field(name: str, expected_shape: tuple[int, ...]) -> np.ndarray | None:
+                arr = raw_fields.get(name)
+                if arr is None:
+                    return None
+                if name in time_lengths:
+                    assert time_index is not None  # noqa: S101
                     arr = arr[time_index]
-                elif arr.ndim == len(expected_shape) and time_index is not None:
-                    if time_index not in (0, -1):
-                        raise ValueError(
-                            f"initial_time_index={time_index} cannot be applied to "
-                            f"single-snapshot field initial_state['{name}'] without a time "
-                            f"dimension"
-                        )
                 if arr.shape != expected_shape:
                     raise ValueError(
                         f"initial_state['{name}'] must have shape {expected_shape}, got {arr.shape}"

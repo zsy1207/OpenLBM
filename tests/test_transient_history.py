@@ -3202,6 +3202,96 @@ def test_integrate_restart_multistep_dict_and_error_hint() -> None:
         )
         np.testing.assert_allclose(res_single_neg["T"], res_single_zero["T"])
 
+        # Static-field dict with scalar or length-1 time succeeds, multi-step time is rejected
+        res_single_t1 = model.integrate(
+            initial_state={**single, "time": np.array([traj["time"][-1]])},
+            initial_time_index=-1,
+            dt=1800.0,
+            nsteps=1,
+        )
+        np.testing.assert_array_equal(res_single_t1["T"], res_single_neg["T"])
+        res_single_tscalar = model.integrate(
+            initial_state={**single, "time": float(traj["time"][-1])},
+            dt=1800.0,
+            nsteps=1,
+        )
+        np.testing.assert_array_equal(res_single_tscalar["T"], res_single_neg["T"])
+        with pytest.raises(ValueError, match=r"initial_state\['time'\].*inconsistent"):
+            model.integrate(
+                initial_state={**single, "time": traj["time"]},
+                initial_time_index=-1,
+                dt=1800.0,
+                nsteps=1,
+            )
+
+        # Inconsistent time-varying field lengths (e.g. T shortened to 2 steps, others 3)
+        # must be rejected for both negative and positive indices
+        short_T_traj = {**traj, "T": traj["T"][:2]}
+        for idx in (-1, -2, 0, 1):
+            with pytest.raises(ValueError, match="inconsistent time lengths"):
+                model.integrate(
+                    initial_state=short_T_traj,
+                    initial_time_index=idx,
+                    dt=1800.0,
+                    nsteps=2,
+                )
+
+        # Time-varying field mismatch without a time coordinate is also rejected
+        short_T_no_time = {
+            "u": traj["u"],
+            "v": traj["v"],
+            "T": traj["T"][:2],
+            "ps": traj["ps"],
+        }
+        for idx in (-1, 0, 1):
+            with pytest.raises(ValueError, match="inconsistent time lengths"):
+                model.integrate(
+                    initial_state=short_T_no_time,
+                    initial_time_index=idx,
+                    dt=1800.0,
+                    nsteps=1,
+                )
+
+        # Provided time coordinate length mismatch is rejected for positive and negative indices
+        bad_time_traj = {**traj, "time": traj["time"][:2]}
+        for idx in (-1, 0, 1):
+            with pytest.raises(ValueError, match=r"initial_state\['time'\].*does not match"):
+                model.integrate(
+                    initial_state=bad_time_traj,
+                    initial_time_index=idx,
+                    dt=1800.0,
+                    nsteps=1,
+                )
+
+        # Scalar or 2D time coordinate with time-varying fields is rejected
+        with pytest.raises(ValueError, match=r"initial_state\['time'\].*1D"):
+            model.integrate(
+                initial_state={**traj, "time": 0.0},
+                initial_time_index=-1,
+                dt=1800.0,
+                nsteps=1,
+            )
+        with pytest.raises(ValueError, match=r"initial_state\['time'\].*1D"):
+            model.integrate(
+                initial_state={**traj, "time": np.zeros((3, 1))},
+                initial_time_index=-1,
+                dt=1800.0,
+                nsteps=1,
+            )
+
+        # Valid mixed dict (coherent time-varying fields + static ps) retains static-field behavior
+        mixed_traj = {**traj, "ps": traj["ps"][-1]}
+        res_mixed_last = model.integrate(
+            initial_state=mixed_traj, initial_time_index=-1, dt=1800.0, nsteps=2
+        )
+        res_full_last = model.integrate(
+            initial_state=traj, initial_time_index=-1, dt=1800.0, nsteps=2
+        )
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_array_equal(res_mixed_last[key], res_full_last[key])
+        with pytest.raises(ValueError, match="single-snapshot"):
+            model.integrate(initial_state=mixed_traj, initial_time_index=1, dt=1800.0, nsteps=1)
+
 
 def test_transient_export_preserves_residuals(tmp_path: Path) -> None:
     """to_xarray() and to_netcdf() preserve transient rel_residual and abs_residual attrs."""
