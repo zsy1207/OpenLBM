@@ -20,6 +20,7 @@ jobs:
   build-and-test:
     name: Build and test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -60,18 +61,18 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ runner.os }}-py${{ matrix.python-version }}-ccache-v2-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp', 'tests/*.c') }}
+          key: ${{ runner.os }}-build-ccache-v3-${{ hashFiles('CMakeLists.txt', 'cpp/**', 'tests/*.cpp', 'tests/*.c') }}
           restore-keys: |
-            ${{ runner.os }}-py${{ matrix.python-version }}-ccache-v2-
+            ${{ runner.os }}-build-ccache-v3-
 
       - name: Cache sccache compiler objects (Windows)
         if: runner.os == 'Windows'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.SCCACHE_DIR }}
-          key: ${{ runner.os }}-py${{ matrix.python-version }}-sccache-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp', 'tests/*.c') }}
+          key: ${{ runner.os }}-build-sccache-v2-${{ hashFiles('CMakeLists.txt', 'cpp/**', 'tests/*.cpp', 'tests/*.c') }}
           restore-keys: |
-            ${{ runner.os }}-py${{ matrix.python-version }}-sccache-
+            ${{ runner.os }}-build-sccache-v2-
 
       - name: Install editable package and test extras (Linux)
         if: runner.os == 'Linux'
@@ -123,6 +124,7 @@ jobs:
   cpp-tests:
     name: C++ libraries and CTest (${{ matrix.os }}, ${{ matrix.compiler }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -163,7 +165,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ runner.os }}-cpp-${{ matrix.compiler }}-ccache-v2-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp', 'tests/*.c') }}
+          key: ${{ runner.os }}-cpp-${{ matrix.compiler }}-ccache-v2-${{ hashFiles('CMakeLists.txt', 'cpp/**', 'tests/*.cpp', 'tests/*.c') }}
           restore-keys: |
             ${{ runner.os }}-cpp-${{ matrix.compiler }}-ccache-v2-
 
@@ -172,7 +174,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.SCCACHE_DIR }}
-          key: ${{ runner.os }}-cpp-${{ matrix.compiler }}-sccache-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**', 'tests/*.cpp', 'tests/*.c') }}
+          key: ${{ runner.os }}-cpp-${{ matrix.compiler }}-sccache-${{ hashFiles('CMakeLists.txt', 'cpp/**', 'tests/*.cpp', 'tests/*.c') }}
           restore-keys: |
             ${{ runner.os }}-cpp-${{ matrix.compiler }}-sccache-
 
@@ -227,6 +229,7 @@ jobs:
   build-wheels:
     name: Build and smoke-test wheels and sdist (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -293,7 +296,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ runner.os }}-sdist-ccache-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**') }}
+          key: ${{ runner.os }}-sdist-ccache-${{ hashFiles('CMakeLists.txt', 'cpp/**') }}
           restore-keys: |
             ${{ runner.os }}-sdist-ccache-
 
@@ -302,7 +305,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.SCCACHE_DIR }}
-          key: ${{ runner.os }}-sdist-sccache-${{ hashFiles('CMakeLists.txt', 'pyproject.toml', 'cpp/**') }}
+          key: ${{ runner.os }}-sdist-sccache-${{ hashFiles('CMakeLists.txt', 'cpp/**') }}
           restore-keys: |
             ${{ runner.os }}-sdist-sccache-
 
