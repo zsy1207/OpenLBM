@@ -275,12 +275,18 @@ def main():
     p.add_argument("--dest-dir", type=Path, required=True)
     p.add_argument("--proof", type=Path, default=os.environ.get("OPENLBM_WINDOWS_REPAIR_PROOF"))
     a = p.parse_args()
-    require(a.proof is not None, "a Windows repair proof output is mandatory")
-    require(not a.proof.exists(), "refusing to overwrite Windows repair proof")
-    r = repair(a.wheel, a.dest_dir)
-    with a.proof.open("x", encoding="utf-8") as f:
-        json.dump(r, f, indent=2)
-        f.write("\n")
+    try:
+        require(a.proof is not None, "a Windows repair proof output is mandatory")
+        require(not a.proof.exists(), "refusing to overwrite Windows repair proof")
+        r = repair(a.wheel, a.dest_dir)
+        with a.proof.open("x", encoding="utf-8") as f:
+            json.dump(r, f, indent=2)
+            f.write("\n")
+    except Exception as exc:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            msg = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::error title=Windows wheel repair failed::{msg}", flush=True)
+        raise
 
 
 if __name__ == "__main__":
