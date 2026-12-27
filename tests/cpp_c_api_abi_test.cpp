@@ -763,9 +763,18 @@ void test_v2_grid_sizing_abi() {
         openlbm_destroy(h);
     }
 
+    if constexpr (sizeof(void*) == 8 && sizeof(int) == 4) {
+        static_assert(sizeof(V2Coord160Config) == 160,
+                      "V2Coord160Config must be 160 bytes on LP64");
+        static_assert(sizeof(V2Hdiff168Config) == 168,
+                      "V2Hdiff168Config must be 168 bytes on LP64");
+        static_assert(sizeof(OpenLBMConfigV2) == 176, "OpenLBMConfigV2 must be 176 bytes on LP64");
+    }
+
     // 2. Truncated V2 prefixes (144B base, 160B coord, 168B pre-grid_sizing) at T63 all default
-    //    to LEGACY_POW2 (128x256) and must not read past struct_size.
-    auto check_prefix_legacy_t63 = [](auto& guarded_cfg) {
+    //    to LEGACY_POW2 (128x256) and must not read past struct_size, while 144B/160B default
+    //    hdiff_momentum_mode to LEGACY and 168B defaults hdiff_momentum_mode to SHIFTED.
+    auto check_prefix_legacy_t63 = [](auto& guarded_cfg, int expected_hdiff_mode) {
         std::memset(&guarded_cfg, 0xCC, sizeof(guarded_cfg));
         REQUIRE(openlbm_default_config_v2(reinterpret_cast<OpenLBMConfigV2*>(&guarded_cfg.cfg),
                                           sizeof(guarded_cfg.cfg), 63, 2) == 0);
@@ -777,6 +786,7 @@ void test_v2_grid_sizing_abi() {
         REQUIRE(h != nullptr);
         REQUIRE(openlbm_get_nlat(h) == 128);
         REQUIRE(openlbm_get_nlon(h) == 256);
+        REQUIRE(openlbm_get_hdiff_momentum_mode(h) == expected_hdiff_mode);
         REQUIRE(openlbm_get_grid_sizing_mode(h) == OPENLBM_GRID_SIZING_LEGACY_POW2);
         for (unsigned char b : guarded_cfg.canary) {
             REQUIRE(b == 0xCC);
@@ -789,21 +799,21 @@ void test_v2_grid_sizing_abi() {
             V2BasePrefixConfig cfg;
             unsigned char canary[32];
         } g144;
-        check_prefix_legacy_t63(g144);
+        check_prefix_legacy_t63(g144, OPENLBM_HDIFF_MOMENTUM_LEGACY);
     }
     {
         struct {
             V2Coord160Config cfg;
             unsigned char canary[32];
         } g160;
-        check_prefix_legacy_t63(g160);
+        check_prefix_legacy_t63(g160, OPENLBM_HDIFF_MOMENTUM_LEGACY);
     }
     {
         struct {
             V2Hdiff168Config cfg;
             unsigned char canary[32];
         } g168;
-        check_prefix_legacy_t63(g168);
+        check_prefix_legacy_t63(g168, OPENLBM_HDIFF_MOMENTUM_SHIFTED);
     }
 
     // 3. Full OpenLBMConfigV2 defaults to OPENLBM_GRID_SIZING_SMOOTH (T63 -> 96x192)

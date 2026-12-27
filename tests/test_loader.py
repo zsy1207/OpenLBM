@@ -75,6 +75,15 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         f"Expected 62 C API declarations, found {len(all_decls)}: {all_decls}"
     )
     assert len(set(all_decls)) == 62
+    # Verify exact 61 -> 62 additive C ABI export inventory transition
+    from test_windows_wheel_runtime_proof import (
+        EXPECTED_C_EXPORTS,
+        EXPECTED_C_EXPORTS_PRE_GRID_SIZING,
+    )
+
+    assert len(EXPECTED_C_EXPORTS_PRE_GRID_SIZING) == 61
+    assert set(all_decls) == EXPECTED_C_EXPORTS
+    assert set(all_decls) - EXPECTED_C_EXPORTS_PRE_GRID_SIZING == {"openlbm_get_grid_sizing_mode"}
     for expected_fn in (
         "openlbm_avx2_analysis_packed_enabled",
         "openlbm_avx2_analysis_panels_enabled",
@@ -1117,8 +1126,10 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
     real_core = core.get_lib()
     real_lib = real_core.lib
     legacy_v2_size = core.OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
+    pre_grid_sizing_size = core.OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE
     if ctypes.sizeof(ctypes.c_void_p) == 8:
         assert legacy_v2_size == 160
+        assert pre_grid_sizing_size == 168
         assert ctypes.sizeof(core.OpenLBMConfigV2) == 176
 
     class _Old160ByteV2Proxy:
@@ -1184,18 +1195,14 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
 
     proxy_lib = _Old160ByteV2Proxy(real_lib)
 
-    # First verify the proxy itself reproduces the exact #34 168-byte incompatibility:
-    # - 168-byte LEGACY=1 is rejected as non-zero trailing bytes
-    cfg_168_leg = core.OpenLBMConfigV2()
-    assert (
-        proxy_lib.openlbm_default_config_v2(
-            ctypes.byref(cfg_168_leg), ctypes.sizeof(cfg_168_leg), 1, 2
-        )
-        == 0
-    )
-    cfg_168_leg.hdiff_momentum_mode = int(HdiffMomentumMode.LEGACY)
-    assert proxy_lib.openlbm_create_v2(ctypes.byref(cfg_168_leg)) is None
-    assert b"trailing" in proxy_lib.openlbm_last_error(None)
+    # First verify the proxy itself reproduces the exact #34 trailing-byte rejection
+    # for both the 168-byte pre-grid_sizing layout and the full 176-byte layout:
+    for larger_size in (pre_grid_sizing_size, ctypes.sizeof(core.OpenLBMConfigV2)):
+        cfg_larger = core.OpenLBMConfigV2()
+        assert proxy_lib.openlbm_default_config_v2(ctypes.byref(cfg_larger), larger_size, 1, 2) == 0
+        cfg_larger.hdiff_momentum_mode = int(HdiffMomentumMode.LEGACY)
+        assert proxy_lib.openlbm_create_v2(ctypes.byref(cfg_larger)) is None
+        assert b"trailing" in proxy_lib.openlbm_last_error(None)
     proxy_lib.default_v2_sizes.clear()
     proxy_lib.create_v2_sizes.clear()
 
@@ -1205,10 +1212,12 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
     fake_160_core.has_config_v2 = False
     fake_160_core.has_vertical_grid = False
     fake_160_core.has_hdiff_momentum_mode = False
+    fake_160_core.has_grid_sizing_mode = False
     fake_160_core._bind()
     assert fake_160_core.has_config_v2 is True
     assert fake_160_core.has_vertical_grid is True
     assert fake_160_core.has_hdiff_momentum_mode is False
+    assert fake_160_core.has_grid_sizing_mode is False
 
     import openlbm.model as model_mod
 
@@ -1286,19 +1295,24 @@ def test_drylbm_compat_with_old_160_byte_v2_library(
 
 
 def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
-    """Old V2 C callers (base prefix or #34 160-byte prefix) on the new native library
-    omit hdiff_momentum_mode and must default to LEGACY (preserving prior scientific results),
-    verified via both openlbm_get_hdiff_momentum_mode and physical T=1 momentum damping.
+    """Old V2 C callers (144-byte base, 160-byte #34, and 168-byte pre-grid_sizing prefixes)
+    on the new native library must preserve their exact backward-compatible defaults alongside
+    the new 176-byte layout:
+    - 144B / 160B prefixes: hdiff_momentum_mode=LEGACY, grid_sizing_mode=LEGACY_POW2 (T31 -> 64x128)
+    - 168B prefix:          hdiff_momentum_mode=SHIFTED, grid_sizing_mode=LEGACY_POW2 (T31 -> 64x128)
+    - 176B full layout:     hdiff_momentum_mode=SHIFTED, grid_sizing_mode=SMOOTH (T31 -> 48x96)
     """
     import numpy as np
-    from openlbm import HdiffMomentumMode
+    from openlbm import GridSizingMode, HdiffMomentumMode
 
     real_core = core.get_lib()
     lib = real_core.lib
     assert real_core.has_config_v2 is True
     assert real_core.has_hdiff_momentum_mode is True
+    assert real_core.has_grid_sizing_mode is True
 
-    # Base V2 prefix (up through num_threads) and #34 160-byte prefix (up through allow_aliased_grid)
+    # Base V2 prefix (up through num_threads), #34 160-byte prefix (up through allow_aliased_grid),
+    # 168-byte pre-grid_sizing prefix (up through hdiff_momentum_mode), and full 176-byte layout.
     base_fields = []
     for name, ctype in core.OpenLBMConfigV2._fields_:
         base_fields.append((name, ctype))
@@ -1310,11 +1324,12 @@ def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
 
     base_size = ctypes.sizeof(_BaseV2Prefix)
     coord160_size = core.OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE
+    hdiff168_size = core.OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE
     full_size = ctypes.sizeof(core.OpenLBMConfigV2)
     if ctypes.sizeof(ctypes.c_void_p) == 8:
         assert base_size == 144
         assert coord160_size == 160
-        assert core.OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE == 168
+        assert hdiff168_size == 168
         assert full_size == 176
 
     efold_sec = 86400.0
@@ -1350,6 +1365,7 @@ def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
         T_rate = -float(y[T_idx])
         return vor_rate, div_rate, T_rate
 
+    # 1. 144-byte base and 160-byte #34 prefixes omit both hdiff_momentum_mode and grid_sizing_mode
     for prefix_size in (base_size, coord160_size):
         cfg = core.OpenLBMConfigV2()
         assert lib.openlbm_default_config_v2(ctypes.byref(cfg), prefix_size, 1, 2) == 0
@@ -1365,6 +1381,7 @@ def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
         assert handle
         try:
             assert lib.openlbm_get_hdiff_momentum_mode(handle) == int(HdiffMomentumMode.LEGACY)
+            assert lib.openlbm_get_grid_sizing_mode(handle) == int(GridSizingMode.LEGACY_POW2)
             vor_rate, div_rate, T_rate = _measure_t1_rates(handle)
             assert abs(vor_rate - expected_rate) < 1e-15
             assert abs(div_rate - expected_rate) < 1e-15
@@ -1372,11 +1389,62 @@ def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
         finally:
             lib.openlbm_destroy(handle)
 
-    # Contrast: full 168-byte V2 config initialized by new callers defaults to SHIFTED
+        # At T=31, 144B/160B prefixes default to legacy power-of-two 64x128
+        cfg_t31 = core.OpenLBMConfigV2()
+        assert lib.openlbm_default_config_v2(ctypes.byref(cfg_t31), prefix_size, 31, 2) == 0
+        handle_t31 = lib.openlbm_create_v2(ctypes.byref(cfg_t31))
+        assert handle_t31
+        try:
+            assert lib.openlbm_get_grid_sizing_mode(handle_t31) == int(GridSizingMode.LEGACY_POW2)
+            assert (lib.openlbm_get_nlat(handle_t31), lib.openlbm_get_nlon(handle_t31)) == (64, 128)
+        finally:
+            lib.openlbm_destroy(handle_t31)
+
+    # 2. 168-byte pre-grid_sizing prefix includes hdiff_momentum_mode (defaults to SHIFTED)
+    #    but omits grid_sizing_mode (defaults to LEGACY_POW2, T=31 -> 64x128)
+    cfg_168 = core.OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_168), hdiff168_size, 1, 2) == 0
+    assert cfg_168.struct_size == hdiff168_size
+    assert cfg_168.hdiff_momentum_mode == int(HdiffMomentumMode.SHIFTED)
+    cfg_168.hdiff_order = 2
+    cfg_168.hdiff_efold_sec = efold_sec
+    cfg_168.rayleigh_vor = zeros_p
+    cfg_168.rayleigh_div = zeros_p
+    cfg_168.newtonian_T = zeros_p
+    cfg_168.pi_damping = 0.0
+
+    handle_168 = lib.openlbm_create_v2(ctypes.byref(cfg_168))
+    assert handle_168
+    try:
+        assert lib.openlbm_get_hdiff_momentum_mode(handle_168) == int(HdiffMomentumMode.SHIFTED)
+        assert lib.openlbm_get_grid_sizing_mode(handle_168) == int(GridSizingMode.LEGACY_POW2)
+        vor_rate, div_rate, T_rate = _measure_t1_rates(handle_168)
+        assert abs(vor_rate) < 1e-15
+        assert abs(div_rate) < 1e-15
+        assert abs(T_rate - expected_rate) < 1e-15
+    finally:
+        lib.openlbm_destroy(handle_168)
+
+    cfg_168_t31 = core.OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_168_t31), hdiff168_size, 31, 2) == 0
+    handle_168_t31 = lib.openlbm_create_v2(ctypes.byref(cfg_168_t31))
+    assert handle_168_t31
+    try:
+        assert lib.openlbm_get_hdiff_momentum_mode(handle_168_t31) == int(HdiffMomentumMode.SHIFTED)
+        assert lib.openlbm_get_grid_sizing_mode(handle_168_t31) == int(GridSizingMode.LEGACY_POW2)
+        assert (lib.openlbm_get_nlat(handle_168_t31), lib.openlbm_get_nlon(handle_168_t31)) == (
+            64,
+            128,
+        )
+    finally:
+        lib.openlbm_destroy(handle_168_t31)
+
+    # 3. Full 176-byte V2 config initialized by new callers defaults to SHIFTED + SMOOTH (T=31 -> 48x96)
     cfg_full = core.OpenLBMConfigV2()
     assert lib.openlbm_default_config_v2(ctypes.byref(cfg_full), full_size, 1, 2) == 0
     assert cfg_full.struct_size == full_size
     assert cfg_full.hdiff_momentum_mode == int(HdiffMomentumMode.SHIFTED)
+    assert cfg_full.grid_sizing_mode == int(GridSizingMode.SMOOTH)
     cfg_full.hdiff_order = 2
     cfg_full.hdiff_efold_sec = efold_sec
     cfg_full.rayleigh_vor = zeros_p
@@ -1388,12 +1456,27 @@ def test_old_v2_prefix_with_new_native_defaults_to_legacy() -> None:
     assert handle_full
     try:
         assert lib.openlbm_get_hdiff_momentum_mode(handle_full) == int(HdiffMomentumMode.SHIFTED)
+        assert lib.openlbm_get_grid_sizing_mode(handle_full) == int(GridSizingMode.SMOOTH)
         vor_rate, div_rate, T_rate = _measure_t1_rates(handle_full)
         assert abs(vor_rate) < 1e-15
         assert abs(div_rate) < 1e-15
         assert abs(T_rate - expected_rate) < 1e-15
     finally:
         lib.openlbm_destroy(handle_full)
+
+    cfg_full_t31 = core.OpenLBMConfigV2()
+    assert lib.openlbm_default_config_v2(ctypes.byref(cfg_full_t31), full_size, 31, 2) == 0
+    assert cfg_full_t31.grid_sizing_mode == int(GridSizingMode.SMOOTH)
+    handle_full_t31 = lib.openlbm_create_v2(ctypes.byref(cfg_full_t31))
+    assert handle_full_t31
+    try:
+        assert lib.openlbm_get_grid_sizing_mode(handle_full_t31) == int(GridSizingMode.SMOOTH)
+        assert (lib.openlbm_get_nlat(handle_full_t31), lib.openlbm_get_nlon(handle_full_t31)) == (
+            48,
+            96,
+        )
+    finally:
+        lib.openlbm_destroy(handle_full_t31)
 
 
 def test_opt_in_solvers_fail_explicitly_on_v01_or_unsupported_native_library(
@@ -1660,6 +1743,20 @@ def test_grid_sizing_older_native_library_compatibility(
             return getattr(self._wrapped, name)
 
     proxy_168 = _Old168ByteV2Proxy(real_lib)
+    # Verify the 168-byte proxy itself rejects a 176-byte config with non-zero trailing grid_sizing_mode
+    cfg_176_leg = core.OpenLBMConfigV2()
+    assert (
+        proxy_168.openlbm_default_config_v2(
+            ctypes.byref(cfg_176_leg), ctypes.sizeof(cfg_176_leg), 31, 5
+        )
+        == 0
+    )
+    cfg_176_leg.grid_sizing_mode = int(GridSizingMode.LEGACY_POW2)
+    assert proxy_168.openlbm_create_v2(ctypes.byref(cfg_176_leg)) is None
+    assert b"trailing" in proxy_168.openlbm_last_error(None)
+    proxy_168.default_v2_sizes.clear()
+    proxy_168.create_v2_sizes.clear()
+
     core_168 = object.__new__(core.OpenLBMLib)
     core_168.path = real_core.path
     core_168.lib = proxy_168

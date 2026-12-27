@@ -381,9 +381,17 @@ def test_vertical_config_defaults_and_validation() -> None:
 
     lib = get_lib().lib
 
-    # 1. v0.1 OpenLBMConfig ABI must remain unchanged (128 bytes on LP64) and unified V2 layout (176 bytes)
+    # 1. v0.1 OpenLBMConfig ABI must remain unchanged (128 bytes on LP64) alongside
+    #    preserved 160-byte (pre-hdiff), 168-byte (pre-grid_sizing), and 176-byte (current) V2 layouts
     if ctypes.sizeof(ctypes.c_void_p) == 8 and ctypes.sizeof(ctypes.c_int) == 4:
+        from openlbm.core import (
+            OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE,
+            OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE,
+        )
+
         assert ctypes.sizeof(OpenLBMConfig) == 128
+        assert OPENLBM_CONFIG_V2_PRE_HDIFF_SIZE == 160
+        assert OPENLBM_CONFIG_V2_PRE_GRID_SIZING_SIZE == 168
         assert ctypes.sizeof(OpenLBMConfigV2) == 176
 
     cfg_v1 = OpenLBMConfig()
