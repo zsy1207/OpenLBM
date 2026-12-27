@@ -177,7 +177,15 @@ if(_openlbm_enable_avx2_dispatch)
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
             COMPILE_OPTIONS "-mavx2;-mfma;-fno-lto"
         )
+        set_property(SOURCE cpp/src/solver_kernels_avx2.cpp APPEND PROPERTY
+            COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-fno-loop-unroll-and-jam>"
+        )
     endif()
+endif()
+if(_openlbm_is_x86_64 AND OPENLBM_NATIVE_ARCH)
+    set_property(SOURCE cpp/src/solver_kernels.cpp APPEND PROPERTY
+        COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-fno-loop-unroll-and-jam>"
+    )
 endif()
 
 # The old scalar reduction is contraction-sensitive. Only the canonical portable
