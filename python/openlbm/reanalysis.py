@@ -315,7 +315,7 @@ def _is_surface_anchor_candidate_shape(ds: xr.Dataset, da: xr.DataArray) -> bool
 
 def _inspect_surface_anchor_height(
     ds: xr.Dataset, da: xr.DataArray
-) -> tuple[Literal["height", "none", "invalid"], float | None, str]:
+) -> tuple[Literal["height", "none", "invalid", "ambiguous"], float | None, str]:
     lat_aliases = {a.lower() for a in _LAT_COORD_ALIASES}
     lon_aliases = {a.lower() for a in _LON_COORD_ALIASES}
     time_aliases = {a.lower() for a in _TIME_COORD_ALIASES}
@@ -355,8 +355,9 @@ def _inspect_surface_anchor_height(
             bound_coords.append((cname, coord))
             seen_names.add(cname)
 
-    # 3. Unambiguous single 0D scalar vertical coordinate in da.coords (when none bound above),
+    # 3. Unclaimed 0D scalar vertical coordinate(s) in da.coords (when none bound above),
     #    ignoring scalar coordinates explicitly claimed by other variables' `coordinates` attrs.
+    using_unbound_scalar = False
     if not bound_coords:
         claimed_by_others: set[str] = set()
         for other_name, other_da in ds.data_vars.items():
@@ -380,20 +381,21 @@ def _inspect_surface_anchor_height(
                 continue
             if _classify_vertical_coord(cname, coord) != "other":
                 scalar_vertical.append((cname, coord))
-        if len(scalar_vertical) == 1:
-            bound_coords.append(scalar_vertical[0])
+        if scalar_vertical:
+            scalar_vertical.sort(key=lambda item: item[0])
+            bound_coords.extend(scalar_vertical)
+            using_unbound_scalar = True
 
     if not bound_coords:
         return "none", None, ""
 
-    resolved_heights: list[tuple[str, float, str]] = []
-    for cname, coord in bound_coords:
+    def _evaluate_vertical_coord(cname: str, coord: xr.DataArray) -> tuple[bool, float | None, str]:
         kind = _classify_vertical_coord(cname, coord)
         if kind != "height":
             std_name = coord.attrs.get("standard_name")
             units = coord.attrs.get("units")
             return (
-                "invalid",
+                False,
                 None,
                 f"vertical coordinate '{cname}' (standard_name={std_name!r}, units={units!r}) "
                 "is not a height-above-surface coordinate",
@@ -401,14 +403,14 @@ def _inspect_surface_anchor_height(
         arr = np.asarray(coord.values)
         if arr.size != 1 or not np.issubdtype(arr.dtype, np.number):
             return (
-                "invalid",
+                False,
                 None,
                 f"height coordinate '{cname}' must be a single numeric value",
             )
         raw_val = float(arr.reshape(()).item())
         if not np.isfinite(raw_val):
             return (
-                "invalid",
+                False,
                 None,
                 f"height coordinate '{cname}' is non-finite ({raw_val!r})",
             )
@@ -416,20 +418,57 @@ def _inspect_surface_anchor_height(
         try:
             height_m = _convert_height_to_m(raw_val, units, f"height coordinate '{cname}'")
         except ValueError as exc:
-            return "invalid", None, str(exc)
+            return False, None, str(exc)
         pos_l = str(coord.attrs.get("positive", "")).strip().lower()
         if pos_l == "down":
             height_m = -height_m
         elif pos_l not in {"", "up"}:
             return (
-                "invalid",
+                False,
                 None,
                 f"height coordinate '{cname}' has unsupported "
                 f"positive={coord.attrs.get('positive')!r}",
             )
         pos_suffix = ", positive='down'" if pos_l == "down" else ""
         desc = f"{cname}={raw_val:g} {units} ({height_m:g} m{pos_suffix})"
-        resolved_heights.append((cname, height_m, desc))
+        return True, height_m, desc
+
+    resolved_heights: list[tuple[str, float, str]] = []
+    invalid_reasons: list[str] = []
+    for cname, coord in bound_coords:
+        ok, height_m, detail = _evaluate_vertical_coord(cname, coord)
+        if ok and height_m is not None:
+            resolved_heights.append((cname, height_m, detail))
+        else:
+            if not (using_unbound_scalar and len(bound_coords) > 1):
+                return "invalid", None, detail
+            invalid_reasons.append(detail)
+
+    if using_unbound_scalar and len(bound_coords) > 1:
+        if not resolved_heights:
+            return "invalid", None, invalid_reasons[0]
+        if invalid_reasons:
+            details = "; ".join([*(desc for _, _, desc in resolved_heights), *invalid_reasons])
+            return (
+                "ambiguous",
+                None,
+                f"ambiguous unbound scalar vertical coordinates ({details}); "
+                "bind a coordinate via 'coordinates' attribute or pass explicit "
+                "t2m_var/u10_var/v10_var",
+            )
+        ref_height = resolved_heights[0][1]
+        if any(
+            not np.isclose(h, ref_height, rtol=1e-4, atol=1e-4) for _, h, _ in resolved_heights[1:]
+        ):
+            details = ", ".join(desc for _, _, desc in resolved_heights)
+            return (
+                "ambiguous",
+                None,
+                f"ambiguous unbound scalar height coordinates ({details}); "
+                "bind a coordinate via 'coordinates' attribute or pass explicit "
+                "t2m_var/u10_var/v10_var",
+            )
+        return "height", ref_height, resolved_heights[0][2]
 
     ref_height = resolved_heights[0][1]
     if any(not np.isclose(h, ref_height, rtol=1e-4, atol=1e-4) for _, h, _ in resolved_heights[1:]):
@@ -498,7 +537,7 @@ def _resolve_surface_anchor_var(
                 return cand
             rejected_reasons.append(f"'{cand}' ({detail}, expected {expected_height_m:g} m)")
             rejected_names.add(cand)
-        elif status == "invalid":
+        elif status in {"invalid", "ambiguous"}:
             rejected_reasons.append(f"'{cand}' ({detail})")
             rejected_names.add(cand)
         else:
@@ -522,7 +561,7 @@ def _resolve_surface_anchor_var(
                 exact_height_matches.append(name)
             else:
                 rejected_reasons.append(f"'{name}' ({detail}, expected {expected_height_m:g} m)")
-        elif status == "invalid":
+        elif status in {"invalid", "ambiguous"}:
             rejected_reasons.append(f"'{name}' ({detail})")
         else:
             unspecified_height_matches.append(name)

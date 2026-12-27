@@ -1488,3 +1488,119 @@ def test_prepare_basic_state_cf_height_rejects_wrong_heights_and_ambiguity() -> 
     )
     with pytest.raises(ValueError, match=r"Ambiguous 2 m temperature candidates.*at 2 m"):
         prepare_basic_state(ds_ambig_2m, truncation=7, nlev=5, use_surface_anchors=True)
+
+
+def test_prepare_basic_state_rejects_ambiguous_multiple_scalar_height_coords() -> None:
+    """Unbound air_temperature seeing differing scalar heights is rejected; explicit binding works."""
+    ds_base = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+    ref = prepare_basic_state(ds_base, truncation=7, nlev=20, use_surface_anchors=True)
+
+    ds_cf = ds_base.drop_vars(["t2m", "u10", "v10"]).copy(deep=True)
+    ds_cf["t"].attrs["standard_name"] = "air_temperature"
+    ds_cf["u"].attrs["standard_name"] = "eastward_wind"
+    ds_cf["v"].attrs["standard_name"] = "northward_wind"
+    ds_cf = ds_cf.assign_coords(
+        height_10m=((), 10.0, {"units": "m", "standard_name": "height", "positive": "up"}),
+    )
+    ds_cf["u10"] = (
+        ("latitude", "longitude"),
+        ds_base["u10"].values,
+        {"units": "m s-1", "standard_name": "eastward_wind", "coordinates": "height_10m"},
+    )
+    ds_cf["v10"] = (
+        ("latitude", "longitude"),
+        ds_base["v10"].values,
+        {"units": "m s-1", "standard_name": "northward_wind", "coordinates": "height_10m"},
+    )
+
+    # 1. Unbound 2D air_temperature seeing two differing unclaimed scalar heights (2 m and 100 m)
+    #    must be rejected rather than silently accepted as having "no height".
+    ds_multi_scalar = ds_cf.assign_coords(
+        height_2m=((), 2.0, {"units": "m", "standard_name": "height", "positive": "up"}),
+        height_100m=((), 100.0, {"units": "m", "standard_name": "height", "positive": "up"}),
+    )
+    ds_multi_scalar["temp_unbound"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values - 16.39,
+        {"units": "K", "standard_name": "air_temperature"},
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"No valid 2 m temperature.*temp_unbound.*ambiguous unbound scalar height coordinates",
+    ):
+        prepare_basic_state(ds_multi_scalar, truncation=7, nlev=20, use_surface_anchors=True)
+
+    # 2. Mixed unclaimed scalar height + non-height vertical coordinate is also rejected.
+    ds_mixed_scalar = ds_cf.assign_coords(
+        height_2m=((), 2.0, {"units": "m", "standard_name": "height", "positive": "up"}),
+        plev_sfc=((), 850.0, {"units": "hPa", "standard_name": "air_pressure"}),
+    )
+    ds_mixed_scalar["temp_unbound"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values - 16.39,
+        {"units": "K", "standard_name": "air_temperature"},
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"No valid 2 m temperature.*temp_unbound.*ambiguous unbound scalar vertical coordinates",
+    ):
+        prepare_basic_state(ds_mixed_scalar, truncation=7, nlev=20, use_surface_anchors=True)
+
+    # 3. Valid unambiguous selection is retained:
+    #    (a) Explicit `coordinates="height_2m"` binding succeeds even when `height_100m` is present.
+    ds_bound = ds_multi_scalar.copy(deep=True)
+    ds_bound["temp_unbound"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values,
+        {"units": "K", "standard_name": "air_temperature", "coordinates": "height_2m"},
+    )
+    out_bound = prepare_basic_state(ds_bound, truncation=7, nlev=20, use_surface_anchors=True)
+    for var in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(out_bound[var].values, ref[var].values, rtol=1e-14, atol=1e-14)
+
+    #    (b) Single unclaimed scalar height coordinate (2 m) still succeeds unambiguously.
+    ds_single = ds_cf.assign_coords(
+        height_2m=((), 2.0, {"units": "m", "standard_name": "height", "positive": "up"}),
+    )
+    ds_single["temp_unbound"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values,
+        {"units": "K", "standard_name": "air_temperature"},
+    )
+    out_single = prepare_basic_state(ds_single, truncation=7, nlev=20, use_surface_anchors=True)
+    for var in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(out_single[var].values, ref[var].values, rtol=1e-14, atol=1e-14)
+
+    #    (c) Multiple unclaimed scalar height coordinates that agree in value (2 m and 200 cm)
+    #        still succeed unambiguously.
+    ds_agree = ds_cf.assign_coords(
+        height_2m=((), 2.0, {"units": "m", "standard_name": "height", "positive": "up"}),
+        height_200cm=((), 200.0, {"units": "cm", "standard_name": "height", "positive": "up"}),
+    )
+    ds_agree["temp_unbound"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values,
+        {"units": "K", "standard_name": "air_temperature"},
+    )
+    out_agree = prepare_basic_state(ds_agree, truncation=7, nlev=20, use_surface_anchors=True)
+    for var in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(out_agree[var].values, ref[var].values, rtol=1e-14, atol=1e-14)
+
+    #    (d) Explicit t2m_var disambiguates an unbound variable when caller opts in.
+    ds_explicit = ds_multi_scalar.copy(deep=True)
+    ds_explicit["temp_unbound"] = (
+        ("latitude", "longitude"),
+        ds_base["t2m"].values,
+        {"units": "K", "standard_name": "air_temperature"},
+    )
+    out_explicit = prepare_basic_state(
+        ds_explicit,
+        truncation=7,
+        nlev=20,
+        use_surface_anchors=True,
+        t2m_var="temp_unbound",
+    )
+    for var in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(
+            out_explicit[var].values, ref[var].values, rtol=1e-14, atol=1e-14
+        )
