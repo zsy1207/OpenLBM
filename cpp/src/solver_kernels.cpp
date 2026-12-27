@@ -2,10 +2,11 @@
 #define OPENLBM_KERNEL_NAMESPACE baseline
 #endif
 
-#include "solver_kernels.hpp"
 #include "baseline_isa_guard.hpp"
+
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
+#include "solver_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>

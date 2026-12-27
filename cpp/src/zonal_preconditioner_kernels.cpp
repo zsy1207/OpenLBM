@@ -2,8 +2,9 @@
 #define OPENLBM_KERNEL_NAMESPACE baseline
 #endif
 
-#include "zonal_preconditioner_kernels.hpp"
 #include "baseline_isa_guard.hpp"
+
+#include "zonal_preconditioner_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>

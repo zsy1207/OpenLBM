@@ -103,14 +103,17 @@ def _make_case(tmp_path: Path, *, mangled: bool = False, minor: int = 44, patch:
             **{"openlbm.libs/" + name: {"size_of_image": 4096, "imports": {}} for name in RUNTIMES},
         },
         "isa_isolation": {
+            "base_section": ".lbmbase",
             "avx2_section": ".lbmavx2",
-            "exec_sections": [".lbmavx2", ".text"],
+            "exec_sections": [".lbmavx2", ".lbmbase", ".text"],
+            "audited_sections": [".lbmavx2", ".lbmbase"],
+            "crt_text_mode": "static-crt-isolated",
             "coverage_status": "complete",
             "exec_bytes_total": 4096,
             "exec_bytes_decoded": 4096,
             "exec_bytes_skipped": 0,
             "exec_bytes_uncovered": 0,
-            "text_instructions": 1200,
+            "base_instructions": 1200,
             "avx2_instructions": 400,
             "avx2_ymm_instructions": 120,
             "avx2_fma_instructions": 45,
@@ -629,6 +632,8 @@ def _mock_disasm_pe(
     *,
     sections: list[tuple[bytes, int, bytes, int]],
     export_in_avx2: bool = False,
+    export_in_text: bool = False,
+    imports: tuple[str, ...] = ("KERNEL32.dll", "vcomp140.dll"),
 ):
     """Build a synthetic PE32+ image object backed by real x86-64 machine code bytes."""
     import sys
@@ -656,23 +661,32 @@ def _mock_disasm_pe(
         return None
 
     text_sec = next((s for s in pe_sections if s.Name.rstrip(b"\x00") == b".text"), pe_sections[0])
+    base_sec = next((s for s in pe_sections if s.Name.rstrip(b"\x00") == b".lbmbase"), text_sec)
     avx2_sec = next((s for s in pe_sections if s.Name.rstrip(b"\x00") == b".lbmavx2"), None)
     exports = [
         Obj(
             name=name.encode(),
             ordinal=i + 1,
             forwarder=None,
-            address=text_sec.VirtualAddress + (i % max(len(text_sec.get_data(0, 1024)), 1)),
+            address=base_sec.VirtualAddress + (i % max(len(base_sec.get_data(0, 1024)), 1)),
         )
         for i, name in enumerate(sorted(EXPECTED_C_EXPORTS))
     ]
     if export_in_avx2 and avx2_sec is not None:
         exports[0].address = avx2_sec.VirtualAddress
+    if export_in_text:
+        exports[0].address = text_sec.VirtualAddress
 
     image = Obj(
         FILE_HEADER=Obj(Machine=0x8664),
-        OPTIONAL_HEADER=Obj(Magic=0x20B, SizeOfImage=0x10000, ImageBase=0x180000000),
+        OPTIONAL_HEADER=Obj(
+            Magic=0x20B,
+            SizeOfImage=0x10000,
+            ImageBase=0x180000000,
+            AddressOfEntryPoint=text_sec.VirtualAddress,
+        ),
         sections=pe_sections,
+        DIRECTORY_ENTRY_IMPORT=[Obj(dll=name.encode(), imports=[]) for name in imports],
         DIRECTORY_ENTRY_EXPORT=Obj(
             symbols=exports,
             struct=Obj(NumberOfFunctions=len(exports), NumberOfNames=len(exports)),
@@ -693,27 +707,33 @@ _AVX2_FMA_CODE = bytes.fromhex(
 _AVX2_NO_FMA_CODE = bytes.fromhex("c5fd58c1c5f877c3")  # vaddpd ymm0, ymm0, ymm1; vzeroupper; ret
 
 
-def test_pe_isa_audit_passes_clean_text_and_lbmavx2(monkeypatch):
+def test_pe_isa_audit_passes_clean_static_crt_lbmbase_and_lbmavx2(monkeypatch):
     pytest.importorskip("capstone")
     module = _load()
+    # Static-CRT (/MT) .text contains Microsoft CRT runtime-dispatched AVX2/FMA3 routines,
+    # while OpenLBM baseline code in .lbmbase is strictly SSE2 and AVX2 code is in .lbmavx2.
     _mock_disasm_pe(
         monkeypatch,
         sections=[
-            (b".text", 0x1000, _SSE2_CODE, 0x60000020),
-            (b".lbmavx2", 0x2000, _AVX2_FMA_CODE, 0x60000020),
-            (b".rdata", 0x3000, b"\xc5\xfd\x58\xc1", 0x40000040),  # non-executable data ignored
+            (b".text", 0x1000, _AVX2_FMA_CODE, 0x60000020),
+            (b".lbmbase", 0x2000, _SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x3000, _AVX2_FMA_CODE, 0x60000020),
+            (b".rdata", 0x4000, b"\xc5\xfd\x58\xc1", 0x40000040),  # non-executable data ignored
         ],
     )
     summary = module.audit_pe_x86_64_isa_isolation(b"synthetic")
     assert summary == {
+        "base_section": ".lbmbase",
         "avx2_section": ".lbmavx2",
-        "exec_sections": [".lbmavx2", ".text"],
+        "exec_sections": [".lbmavx2", ".lbmbase", ".text"],
+        "audited_sections": [".lbmavx2", ".lbmbase"],
+        "crt_text_mode": "static-crt-isolated",
         "coverage_status": "complete",
         "exec_bytes_total": len(_SSE2_CODE) + len(_AVX2_FMA_CODE),
         "exec_bytes_decoded": len(_SSE2_CODE) + len(_AVX2_FMA_CODE),
         "exec_bytes_skipped": 0,
         "exec_bytes_uncovered": 0,
-        "text_instructions": 2,
+        "base_instructions": 2,
         "avx2_instructions": 4,
         "avx2_ymm_instructions": 2,
         "avx2_fma_instructions": 1,
@@ -721,12 +741,58 @@ def test_pe_isa_audit_passes_clean_text_and_lbmavx2(monkeypatch):
     }
 
 
+def test_pe_isa_audit_dynamic_crt_audits_text_and_rejects_text_leak(monkeypatch):
+    pytest.importorskip("capstone")
+    module = _load()
+    _mock_disasm_pe(
+        monkeypatch,
+        sections=[
+            (b".text", 0x1000, _SSE2_CODE, 0x60000020),
+            (b".lbmbase", 0x2000, _SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x3000, _AVX2_FMA_CODE, 0x60000020),
+        ],
+        imports=("KERNEL32.dll", "VCRUNTIME140.dll", "vcomp140.dll"),
+    )
+    summary = module.audit_pe_x86_64_isa_isolation(b"synthetic")
+    assert summary["crt_text_mode"] == "dynamic-crt-audited"
+    assert summary["audited_sections"] == [".lbmavx2", ".lbmbase", ".text"]
+
+    _mock_disasm_pe(
+        monkeypatch,
+        sections=[
+            (b".text", 0x1000, _AVX2_FMA_CODE, 0x60000020),
+            (b".lbmbase", 0x2000, _SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x3000, _AVX2_FMA_CODE, 0x60000020),
+        ],
+        imports=("KERNEL32.dll", "VCRUNTIME140.dll", "vcomp140.dll"),
+    )
+    with pytest.raises(RuntimeError, match=r"\.text.*vaddpd"):
+        module.audit_pe_x86_64_isa_isolation(b"synthetic")
+
+
+def test_pe_isa_audit_rejects_missing_lbmbase_section(monkeypatch):
+    pytest.importorskip("capstone")
+    module = _load()
+    _mock_disasm_pe(
+        monkeypatch,
+        sections=[
+            (b".text", 0x1000, _SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x2000, _AVX2_FMA_CODE, 0x60000020),
+        ],
+    )
+    with pytest.raises(RuntimeError, match=r"missing dedicated \.lbmbase section"):
+        module.audit_pe_x86_64_isa_isolation(b"synthetic")
+
+
 def test_pe_isa_audit_rejects_missing_lbmavx2_section(monkeypatch):
     pytest.importorskip("capstone")
     module = _load()
     _mock_disasm_pe(
         monkeypatch,
-        sections=[(b".text", 0x1000, _SSE2_CODE, 0x60000020)],
+        sections=[
+            (b".text", 0x1000, _SSE2_CODE, 0x60000020),
+            (b".lbmbase", 0x2000, _SSE2_CODE, 0x60000020),
+        ],
     )
     with pytest.raises(RuntimeError, match=r"missing dedicated \.lbmavx2 section"):
         module.audit_pe_x86_64_isa_isolation(b"synthetic")
@@ -739,7 +805,8 @@ def test_pe_isa_audit_rejects_missing_fma_in_lbmavx2(monkeypatch):
         monkeypatch,
         sections=[
             (b".text", 0x1000, _SSE2_CODE, 0x60000020),
-            (b".lbmavx2", 0x2000, _AVX2_NO_FMA_CODE, 0x60000020),
+            (b".lbmbase", 0x2000, _SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x3000, _AVX2_NO_FMA_CODE, 0x60000020),
         ],
     )
     with pytest.raises(RuntimeError, match=r"expected YMM\+FMA instructions in \.lbmavx2"):
@@ -753,11 +820,28 @@ def test_pe_isa_audit_rejects_export_inside_lbmavx2(monkeypatch):
         monkeypatch,
         sections=[
             (b".text", 0x1000, _SSE2_CODE, 0x60000020),
-            (b".lbmavx2", 0x2000, _AVX2_FMA_CODE, 0x60000020),
+            (b".lbmbase", 0x2000, _SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x3000, _AVX2_FMA_CODE, 0x60000020),
         ],
         export_in_avx2=True,
     )
     with pytest.raises(RuntimeError, match=r"DLL export resides inside \.lbmavx2"):
+        module.audit_pe_x86_64_isa_isolation(b"synthetic")
+
+
+def test_pe_isa_audit_rejects_c_abi_export_outside_lbmbase(monkeypatch):
+    pytest.importorskip("capstone")
+    module = _load()
+    _mock_disasm_pe(
+        monkeypatch,
+        sections=[
+            (b".text", 0x1000, _SSE2_CODE, 0x60000020),
+            (b".lbmbase", 0x2000, _SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x3000, _AVX2_FMA_CODE, 0x60000020),
+        ],
+        export_in_text=True,
+    )
+    with pytest.raises(RuntimeError, match=r"C ABI export must reside inside \.lbmbase"):
         module.audit_pe_x86_64_isa_isolation(b"synthetic")
 
 
@@ -784,11 +868,12 @@ def test_pe_isa_audit_rejects_disallowed_instructions_outside_lbmavx2(
     _mock_disasm_pe(
         monkeypatch,
         sections=[
-            (b".text", 0x1000, leaked_code, 0x60000020),
-            (b".lbmavx2", 0x2000, _AVX2_FMA_CODE, 0x60000020),
+            (b".text", 0x1000, _SSE2_CODE, 0x60000020),
+            (b".lbmbase", 0x2000, leaked_code, 0x60000020),
+            (b".lbmavx2", 0x3000, _AVX2_FMA_CODE, 0x60000020),
         ],
     )
-    with pytest.raises(RuntimeError, match=rf"\.text.*{expected_mnemonic}"):
+    with pytest.raises(RuntimeError, match=rf"\.lbmbase.*{expected_mnemonic}"):
         module.audit_pe_x86_64_isa_isolation(b"synthetic")
 
 
@@ -799,8 +884,9 @@ def test_pe_isa_audit_rejects_leak_in_extra_exec_section(monkeypatch):
         monkeypatch,
         sections=[
             (b".text", 0x1000, _SSE2_CODE, 0x60000020),
-            (b".lbmavx2", 0x2000, _AVX2_FMA_CODE, 0x60000020),
-            (b".text2", 0x3000, bytes.fromhex("0f38f000c3"), 0x60000020),
+            (b".lbmbase", 0x2000, _SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x3000, _AVX2_FMA_CODE, 0x60000020),
+            (b".text2", 0x4000, bytes.fromhex("0f38f000c3"), 0x60000020),
         ],
     )
     with pytest.raises(RuntimeError, match=r"\.text2.*movbe"):
@@ -819,8 +905,8 @@ def test_pe_isa_audit_fails_closed_when_capstone_missing(monkeypatch):
 @pytest.mark.parametrize(
     "label,section_name,bad_code",
     [
-        ("invalid-opcode-in-text", b".text", _SSE2_CODE + bytes.fromhex("06") + b"\xc3"),
-        ("truncated-vex-in-text", b".text", _SSE2_CODE + bytes.fromhex("c4e2")),
+        ("invalid-opcode-in-lbmbase", b".lbmbase", _SSE2_CODE + bytes.fromhex("06") + b"\xc3"),
+        ("truncated-vex-in-lbmbase", b".lbmbase", _SSE2_CODE + bytes.fromhex("c4e2")),
         ("invalid-opcode-in-lbmavx2", b".lbmavx2", _AVX2_FMA_CODE + bytes.fromhex("06")),
     ],
 )
@@ -830,10 +916,11 @@ def test_pe_isa_audit_rejects_incomplete_disassembly_skipped_bytes(
     pytest.importorskip("capstone")
     module = _load()
     sections = [
-        (b".text", 0x1000, bad_code if section_name == b".text" else _SSE2_CODE, 0x60000020),
+        (b".text", 0x1000, _SSE2_CODE, 0x60000020),
+        (b".lbmbase", 0x2000, bad_code if section_name == b".lbmbase" else _SSE2_CODE, 0x60000020),
         (
             b".lbmavx2",
-            0x2000,
+            0x3000,
             bad_code if section_name == b".lbmavx2" else _AVX2_FMA_CODE,
             0x60000020,
         ),
@@ -852,7 +939,8 @@ def test_pe_isa_audit_rejects_early_disassembly_stop(monkeypatch):
         monkeypatch,
         sections=[
             (b".text", 0x1000, _SSE2_CODE, 0x60000020),
-            (b".lbmavx2", 0x2000, _AVX2_FMA_CODE, 0x60000020),
+            (b".lbmbase", 0x2000, _SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x3000, _AVX2_FMA_CODE, 0x60000020),
         ],
     )
 
@@ -861,14 +949,14 @@ def test_pe_isa_audit_rejects_early_disassembly_stop(monkeypatch):
             self.skipdata = False
 
         def disasm_lite(self, code: bytes, offset: int):
-            if offset == 0x1000:
+            if offset == 0x2000:
                 # Stop after the first instruction, leaving the trailing `ret` uncovered.
-                return [(0x1000, 4, "addpd", "xmm0, xmm1")]
+                return [(0x2000, 4, "addpd", "xmm0, xmm1")]
             return [
-                (0x2000, 4, "vaddpd", "ymm0, ymm0, ymm1"),
-                (0x2004, 5, "vfmadd231pd", "ymm0, ymm1, ymm2"),
-                (0x2009, 3, "vzeroupper", ""),
-                (0x200C, 1, "ret", ""),
+                (0x3000, 4, "vaddpd", "ymm0, ymm0, ymm1"),
+                (0x3004, 5, "vfmadd231pd", "ymm0, ymm1, ymm2"),
+                (0x3009, 3, "vzeroupper", ""),
+                (0x300C, 1, "ret", ""),
             ]
 
     monkeypatch.setitem(

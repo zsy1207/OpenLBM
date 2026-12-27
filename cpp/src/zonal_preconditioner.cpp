@@ -1,5 +1,6 @@
-#include "zonal_preconditioner.hpp"
 #include "baseline_isa_guard.hpp"
+
+#include "zonal_preconditioner.hpp"
 
 #include <algorithm>
 #include <cmath>

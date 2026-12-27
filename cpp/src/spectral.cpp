@@ -1,7 +1,8 @@
-#include "openlbm/spectral.hpp"
 #include "baseline_isa_guard.hpp"
+
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
+#include "openlbm/spectral.hpp"
 #include "spectral_kernels.hpp"
 
 #include <algorithm>

@@ -25,6 +25,7 @@ NATIVE = "openlbm/openlbm.dll"
 RUNTIMES = frozenset({"vcomp140.dll"})
 RUNTIME_MODE = "static-crt-c-abi-only"
 RUNTIME_MEMBERS = {name: f"openlbm.libs/{name}" for name in RUNTIMES}
+BASE_SECTION_NAME = ".lbmbase"
 AVX2_SECTION_NAME = ".lbmavx2"
 _IMAGE_SCN_MEM_EXECUTE = 0x20000000
 _YMM_ZMM_RE = re.compile(r"\b[yz]mm\d+\b")
@@ -297,12 +298,25 @@ def audit_pe_x86_64_isa_isolation(
 
     require(".text" in exec_sections, "missing .text executable PE section")
     require(
+        BASE_SECTION_NAME in exec_sections,
+        f"x86_64 PE ISA isolation proof unavailable: missing dedicated {BASE_SECTION_NAME} section",
+    )
+    require(
         AVX2_SECTION_NAME in exec_sections,
         f"x86_64 PE ISA isolation proof unavailable: missing dedicated {AVX2_SECTION_NAME} section",
     )
     require(exec_sections[".text"][1] > 0, "empty .text executable PE section")
+    base_rva, base_size, _ = exec_sections[BASE_SECTION_NAME]
+    require(base_size > 0, f"empty {BASE_SECTION_NAME} executable PE section")
     avx2_rva, avx2_size, _ = exec_sections[AVX2_SECTION_NAME]
     require(avx2_size > 0, f"empty {AVX2_SECTION_NAME} executable PE section")
+
+    entry_rva = int(getattr(image.OPTIONAL_HEADER, "AddressOfEntryPoint", 0) or 0)
+    if entry_rva:
+        require(
+            not (avx2_rva <= entry_rva < avx2_rva + avx2_size),
+            f"DLL entry point resides inside {AVX2_SECTION_NAME}: 0x{entry_rva:x}",
+        )
 
     if require_exact_c_exports:
         actual_c_exports(data)
@@ -335,11 +349,33 @@ def audit_pe_x86_64_isa_isolation(
                 and bool(sec.Characteristics & _IMAGE_SCN_MEM_EXECUTE),
                 f"C ABI export must point to executable DLL code: {exp_name}",
             )
+            require(
+                sec_name == BASE_SECTION_NAME and base_rva <= item.address < base_rva + base_size,
+                f"C ABI export must reside inside {BASE_SECTION_NAME}: "
+                f"{exp_name} (found in {sec_name or '<unknown>'})",
+            )
             found_c_exports.add(exp_name)
     require(
         found_c_exports == expected,
         f"missing public C ABI exports: {sorted(expected - found_c_exports)[:5]}",
     )
+
+    # Static-CRT (/MT) wheels link Microsoft's libcmt/libvcruntime/libucrt/libcpmt
+    # into .text, which legitimately contains Microsoft's runtime-CPUID-dispatched
+    # AVX2/FMA3 memcpy/memset/math routines. OpenLBM's own baseline TUs are isolated
+    # in .lbmbase and AVX2 TUs in .lbmavx2. Dynamic-CRT (/MD) builds import CRT
+    # routines from external DLLs, so .text is also audited in full on /MD builds.
+    imported_dlls = [
+        descriptor.dll.decode("ascii", errors="replace").lower()
+        for descriptor in getattr(image, "DIRECTORY_ENTRY_IMPORT", [])
+    ]
+    has_dynamic_crt = any(runtime_family(name) and name not in RUNTIMES for name in imported_dlls)
+    if has_dynamic_crt:
+        audited_sections = sorted(exec_sections)
+        crt_text_mode = "dynamic-crt-audited"
+    else:
+        audited_sections = sorted(sec for sec in exec_sections if sec != ".text")
+        crt_text_mode = "static-crt-isolated"
 
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
     md.skipdata = True
@@ -348,13 +384,13 @@ def audit_pe_x86_64_isa_isolation(
     section_coverage: dict[str, tuple[int, int, int, int]] = {}
     leak_samples: list[str] = []
     skip_samples: list[str] = []
-    for sec_name in sorted(exec_sections):
-        base_rva, _, raw_bytes = exec_sections[sec_name]
-        end_rva = base_rva + len(raw_bytes)
-        expected_rva = base_rva
+    for sec_name in audited_sections:
+        base_sec_rva, _, raw_bytes = exec_sections[sec_name]
+        end_rva = base_sec_rva + len(raw_bytes)
+        expected_rva = base_sec_rva
         total = ymm = fma = disallowed = 0
         decoded_bytes = skipped_bytes = uncovered_bytes = 0
-        for addr, size, mnem, op_str in md.disasm_lite(raw_bytes, base_rva):
+        for addr, size, mnem, op_str in md.disasm_lite(raw_bytes, base_sec_rva):
             require(
                 size > 0 and addr >= expected_rva and addr + size <= end_rva,
                 "x86_64 PE ISA isolation audit inconclusive: non-monotonic or out-of-bounds "
@@ -374,7 +410,7 @@ def audit_pe_x86_64_isa_isolation(
                 continue
             decoded_bytes += size
             total += 1
-            offset = addr - base_rva
+            offset = addr - base_sec_rva
             insn_bytes = raw_bytes[offset : offset + size]
             is_ymm = bool(_YMM_ZMM_RE.search(op_str))
             is_fma = bool(_FMA_RE.match(mnem))
@@ -428,8 +464,8 @@ def audit_pe_x86_64_isa_isolation(
         f"{incomplete_coverage} (samples: {skip_samples})",
     )
 
-    text_total = section_counts[".text"][0]
-    require(text_total > 0, "expected executable instructions in .text")
+    base_total = section_counts[BASE_SECTION_NAME][0]
+    require(base_total > 0, f"expected executable instructions in {BASE_SECTION_NAME}")
 
     avx2_total, avx2_ymm, avx2_fma, _ = section_counts[AVX2_SECTION_NAME]
     require(
@@ -444,14 +480,17 @@ def audit_pe_x86_64_isa_isolation(
     total_uncovered_bytes = sum(uncovered for _, _, _, uncovered in section_coverage.values())
 
     return {
+        "base_section": BASE_SECTION_NAME,
         "avx2_section": AVX2_SECTION_NAME,
         "exec_sections": sorted(exec_sections),
+        "audited_sections": audited_sections,
+        "crt_text_mode": crt_text_mode,
         "coverage_status": "complete",
         "exec_bytes_total": total_exec_bytes,
         "exec_bytes_decoded": total_decoded_bytes,
         "exec_bytes_skipped": total_skipped_bytes,
         "exec_bytes_uncovered": total_uncovered_bytes,
-        "text_instructions": text_total,
+        "base_instructions": base_total,
         "avx2_instructions": avx2_total,
         "avx2_ymm_instructions": avx2_ymm,
         "avx2_fma_instructions": avx2_fma,
@@ -463,8 +502,16 @@ def _validate_isa_isolation_proof(isa_isolation: object) -> dict[str, object]:
     if not isinstance(isa_isolation, dict):
         raise RuntimeError("missing PE ISA isolation proof")
     require(
+        isa_isolation.get("base_section") == BASE_SECTION_NAME,
+        "invalid PE ISA isolation base_section proof",
+    )
+    require(
         isa_isolation.get("avx2_section") == AVX2_SECTION_NAME,
         "invalid PE ISA isolation avx2_section proof",
+    )
+    require(
+        isa_isolation.get("crt_text_mode") == "static-crt-isolated",
+        "invalid PE ISA isolation crt_text_mode proof",
     )
     require(
         isa_isolation.get("coverage_status") == "complete",
@@ -475,8 +522,17 @@ def _validate_isa_isolation_proof(isa_isolation: object) -> dict[str, object]:
         isinstance(exec_sections, list)
         and all(isinstance(name, str) and bool(name) for name in exec_sections)
         and ".text" in exec_sections
+        and BASE_SECTION_NAME in exec_sections
         and AVX2_SECTION_NAME in exec_sections,
         "invalid PE ISA isolation exec_sections proof",
+    )
+    audited_sections = isa_isolation.get("audited_sections")
+    require(
+        isinstance(audited_sections, list)
+        and all(isinstance(name, str) and bool(name) for name in audited_sections)
+        and BASE_SECTION_NAME in audited_sections
+        and AVX2_SECTION_NAME in audited_sections,
+        "invalid PE ISA isolation audited_sections proof",
     )
     exec_bytes_total = isa_isolation.get("exec_bytes_total")
     exec_bytes_decoded = isa_isolation.get("exec_bytes_decoded")
@@ -503,7 +559,7 @@ def _validate_isa_isolation_proof(isa_isolation: object) -> dict[str, object]:
         "PE ISA isolation proof reports baseline leaks",
     )
     for key in (
-        "text_instructions",
+        "base_instructions",
         "avx2_instructions",
         "avx2_ymm_instructions",
         "avx2_fma_instructions",

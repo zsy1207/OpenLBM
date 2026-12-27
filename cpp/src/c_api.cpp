@@ -1,7 +1,8 @@
-#include "openlbm/c_api.hpp"
 #include "baseline_isa_guard.hpp"
+
 #include "cpu_dispatch.hpp"
 #include "omp_bounds.hpp"
+#include "openlbm/c_api.hpp"
 #include "openlbm/grid.hpp"
 #include "openlbm/operator.hpp"
 #include "openlbm/solver.hpp"

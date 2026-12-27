@@ -2,9 +2,10 @@
 #define OPENLBM_KERNEL_NAMESPACE baseline
 #endif
 
-#include "spectral_kernels.hpp"
 #include "baseline_isa_guard.hpp"
+
 #include "openlbm/portability.hpp"
+#include "spectral_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
