@@ -139,6 +139,17 @@ where the fresh, absolute output directory is outside both the archive and
 source checkout. `--execution-mode wsl` is available only under the preexisting
 strict WSL2 runtime restrictions. Repeat separately for each fixed case.
 
+For an actual `--execute` run, start a fresh process with `OPENLBM_SIMD`
+unset or exactly `auto`. Other values, including forced `sse2` and opt-in
+`avx2-fma-panels`, are not the registered default execution policy.
+The driver checks this request before importing OpenLBM and reads the loaded
+native panel-status API before and after integration. An unavailable query
+or active opt-in panels invalidates the run. The `historical_simd_runtime`
+receipt distinguishes an unset request (JSON null) from explicit `auto` and
+records the observed panel status. This identifies the default *policy*, not
+the CPU's complete instruction set or a measured old/new agreement.
+Reference-only preflight does not load the native library or claim this check.
+
 The new run explicitly uses the public `DryLBM` and
 `openlbm.legacy_tintgr.LegacyTintgrDry` APIs: Arakawa–Suarez vertical scheme,
 historical shifted momentum diffusion, fourth-order horizontal damping
