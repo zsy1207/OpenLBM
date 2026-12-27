@@ -18,6 +18,7 @@ from pathlib import Path, PureWindowsPath
 
 import conftest
 import numpy as np
+import openlbm
 import pytest
 import xarray as xr
 from conftest import resolve_openlbm_cli
@@ -25,6 +26,7 @@ from openlbm import DryLBM
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCHMARKS_DIR = REPO_ROOT / "benchmarks"
+DOCS_DIR = REPO_ROOT / "docs"
 EXAMPLES_DIR = REPO_ROOT / "examples"
 RESULTS_JSON = BENCHMARKS_DIR / "results.json"
 README_MD = REPO_ROOT / "README.md"
@@ -403,6 +405,87 @@ def test_readme_python_and_cli_snippets_run() -> None:
             include_grib=conftest.has_eccodes(),
             dev_commands=dev_cli_commands,
         )
+
+
+# Explicit allowlist for low-level ctypes/C ABI wrappers and package metadata
+# exported in openlbm.__all__ that do not require dedicated narrative docs.
+_UNDOCUMENTED_PUBLIC_EXPORTS_ALLOWLIST = frozenset(
+    {
+        "__version__",
+        "find_library",
+        "OpenLBMSolveInfo",
+        "OpenLBMSolveInfoEx",
+        "OpenLBMResidualDiagnostics",
+    }
+)
+
+# Explicit allowlist for low-level spectral transform / internal helper methods
+# on DryLBM that are not required to appear in top-level user guides.
+_UNDOCUMENTED_DRYLBM_METHODS_ALLOWLIST = frozenset(
+    {
+        "basic_state_revision",
+        "compute_residual_diagnostics",
+        "get_damping_profiles",
+        "grid_to_spec_2d",
+        "grid_to_spec_3d",
+        "orient_fields",
+        "spec_to_grid_2d",
+        "spec_to_grid_3d",
+        "state_spec_to_grid",
+        "truncate_basic_state",
+        "uv_to_vordiv",
+        "vordiv_to_uv",
+    }
+)
+
+
+def test_public_api_documentation_coverage() -> None:
+    """Fail if any non-exempt openlbm.__all__ export or DryLBM public method is undocumented."""
+    assert README_MD.exists(), f"Missing README.md: {README_MD}"
+    assert DOCS_DIR.is_dir(), f"Missing docs directory: {DOCS_DIR}"
+
+    doc_files = [README_MD, *sorted(DOCS_DIR.glob("*.md"))]
+    docs_corpus = "\n".join(path.read_text(encoding="utf-8") for path in doc_files)
+
+    exported = set(openlbm.__all__)
+    stale_exports = _UNDOCUMENTED_PUBLIC_EXPORTS_ALLOWLIST - exported
+    assert not stale_exports, (
+        f"Stale entries in _UNDOCUMENTED_PUBLIC_EXPORTS_ALLOWLIST not in openlbm.__all__: "
+        f"{sorted(stale_exports)}"
+    )
+
+    missing_exports = [
+        sym
+        for sym in openlbm.__all__
+        if sym not in _UNDOCUMENTED_PUBLIC_EXPORTS_ALLOWLIST
+        and not re.search(rf"\b{re.escape(sym)}\b", docs_corpus)
+    ]
+    assert not missing_exports, (
+        "Public symbols exported in openlbm.__all__ have zero mentions in README.md or docs/: "
+        f"{missing_exports}. Document them in README.md or docs/ (or allowlist low-level C ABI symbols)."
+    )
+
+    drylbm_public = {
+        name
+        for name, obj in vars(DryLBM).items()
+        if not name.startswith("_")
+        and (callable(obj) or isinstance(obj, (property, classmethod, staticmethod)))
+    }
+    stale_methods = _UNDOCUMENTED_DRYLBM_METHODS_ALLOWLIST - drylbm_public
+    assert not stale_methods, (
+        f"Stale entries in _UNDOCUMENTED_DRYLBM_METHODS_ALLOWLIST not on DryLBM: "
+        f"{sorted(stale_methods)}"
+    )
+
+    missing_methods = [
+        name
+        for name in sorted(drylbm_public - _UNDOCUMENTED_DRYLBM_METHODS_ALLOWLIST)
+        if not re.search(rf"\b{re.escape(name)}\b", docs_corpus)
+    ]
+    assert not missing_methods, (
+        "Public DryLBM methods/properties have zero mentions in README.md or docs/: "
+        f"{missing_methods}. Document them in README.md or docs/ (or allowlist low-level helpers)."
+    )
 
 
 def test_matsuno_gill_quickstart_script(tmp_path: Path) -> None:
