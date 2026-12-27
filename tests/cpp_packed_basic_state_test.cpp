@@ -335,6 +335,103 @@ void verify_sigma_order_invariance(int T, int nlat, int nlon, int nlev,
     CHECK(rel_z < 1e-5); // single-precision zonal preconditioner tables
 }
 
+void verify_reverse_sigma_tail_bitwise(openlbm::VerticalScheme scheme) {
+    // Legal T5L7 10x16 tail grid (n2d = 160 = 2 * 64 + 32) in descending-sigma
+    // ("reverse-sigma", surface-to-top) order where top_to_bot[p] = K - 1 - p.
+    openlbm::Config cfg = openlbm::Config::make_default(5, 7);
+    cfg.nlat = 10;
+    cfg.nlon = 16;
+    cfg.vertical_scheme = scheme;
+    cfg.num_threads = 1;
+
+    openlbm::Grid grid = openlbm::Grid::create(
+        cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(), cfg.radius, cfg.omega,
+        cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref, nullptr, cfg.vertical_scheme);
+    CHECK(grid.sigma_descending);
+    const int K = grid.nlev;
+    const std::size_t n2d =
+        static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
+    const std::size_t nm = static_cast<std::size_t>(grid.nmodes);
+    CHECK(n2d == 160);
+    CHECK(n2d % 64 != 0);
+
+    openlbm::SpectralTransform spec(grid);
+
+    // 1. Bitwise S_p increasing-k accumulation order regression.
+    // Use a non-rest basic state with zero dpi_dx/dpi_dy and a purely divergent
+    // (m=0, n=0) perturbation whose per-level amplitudes are exact powers of 2.
+    // Then A_p == 0, da[k] == c[k] across all 160 grid points (including the
+    // 32-point tail tile), and dsigma[k] * c[k] has zero mantissa rounding so
+    // FMA and non-FMA produce identical bits while increasing-k vs top-to-bottom
+    // accumulation orders differ provably.
+    openlbm::BasicState bs_zero_grad = make_nonrest_state(grid, spec, 1.0, false);
+    std::fill(bs_zero_grad.pi.begin(), bs_zero_grad.pi.end(), 0.0);
+    std::fill(bs_zero_grad.ps.begin(), bs_zero_grad.ps.end(), bs_zero_grad.ps0);
+    std::fill(bs_zero_grad.dpi_dx.begin(), bs_zero_grad.dpi_dx.end(), 0.0);
+    std::fill(bs_zero_grad.dpi_dy.begin(), bs_zero_grad.dpi_dy.end(), 0.0);
+
+    openlbm::State x_order(grid);
+    std::vector<double> c_lev(static_cast<std::size_t>(K), std::ldexp(1.0, -53));
+    c_lev[0] = 1.0;
+    for (int k = 0; k < K; ++k) {
+        x_order.div(k)[0] = c_lev[static_cast<std::size_t>(k)];
+    }
+
+    double S_inc = 0.0;
+    for (int k = 0; k < K; ++k) {
+        S_inc += grid.dsigma[static_cast<std::size_t>(k)] * c_lev[static_cast<std::size_t>(k)];
+    }
+    double S_tb = 0.0;
+    for (int p = 0; p < K; ++p) {
+        const int k = grid.top_to_bot[static_cast<std::size_t>(p)];
+        S_tb += grid.dsigma[static_cast<std::size_t>(k)] * c_lev[static_cast<std::size_t>(k)];
+    }
+    CHECK(std::memcmp(&S_inc, &S_tb, sizeof(double)) != 0);
+
+    std::vector<double> dpi_grid_ref(n2d, -S_inc);
+    std::vector<double> y_pi_ref(nm, 0.0);
+    spec.g2s_2d(dpi_grid_ref.data(), y_pi_ref.data());
+
+    openlbm::State y_order_1t(grid), y_order_4t(grid);
+    for (int nt : {1, 4}) {
+        openlbm::Config cfg_nt = cfg;
+        cfg_nt.num_threads = nt;
+        openlbm::LinearOperator op(grid, spec, cfg_nt);
+        op.set_basic_state(bs_zero_grad);
+        openlbm::State& y_out = (nt == 1) ? y_order_1t : y_order_4t;
+        op.apply(x_order, y_out);
+        CHECK(std::memcmp(y_out.pi(), y_pi_ref.data(), nm * sizeof(double)) == 0);
+    }
+    CHECK(std::memcmp(y_order_1t.pi(), y_order_4t.pi(), nm * sizeof(double)) == 0);
+    CHECK(max_rel_diff(y_order_1t.data, y_order_4t.data) < 1e-14);
+
+    // 2. Full non-rest basic state with non-zero surface pressure gradients:
+    // verify 1-thread and 4-thread apply() are repeatable bit-for-bit and agree to
+    // machine precision on the T5L7 10x16 reverse-sigma tail grid.
+    const openlbm::BasicState bs_full = make_nonrest_state(grid, spec, 1.0, false);
+    const openlbm::State x_full = make_test_state(grid);
+    openlbm::Config cfg_1t = cfg;
+    cfg_1t.num_threads = 1;
+    openlbm::Config cfg_4t = cfg;
+    cfg_4t.num_threads = 4;
+
+    openlbm::LinearOperator op_1t(grid, spec, cfg_1t);
+    openlbm::LinearOperator op_4t(grid, spec, cfg_4t);
+    op_1t.set_basic_state(bs_full);
+    op_4t.set_basic_state(bs_full);
+
+    openlbm::State y_1t(grid), y_1t_rep(grid), y_4t(grid), y_4t_rep(grid);
+    op_1t.apply(x_full, y_1t);
+    op_1t.apply(x_full, y_1t_rep);
+    op_4t.apply(x_full, y_4t);
+    op_4t.apply(x_full, y_4t_rep);
+    CHECK(std::memcmp(y_1t.data.data(), y_1t_rep.data.data(), y_1t.data.size() * sizeof(double)) ==
+          0);
+    CHECK(std::memcmp(y_4t.data.data(), y_4t_rep.data.data(), y_4t.data.size() * sizeof(double)) ==
+          0);
+    CHECK(max_rel_diff(y_1t.data, y_4t.data) < 1e-14);
+}
+
 } // namespace
 
 int main() {
@@ -360,6 +457,10 @@ int main() {
             verify_grid_case(gs.T, gs.nlat, gs.nlon, gs.nlev, scheme, true);
             verify_sigma_order_invariance(gs.T, gs.nlat, gs.nlon, gs.nlev, scheme);
         }
+    }
+
+    for (openlbm::VerticalScheme scheme : schemes) {
+        verify_reverse_sigma_tail_bitwise(scheme);
     }
 
     if (g_failures > 0) {

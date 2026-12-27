@@ -199,8 +199,11 @@ void apply_phase2_tile_impl(const detail::ApplyPhase2TileContext& ctx, std::size
     const double* OPENLBM_RESTRICT dpx_p = ctx.dpi_p_dx + i0;
     const double* OPENLBM_RESTRICT dpy_p = ctx.dpi_p_dy + i0;
 
-    for (int p = 0; p < K; ++p) {
-        const int k = grid.top_to_bot[p];
+    // Preserve historical increasing-k accumulation order for S_p so reverse-sigma
+    // (sigma_descending) grids remain bitwise-compatible with the unpacked path.
+    const bool sigma_descending = grid.sigma_descending;
+    for (int k = 0; k < K; ++k) {
+        const int p = sigma_descending ? (K - 1 - k) : k;
         const std::size_t base = static_cast<std::size_t>(k) * level_stride + i0;
         const double* OPENLBM_RESTRICT bs_p =
             bs_tile + static_cast<std::size_t>(p) * BS_LEVEL_STRIDE;
