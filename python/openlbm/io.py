@@ -24,29 +24,73 @@ from typing import Any, BinaryIO
 
 import numpy as np
 
-cftime: Any
-try:
-    import cftime as _cftime
-except ImportError:  # pragma: no cover
-    cftime = None
-else:
-    cftime = _cftime
 
-netCDF4: Any
-try:
-    import netCDF4 as _netCDF4
-except ImportError:  # pragma: no cover
-    netCDF4 = None
-else:
-    netCDF4 = _netCDF4
+def _import_netcdf4() -> Any:
+    """Import and return the ``netCDF4`` package, respecting module-level overrides."""
+    if "netCDF4" in globals():
+        mod = globals()["netCDF4"]
+        if mod is None:
+            raise ImportError(
+                "NetCDF4 I/O requires the 'netCDF4' Python package. "
+                "Install it with `python -m pip install netCDF4`."
+            )
+        return mod
+    try:
+        mod = importlib.import_module("netCDF4")
+    except ImportError as exc:
+        raise ImportError(
+            "NetCDF4 I/O requires the 'netCDF4' Python package. "
+            "Install it with `python -m pip install netCDF4`."
+        ) from exc
+    globals()["netCDF4"] = mod
+    return mod
 
-xr: Any
-try:
-    import xarray as _xr
-except ImportError:  # pragma: no cover
-    xr = None
-else:
-    xr = _xr
+
+def _import_xarray() -> Any:
+    """Import and return the ``xarray`` package, respecting module-level overrides."""
+    if "xr" in globals():
+        mod = globals()["xr"]
+        if mod is None:
+            raise ImportError(
+                "xarray integration requires the 'xarray' Python package. "
+                "Install it with `python -m pip install xarray`."
+            )
+        return mod
+    try:
+        mod = importlib.import_module("xarray")
+    except ImportError as exc:
+        raise ImportError(
+            "xarray integration requires the 'xarray' Python package. "
+            "Install it with `python -m pip install xarray`."
+        ) from exc
+    globals()["xr"] = mod
+    return mod
+
+
+def _get_optional_module(attr_name: str, module_name: str) -> Any:
+    """Lazily import an optional dependency, returning ``None`` if unavailable or disabled."""
+    if attr_name in globals():
+        return globals()[attr_name]
+    try:
+        mod = importlib.import_module(module_name)
+    except ImportError:
+        return None
+    globals()[attr_name] = mod
+    return mod
+
+
+def _loaded_xarray() -> Any:
+    """Return the already-loaded ``xarray`` module without triggering an import."""
+    if "xr" in globals():
+        return globals()["xr"]
+    return sys.modules.get("xarray")
+
+
+def _loaded_netcdf4() -> Any:
+    """Return the already-loaded ``netCDF4`` module without triggering an import."""
+    if "netCDF4" in globals():
+        return globals()["netCDF4"]
+    return sys.modules.get("netCDF4")
 
 
 # Default resource limits to prevent OOM DoS from untrusted NetCDF4/GRIB2 files
@@ -83,8 +127,38 @@ _MISSING: Any = object()
 
 
 def _is_xarray_object(obj: Any) -> bool:
-    """Return True if ``obj`` is an xarray DataArray, Variable, or Dataset."""
-    return xr is not None and isinstance(obj, (xr.DataArray, xr.Variable, xr.Dataset))
+    """Return True if ``obj`` is an xarray DataArray, Variable, or Dataset (no import)."""
+    xr_mod = _loaded_xarray()
+    if xr_mod is None:
+        return False
+    xr_types = tuple(
+        cls
+        for cls in (
+            getattr(xr_mod, "DataArray", None),
+            getattr(xr_mod, "Variable", None),
+            getattr(xr_mod, "Dataset", None),
+        )
+        if isinstance(cls, type)
+    )
+    return bool(xr_types) and isinstance(obj, xr_types)
+
+
+def _is_xarray_variable(obj: Any) -> bool:
+    """Return True if ``obj`` is an ``xarray.Variable`` without importing xarray."""
+    xr_mod = _loaded_xarray()
+    if xr_mod is None:
+        return False
+    var_cls = getattr(xr_mod, "Variable", None)
+    return isinstance(var_cls, type) and isinstance(obj, var_cls)
+
+
+def _is_netcdf4_variable(obj: Any) -> bool:
+    """Return True if ``obj`` is a ``netCDF4.Variable`` without importing netCDF4."""
+    nc_mod = _loaded_netcdf4()
+    if nc_mod is None:
+        return False
+    var_cls = getattr(nc_mod, "Variable", None)
+    return isinstance(var_cls, type) and isinstance(obj, var_cls)
 
 
 def _is_scipy_netcdf_variable(obj: Any) -> bool:
@@ -140,7 +214,7 @@ def _extract_backend_datatype(obj: Any, *, name: str | None = None) -> Any:
     """
     label = f"Variable '{name}'" if name is not None else "Variable"
 
-    if netCDF4 is not None and isinstance(obj, netCDF4.Variable):
+    if _is_netcdf4_variable(obj):
         return obj.datatype
 
     if _is_scipy_netcdf_variable(obj):
@@ -156,7 +230,7 @@ def _extract_backend_datatype(obj: Any, *, name: str | None = None) -> Any:
     # var.dtype (e.g. int32) for VLType variables rather than var.datatype.
     # Unwrap lazy array adapters without indexing to inspect the real backend
     # variable's schema.
-    if xr is not None and isinstance(obj, xr.Variable):
+    if _is_xarray_variable(obj):
         variable: Any = obj
     else:
         variable = _get_static_attr(obj, "variable")
@@ -171,7 +245,7 @@ def _extract_backend_datatype(obj: Any, *, name: str | None = None) -> Any:
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
 
-        if netCDF4 is not None and isinstance(cur, netCDF4.Variable):
+        if _is_netcdf4_variable(cur):
             return cur.datatype
 
         if _is_scipy_netcdf_variable(cur):
@@ -204,7 +278,7 @@ def _extract_backend_datatype(obj: Any, *, name: str | None = None) -> Any:
                     f"{label} failed backend schema inspection via {type(cur).__name__}: {exc}"
                 ) from exc
 
-            if netCDF4 is not None and isinstance(backend_var, netCDF4.Variable):
+            if _is_netcdf4_variable(backend_var):
                 return backend_var.datatype
 
             if _is_scipy_netcdf_variable(backend_var):
@@ -251,19 +325,20 @@ def _resolve_numeric_np_dtype(dtype_candidate: Any, *, name: str) -> np.dtype[An
             f"Variable '{name}' has unsupported non-numeric variable-length string dtype {str!r}"
         )
 
-    if netCDF4 is not None:
-        vl_type = getattr(netCDF4, "VLType", None)
+    nc_mod = _loaded_netcdf4()
+    if nc_mod is not None:
+        vl_type = getattr(nc_mod, "VLType", None)
         if vl_type is not None and isinstance(dtype_candidate, vl_type):
             raise ValueError(
                 f"Variable '{name}' has unsupported variable-length NetCDF4 datatype "
                 f"{dtype_candidate!r}"
             )
-        compound_type = getattr(netCDF4, "CompoundType", None)
+        compound_type = getattr(nc_mod, "CompoundType", None)
         if compound_type is not None and isinstance(dtype_candidate, compound_type):
             raise ValueError(
                 f"Variable '{name}' has unsupported compound NetCDF4 datatype {dtype_candidate!r}"
             )
-        enum_type = getattr(netCDF4, "EnumType", None)
+        enum_type = getattr(nc_mod, "EnumType", None)
         if enum_type is not None and isinstance(dtype_candidate, enum_type):
             dtype_candidate = getattr(dtype_candidate, "dtype", None)
 
@@ -1733,10 +1808,12 @@ def _cf_num2date_stdlib(values: Any, units: str, *, calendar: str) -> np.ndarray
 
 def _cf_num2date(values: Any, units: str, *, calendar: str = "standard") -> np.ndarray:
     """Convert numeric CF reference times using ``cftime``, ``netCDF4``, or stdlib ``datetime``."""
-    if cftime is not None:
-        return np.atleast_1d(cftime.num2date(values, units, calendar=calendar))
-    if netCDF4 is not None:
-        return np.atleast_1d(netCDF4.num2date(values, units, calendar=calendar))
+    cftime_mod = _get_optional_module("cftime", "cftime")
+    if cftime_mod is not None:
+        return np.atleast_1d(cftime_mod.num2date(values, units, calendar=calendar))
+    nc_mod = _get_optional_module("netCDF4", "netCDF4")
+    if nc_mod is not None:
+        return np.atleast_1d(nc_mod.num2date(values, units, calendar=calendar))
     return _cf_num2date_stdlib(values, units, calendar=calendar)
 
 
@@ -2715,8 +2792,7 @@ def write_netcdf(
         except for variables whose attributes given here describe another quantity or
         unit. Values are not converted.
     """
-    if netCDF4 is None:
-        raise ImportError("netCDF4 is required for NetCDF I/O")
+    nc = _import_netcdf4()
 
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2726,7 +2802,7 @@ def write_netcdf(
     )
 
     with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
-        with netCDF4.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
+        with nc.Dataset(str(tmp_nc_path), "w", format="NETCDF4") as ds:
             ds.setncattr("Conventions", "CF-1.8")
             ds.setncattr("source", "OpenLBM")
             if attrs:
@@ -3257,9 +3333,8 @@ def _nc_attrs(var: Any) -> dict[str, Any]:
 @contextmanager
 def _open_netcdf_dataset(path: str | Path) -> Iterator[Any]:
     """Open a NetCDF4 file for reading using ``openlbm.io.netCDF4.Dataset``."""
-    if netCDF4 is None:
-        raise ImportError("netCDF4 is required for NetCDF I/O")
-    with netCDF4.Dataset(str(Path(path)), "r") as ds:
+    nc = _import_netcdf4()
+    with nc.Dataset(str(Path(path)), "r") as ds:
         yield ds
 
 
@@ -3595,8 +3670,7 @@ def to_xarray(
         fill in what is missing, except for variables whose attributes given here
         describe another quantity or unit. Values are not converted.
     """
-    if xr is None:
-        raise ImportError("xarray is required for to_xarray()")
+    xr_mod = _import_xarray()
 
     coord_entries, dp_arrays, has_time = _prepare_dataset_write(
         fields, sigma, sigma_half, lat, lon, time, time_origin, calendar, damping_profiles
@@ -3615,7 +3689,7 @@ def to_xarray(
     ds_attrs = {"Conventions": "CF-1.8", "source": "OpenLBM"}
     if attrs:
         ds_attrs.update(attrs)
-    return xr.Dataset(data_vars=data_vars, coords=coords, attrs=ds_attrs)
+    return xr_mod.Dataset(data_vars=data_vars, coords=coords, attrs=ds_attrs)
 
 
 def from_xarray(
@@ -4950,3 +5024,17 @@ def read_grib(
     if levels_out is not None:
         result["levels"] = levels_out
     return result
+
+
+_LAZY_OPTIONAL_MODULES: dict[str, str] = {
+    "netCDF4": "netCDF4",
+    "xr": "xarray",
+    "cftime": "cftime",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_OPTIONAL_MODULES.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return _get_optional_module(name, module_name)
