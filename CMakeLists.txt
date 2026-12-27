@@ -630,7 +630,9 @@ else()
 
     install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include/openlbm/"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/openlbm"
-        FILES_MATCHING PATTERN "*.hpp"
+        FILES_MATCHING
+        PATTERN "*.h"
+        PATTERN "*.hpp"
     )
 
     install(EXPORT openlbmTargets
@@ -909,6 +911,11 @@ else()
             c_abi_size_neg_test
             openlbm
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_abi_size_neg_test.c"
+        )
+        _openlbm_add_c_test(
+            c_api_ergonomics_test
+            openlbm
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api_ergonomics_test.c"
         )
 
         _openlbm_add_cpp_test(

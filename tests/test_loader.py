@@ -71,10 +71,10 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         flags=re.MULTILINE,
     )
 
-    assert len(all_decls) == 57, (
-        f"Expected 57 C API declarations, found {len(all_decls)}: {all_decls}"
+    assert len(all_decls) == 61, (
+        f"Expected 61 C API declarations, found {len(all_decls)}: {all_decls}"
     )
-    assert len(set(all_decls)) == 57
+    assert len(set(all_decls)) == 61
     for expected_fn in (
         "openlbm_avx2_analysis_packed_enabled",
         "openlbm_avx2_analysis_panels_enabled",
@@ -87,7 +87,10 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         "openlbm_get_vertical_grid",
         "openlbm_get_num_threads",
         "openlbm_get_hdiff_momentum_mode",
+        "openlbm_get_config_v2",
         "openlbm_is_grid_quadratic",
+        "openlbm_is_transient_only",
+        "openlbm_is_basic_state_rest",
         "openlbm_set_basic_state_grid_ex",
         "openlbm_set_basic_state_grid_checked",
         "openlbm_prepare_basic_state_grid_checked",
@@ -103,6 +106,7 @@ def test_c_api_header_defines_openlbm_c_api_and_annotates_all_functions() -> Non
         "openlbm_integrate_skips_null_info",
         "openlbm_integrate_spec_ex",
         "openlbm_integrate_grid_ex",
+        "openlbm_integrate_grid_from_state_ex",
     ):
         assert expected_fn in annotated_decls
     assert "openlbm_get_last_solve_info" not in all_decls
