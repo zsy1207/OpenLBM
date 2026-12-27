@@ -2064,6 +2064,224 @@ def regrid_horizontal_to_gaussian(
     )
 
 
+def _preflight_time_slice(
+    da: xr.DataArray,
+    time_index: int | None,
+    *,
+    budget: _DatasetByteBudget | None = None,
+    charged: set[tuple[int, str]] | None = None,
+    ds: xr.Dataset | None = None,
+) -> xr.DataArray:
+    """Lazily slice time dims and preflight-charge any time coord without reading ``.values``."""
+    charged_ts = False
+    for tdim in _TIME_COORD_ALIASES:
+        if tdim in da.dims:
+            size = int(da.sizes[tdim])
+            if size == 1 and time_index is None:
+                idx = 0
+            elif time_index is not None:
+                if not (-size <= time_index < size):
+                    raise ValueError(
+                        f"time_index {time_index} is out of bounds for '{da.name}' "
+                        f"dimension '{tdim}' of length {size}"
+                    )
+                idx = time_index
+            else:
+                raise ValueError(
+                    f"Variable '{da.name}' has '{tdim}' dimension of length {size}; "
+                    "pass time_index to select a single snapshot."
+                )
+            if not charged_ts and tdim in da.coords:
+                tcoord = da.coords[tdim].isel({tdim: idx})
+                _charge_time_coord(tcoord, tdim, budget=budget, charged=charged, ds=ds)
+                charged_ts = True
+            da = da.isel({tdim: idx}, drop=True)
+        elif not charged_ts and tdim in da.coords and da.coords[tdim].ndim == 0:
+            tcoord = da.coords[tdim]
+            _charge_time_coord(tcoord, tdim, budget=budget, charged=charged, ds=ds)
+            charged_ts = True
+    return da
+
+
+def _preflight_2d_field(
+    ds: xr.Dataset,
+    var_name: str,
+    *,
+    time_index: int | None,
+    budget: _DatasetByteBudget | None = None,
+    charged: set[tuple[int, str]] | None = None,
+) -> None:
+    """Validate 2D variable/coord metadata and charge ``budget`` without reading ``.values``."""
+    da = _preflight_time_slice(ds[var_name], time_index, budget=budget, charged=charged, ds=ds)
+    zdim = _find_singleton_height_dim(ds, da)
+    if zdim is not None:
+        da = da.isel({zdim: 0}, drop=True)
+    latdim = _find_dim_name(da, _LAT_COORD_ALIASES, "latitude")
+    londim = _find_dim_name(da, _LON_COORD_ALIASES, "longitude")
+    if da.ndim != 2:
+        raise ValueError(
+            f"Expected 2D surface variable for '{var_name}' after time selection, "
+            f"got dims={tuple(da.dims)}"
+        )
+    _charge_numeric_var(da, var_name, budget=budget, charged=charged, ds=ds)
+    _charge_numeric_var(da.coords[latdim], latdim, budget=budget, charged=charged, ds=ds)
+    _charge_numeric_var(da.coords[londim], londim, budget=budget, charged=charged, ds=ds)
+
+
+def _preflight_3d_pressure_field(
+    ds: xr.Dataset,
+    var_name: str,
+    *,
+    time_index: int | None,
+    budget: _DatasetByteBudget | None = None,
+    charged: set[tuple[int, str]] | None = None,
+) -> None:
+    """Validate 3D pressure metadata and charge ``budget`` without reading ``.values``."""
+    da = _preflight_time_slice(ds[var_name], time_index, budget=budget, charged=charged, ds=ds)
+    pdim = _find_dim_name(da, _PLEV_COORD_ALIASES, "pressure level")
+    latdim = _find_dim_name(da, _LAT_COORD_ALIASES, "latitude")
+    londim = _find_dim_name(da, _LON_COORD_ALIASES, "longitude")
+    if da.ndim != 3:
+        raise ValueError(
+            f"Expected 3D pressure-level variable for '{var_name}' after time selection, "
+            f"got dims={tuple(da.dims)}"
+        )
+    plev_coord = ds.coords[pdim] if pdim in ds.coords else da.coords[pdim]
+    _charge_numeric_var(plev_coord, pdim, budget=budget, charged=charged, ds=ds)
+    _charge_numeric_var(da, var_name, budget=budget, charged=charged, ds=ds)
+    _charge_numeric_var(da.coords[latdim], latdim, budget=budget, charged=charged, ds=ds)
+    _charge_numeric_var(da.coords[londim], londim, budget=budget, charged=charged, ds=ds)
+
+
+def _preflight_hybrid_coefficients(
+    ds: xr.Dataset,
+    vdim: str,
+    *,
+    ap_var: str | None = None,
+    a_var: str | None = None,
+    b_var: str | None = None,
+    p0_var: str | None = None,
+    p0: float | None = None,
+    budget: _DatasetByteBudget | None = None,
+    charged: set[tuple[int, str]] | None = None,
+) -> None:
+    """Validate hybrid coefficient dtypes and charge ``budget`` without reading ``.values``.
+
+    Structural/missing-coefficient errors are deferred to ``_resolve_hybrid_coefficients``
+    so existing validation error ordering (e.g. surface-pressure consistency checks) is
+    preserved while still guaranteeing pre-read dtype and budget enforcement.
+    """
+    all_vars = {**ds.coords, **ds.data_vars}
+    lower_map = {str(k).lower(): str(k) for k in all_vars}
+
+    def _lookup_for_preflight(
+        explicit: str | None,
+        aliases: tuple[str, ...],
+        *,
+        prefer_dim: str | None = None,
+    ) -> xr.DataArray | None:
+        if explicit is not None:
+            return all_vars.get(explicit)
+        fallback: xr.DataArray | None = None
+        for alias in aliases:
+            key = alias if alias in all_vars else lower_map.get(alias.lower())
+            if key is None:
+                continue
+            da = all_vars[key]
+            if prefer_dim is None or da.dims == (prefer_dim,):
+                return da
+            if fallback is None:
+                fallback = da
+        return fallback
+
+    vcoord = ds.coords[vdim] if vdim in ds.coords else None
+    formula_terms = _parse_formula_terms(
+        vcoord.attrs.get("formula_terms") if vcoord is not None else None
+    )
+
+    eff_b_var = b_var or formula_terms.get("b")
+    b_da = _lookup_for_preflight(eff_b_var, _B_ALIASES, prefer_dim=vdim)
+    if b_da is not None:
+        _charge_numeric_var(b_da, str(b_da.name or "b"), budget=budget, charged=charged, ds=ds)
+
+    eff_ap_var = ap_var or formula_terms.get("ap")
+    eff_a_var = a_var or formula_terms.get("a")
+    eff_p0_var = p0_var or formula_terms.get("p0")
+
+    if eff_ap_var is not None and eff_a_var is not None:
+        return
+
+    ap_da: xr.DataArray | None = None
+    a_da: xr.DataArray | None = None
+    if eff_ap_var is not None:
+        ap_da = _lookup_for_preflight(eff_ap_var, _AP_ALIASES, prefer_dim=vdim)
+    elif eff_a_var is not None:
+        a_da = _lookup_for_preflight(eff_a_var, _A_ALIASES, prefer_dim=vdim)
+    else:
+        ap_da = _lookup_for_preflight(None, ("ap", "ap_mid", "a_coeff"), prefer_dim=vdim)
+        if ap_da is None:
+            a_da = _lookup_for_preflight(None, _A_ALIASES, prefer_dim=vdim)
+
+    if ap_da is not None:
+        _charge_numeric_var(ap_da, str(ap_da.name or "ap"), budget=budget, charged=charged, ds=ds)
+        return
+
+    if a_da is not None:
+        _charge_numeric_var(a_da, str(a_da.name or "a"), budget=budget, charged=charged, ds=ds)
+        a_units = _normalize_unit_str(a_da.attrs.get("units"))
+        if a_units in _DIMENSIONLESS_STRINGS and p0 is None:
+            p0_da = _lookup_for_preflight(eff_p0_var, _P0_ALIASES)
+            if p0_da is not None:
+                _charge_numeric_var(
+                    p0_da, str(p0_da.name or "p0"), budget=budget, charged=charged, ds=ds
+                )
+
+
+def _preflight_3d_hybrid_field(
+    ds: xr.Dataset,
+    var_name: str,
+    *,
+    time_index: int | None,
+    ap_var: str | None = None,
+    a_var: str | None = None,
+    b_var: str | None = None,
+    p0_var: str | None = None,
+    p0: float | None = None,
+    budget: _DatasetByteBudget | None = None,
+    charged: set[tuple[int, str]] | None = None,
+) -> None:
+    """Validate 3D hybrid metadata/coeffs and charge ``budget`` without reading ``.values``."""
+    da = _preflight_time_slice(ds[var_name], time_index, budget=budget, charged=charged, ds=ds)
+    latdim = _find_dim_name(da, _LAT_COORD_ALIASES, "latitude")
+    londim = _find_dim_name(da, _LON_COORD_ALIASES, "longitude")
+    if da.ndim != 3:
+        raise ValueError(
+            f"Expected 3D hybrid-level variable for '{var_name}' after time selection, "
+            f"got dims={tuple(da.dims)}"
+        )
+    remaining = [str(d) for d in da.dims if d not in (latdim, londim)]
+    if len(remaining) != 1:
+        raise ValueError(
+            f"Could not uniquely identify vertical hybrid dimension on '{var_name}' "
+            f"(dims={tuple(da.dims)})"
+        )
+    vdim = remaining[0]
+    _preflight_hybrid_coefficients(
+        ds,
+        vdim,
+        ap_var=ap_var,
+        a_var=a_var,
+        b_var=b_var,
+        p0_var=p0_var,
+        p0=p0,
+        budget=budget,
+        charged=charged,
+    )
+    _charge_numeric_var(da, var_name, budget=budget, charged=charged, ds=ds)
+    _charge_numeric_var(da.coords[latdim], latdim, budget=budget, charged=charged, ds=ds)
+    _charge_numeric_var(da.coords[londim], londim, budget=budget, charged=charged, ds=ds)
+
+
 def _extract_2d_field(
     ds: xr.Dataset,
     var_name: str,
@@ -2970,20 +3188,12 @@ def _prepare_basic_state_with_diagnostics(
             b_var=b_var,
         )
 
-        # Preflight 3D atmospheric variables at their lazy post-time-slice shapes before
-        # materializing any data or surface pressure array.
-        for ds_3d, vname_3d in ((ds_u, resolved_u), (ds_v, resolved_v), (ds_t, resolved_t)):
-            da_3d, _ = _select_time_slice(ds_3d[vname_3d], time_index, read_timestamp=False)
-            _charge_numeric_var(da_3d, vname_3d, budget=budget, charged=charged, ds=ds_3d)
-
-        # If hybrid coordinates declare `ps` in CF `formula_terms`, resolve and validate
-        # every declared source (arrays, grid, timestamp, units, non-MSLP) rather than
-        # comparing variable names alone.
-        ps_cache: dict[
-            tuple[int, str], tuple[np.ndarray, np.ndarray, np.ndarray, object | None]
-        ] = {}
+        # Whole-request metadata & aggregate byte-budget preflight:
+        # Resolve all target variables (3D fields, surface pressure / CF formula_terms ps,
+        # coordinates, hybrid coefficients, and optional surface anchors) and validate their
+        # metadata, dtypes, and cumulative post-slice byte budget BEFORE decoding any field.
         declared_ps_entries: list[tuple[str, xr.Dataset, str]] = []
-        declared_ps_records: list[_SurfacePressureRecord] = []
+        declared_ps_to_extract: list[tuple[str, xr.Dataset, str]] = []
         external_only_declarations: list[tuple[str, xr.Dataset, str]] = []
 
         if is_hybrid:
@@ -2997,15 +3207,7 @@ def _prepare_basic_state_with_diagnostics(
                     continue
                 declared_ps_entries.append((label, ds_3d, ps_term))
                 if ps_term in ds_3d.data_vars or ps_term in ds_3d.coords:
-                    arr_d, lat_d, lon_d, ts_d = _extract_validated_surface_pressure(
-                        ds_3d,
-                        ps_term,
-                        time_index=time_index,
-                        cache=ps_cache,
-                        budget=budget,
-                        charged=charged,
-                    )
-                    declared_ps_records.append((label, ds_3d, ps_term, arr_d, lat_d, lon_d, ts_d))
+                    declared_ps_to_extract.append((label, ds_3d, ps_term))
                 elif ds_3d is ds_ps:
                     if ps_var is not None and ps_var != ps_term:
                         raise ValueError(
@@ -3019,28 +3221,6 @@ def _prepare_basic_state_with_diagnostics(
                     )
                 else:
                     external_only_declarations.append((label, ds_3d, ps_term))
-
-            # Validate consistency across all declared surface-pressure fields present in
-            # the 3D datasets (normalized Pa arrays, grid alignment, and timestamps).
-            if len(declared_ps_records) > 1:
-                ref_lbl, ref_ds, ref_name, ref_arr, ref_lat, ref_lon, ref_ts = declared_ps_records[
-                    0
-                ]
-                for lbl, ds_d, name, arr_d, lat_d, lon_d, ts_d in declared_ps_records[1:]:
-                    if ds_d is ref_ds and name == ref_name:
-                        continue
-                    _assert_consistent_surface_pressure(
-                        f"{ref_lbl} (formula_terms ps: {ref_name!r})",
-                        ref_arr,
-                        ref_lat,
-                        ref_lon,
-                        ref_ts,
-                        f"{lbl} (formula_terms ps: {name!r})",
-                        arr_d,
-                        lat_d,
-                        lon_d,
-                        ts_d,
-                    )
 
         def _discover_ps_var(ds_target: xr.Dataset) -> str:
             found = _find_var_name(
@@ -3087,15 +3267,7 @@ def _prepare_basic_state_with_diagnostics(
             resolved_ps = ps_var
             for lbl, _, ps_term in external_only_declarations:
                 if ps_term in ds_ps.data_vars or ps_term in ds_ps.coords:
-                    arr_d, lat_d, lon_d, ts_d = _extract_validated_surface_pressure(
-                        ds_ps,
-                        ps_term,
-                        time_index=time_index,
-                        cache=ps_cache,
-                        budget=budget,
-                        charged=charged,
-                    )
-                    declared_ps_records.append((lbl, ds_ps, ps_term, arr_d, lat_d, lon_d, ts_d))
+                    declared_ps_to_extract.append((lbl, ds_ps, ps_term))
         elif declared_ps_entries:
             for lbl, _, ps_term in external_only_declarations:
                 if ps_term not in ds_ps.data_vars and ps_term not in ds_ps.coords:
@@ -3105,15 +3277,7 @@ def _prepare_basic_state_with_diagnostics(
                         f"dataset or the surface-pressure dataset "
                         f"(available variables: {list(ds_ps.data_vars)})."
                     )
-                arr_d, lat_d, lon_d, ts_d = _extract_validated_surface_pressure(
-                    ds_ps,
-                    ps_term,
-                    time_index=time_index,
-                    cache=ps_cache,
-                    budget=budget,
-                    charged=charged,
-                )
-                declared_ps_records.append((lbl, ds_ps, ps_term, arr_d, lat_d, lon_d, ts_d))
+                declared_ps_to_extract.append((lbl, ds_ps, ps_term))
 
             same_ds_terms = [
                 ps_term for _, ds_src, ps_term in declared_ps_entries if ds_src is ds_ps
@@ -3135,6 +3299,157 @@ def _prepare_basic_state_with_diagnostics(
                     resolved_ps = _discover_ps_var(ds_ps)
         else:
             resolved_ps = _discover_ps_var(ds_ps)
+
+        # Preflight 3D atmospheric variables, coordinates, and hybrid coefficients.
+        for ds_3d, vname_3d in ((ds_u, resolved_u), (ds_v, resolved_v), (ds_t, resolved_t)):
+            if is_hybrid:
+                _preflight_3d_hybrid_field(
+                    ds_3d,
+                    vname_3d,
+                    time_index=time_index,
+                    ap_var=ap_var,
+                    a_var=a_var,
+                    b_var=b_var,
+                    p0_var=p0_var,
+                    p0=p0,
+                    budget=budget,
+                    charged=charged,
+                )
+            else:
+                _preflight_3d_pressure_field(
+                    ds_3d,
+                    vname_3d,
+                    time_index=time_index,
+                    budget=budget,
+                    charged=charged,
+                )
+
+        # Preflight all declared and resolved surface-pressure fields before decoding any field.
+        for ds_ps_target, ps_name_target in [
+            *((ds_d, name) for _, ds_d, name in declared_ps_to_extract),
+            (ds_ps, resolved_ps),
+        ]:
+            if _is_mslp_variable(ps_name_target, dict(ds_ps_target[ps_name_target].attrs)):
+                raise ValueError(
+                    f"Variable '{ps_name_target}' is mean sea-level pressure, not true surface "
+                    "pressure. OpenLBM requires true surface pressure (sp / ps in Pa) so terrain "
+                    "and sigma levels match the atmosphere."
+                )
+            _preflight_2d_field(
+                ds_ps_target,
+                ps_name_target,
+                time_index=time_index,
+                budget=budget,
+                charged=charged,
+            )
+
+        # Resolve and preflight optional near-surface anchors before decoding any field.
+        sfc_ds: xr.Dataset | None = None
+        resolved_t2m: str | None = None
+        resolved_u10: str | None = None
+        resolved_v10: str | None = None
+        if effective_use_surface_anchors:
+            sfc_ds = ds_sfc if ds_sfc is not None else ds_ps
+            resolved_3d_on_sfc: set[str] = set()
+            if sfc_ds is ds_u:
+                resolved_3d_on_sfc.add(resolved_u)
+            if sfc_ds is ds_v:
+                resolved_3d_on_sfc.add(resolved_v)
+            if sfc_ds is ds_t:
+                resolved_3d_on_sfc.add(resolved_t)
+
+            resolved_t2m = _resolve_surface_anchor_var(
+                sfc_ds,
+                t2m_var,
+                _T2M_ALIASES,
+                ("air_temperature",),
+                "2 m temperature",
+                expected_height_m=2.0,
+                excluded_names=resolved_3d_on_sfc,
+                budget=budget,
+                charged=charged,
+            )
+            resolved_u10 = _resolve_surface_anchor_var(
+                sfc_ds,
+                u10_var,
+                _U10_ALIASES,
+                ("eastward_wind",),
+                "10 m zonal wind",
+                expected_height_m=10.0,
+                excluded_names=resolved_3d_on_sfc,
+                budget=budget,
+                charged=charged,
+            )
+            resolved_v10 = _resolve_surface_anchor_var(
+                sfc_ds,
+                v10_var,
+                _V10_ALIASES,
+                ("northward_wind",),
+                "10 m meridional wind",
+                expected_height_m=10.0,
+                excluded_names=resolved_3d_on_sfc,
+                budget=budget,
+                charged=charged,
+            )
+            if resolved_t2m is None or resolved_u10 is None or resolved_v10 is None:
+                missing_sfc = [
+                    role
+                    for role, val in (
+                        ("2 m T (t2m)", resolved_t2m),
+                        ("10 m u (u10)", resolved_u10),
+                        ("10 m v (v10)", resolved_v10),
+                    )
+                    if val is None
+                ]
+                raise ValueError(
+                    f"use_surface_anchors=True requires {', '.join(missing_sfc)}; "
+                    "supply surface_source or explicit t2m_var/u10_var/v10_var."
+                )
+            _reject_grid_relative_wind(resolved_u10, dict(sfc_ds[resolved_u10].attrs))
+            _reject_grid_relative_wind(resolved_v10, dict(sfc_ds[resolved_v10].attrs))
+
+            for vname_sfc in (resolved_t2m, resolved_u10, resolved_v10):
+                _preflight_2d_field(
+                    sfc_ds,
+                    vname_sfc,
+                    time_index=time_index,
+                    budget=budget,
+                    charged=charged,
+                )
+
+        # Decode surface pressure(s) after whole-request preflight has succeeded.
+        ps_cache: dict[
+            tuple[int, str], tuple[np.ndarray, np.ndarray, np.ndarray, object | None]
+        ] = {}
+        declared_ps_records: list[_SurfacePressureRecord] = []
+        for label, ds_d, ps_term in declared_ps_to_extract:
+            arr_d, lat_d, lon_d, ts_d = _extract_validated_surface_pressure(
+                ds_d,
+                ps_term,
+                time_index=time_index,
+                cache=ps_cache,
+                budget=budget,
+                charged=charged,
+            )
+            declared_ps_records.append((label, ds_d, ps_term, arr_d, lat_d, lon_d, ts_d))
+
+        if len(declared_ps_records) > 1:
+            ref_lbl, ref_ds, ref_name, ref_arr, ref_lat, ref_lon, ref_ts = declared_ps_records[0]
+            for lbl, ds_d, name, arr_d, lat_d, lon_d, ts_d in declared_ps_records[1:]:
+                if ds_d is ref_ds and name == ref_name:
+                    continue
+                _assert_consistent_surface_pressure(
+                    f"{ref_lbl} (formula_terms ps: {ref_name!r})",
+                    ref_arr,
+                    ref_lat,
+                    ref_lon,
+                    ref_ts,
+                    f"{lbl} (formula_terms ps: {name!r})",
+                    arr_d,
+                    lat_d,
+                    lon_d,
+                    ts_d,
+                )
 
         ps_src, lat_ps, lon_ps, ts_ps = _extract_validated_surface_pressure(
             ds_ps,
@@ -3247,72 +3562,10 @@ def _prepare_basic_state_with_diagnostics(
         p_anchor_uv: np.ndarray | None = None
 
         if effective_use_surface_anchors:
-            sfc_ds = ds_sfc if ds_sfc is not None else ds_ps
-            resolved_3d_on_sfc: set[str] = set()
-            if sfc_ds is ds_u:
-                resolved_3d_on_sfc.add(resolved_u)
-            if sfc_ds is ds_v:
-                resolved_3d_on_sfc.add(resolved_v)
-            if sfc_ds is ds_t:
-                resolved_3d_on_sfc.add(resolved_t)
-
-            resolved_t2m = _resolve_surface_anchor_var(
-                sfc_ds,
-                t2m_var,
-                _T2M_ALIASES,
-                ("air_temperature",),
-                "2 m temperature",
-                expected_height_m=2.0,
-                excluded_names=resolved_3d_on_sfc,
-                budget=budget,
-                charged=charged,
-            )
-            resolved_u10 = _resolve_surface_anchor_var(
-                sfc_ds,
-                u10_var,
-                _U10_ALIASES,
-                ("eastward_wind",),
-                "10 m zonal wind",
-                expected_height_m=10.0,
-                excluded_names=resolved_3d_on_sfc,
-                budget=budget,
-                charged=charged,
-            )
-            resolved_v10 = _resolve_surface_anchor_var(
-                sfc_ds,
-                v10_var,
-                _V10_ALIASES,
-                ("northward_wind",),
-                "10 m meridional wind",
-                expected_height_m=10.0,
-                excluded_names=resolved_3d_on_sfc,
-                budget=budget,
-                charged=charged,
-            )
-            if resolved_t2m is None or resolved_u10 is None or resolved_v10 is None:
-                missing_sfc = [
-                    role
-                    for role, val in (
-                        ("2 m T (t2m)", resolved_t2m),
-                        ("10 m u (u10)", resolved_u10),
-                        ("10 m v (v10)", resolved_v10),
-                    )
-                    if val is None
-                ]
-                raise ValueError(
-                    f"use_surface_anchors=True requires {', '.join(missing_sfc)}; "
-                    "supply surface_source or explicit t2m_var/u10_var/v10_var."
-                )
-            _reject_grid_relative_wind(resolved_u10, dict(sfc_ds[resolved_u10].attrs))
-            _reject_grid_relative_wind(resolved_v10, dict(sfc_ds[resolved_v10].attrs))
-
-            for vname_sfc in (resolved_t2m, resolved_u10, resolved_v10):
-                da_sfc, _ = _select_time_slice(sfc_ds[vname_sfc], time_index, read_timestamp=False)
-                zdim_sfc = _find_singleton_height_dim(sfc_ds, da_sfc)
-                if zdim_sfc is not None:
-                    da_sfc = da_sfc.isel({zdim_sfc: 0}, drop=True)
-                _charge_numeric_var(da_sfc, vname_sfc, budget=budget, charged=charged, ds=sfc_ds)
-
+            assert sfc_ds is not None  # noqa: S101
+            assert resolved_t2m is not None  # noqa: S101
+            assert resolved_u10 is not None  # noqa: S101
+            assert resolved_v10 is not None  # noqa: S101
             anchor_t, lat_a, lon_a, ts_t2m = _extract_2d_field(
                 sfc_ds,
                 resolved_t2m,

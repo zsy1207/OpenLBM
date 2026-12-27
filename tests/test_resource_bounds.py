@@ -3062,8 +3062,7 @@ def test_prepare_basic_state_rejects_vlen_compound_and_non_numeric_before_read(
     )
     with pytest.raises(ValueError, match="unsupported non-numeric dtype"):
         prepare_basic_state(ds_bad_hyb, truncation=5, nlev=5)
-    assert "b" not in reads_hyb
-    assert "ua" not in reads_hyb
+    assert reads_hyb == []
 
 
 def test_prepare_basic_state_cumulative_split_sources_and_lazy_time_slice() -> None:
@@ -3205,6 +3204,194 @@ def test_open_sources_closes_previously_opened_datasets_on_partial_failure(
         f"Expected all previously opened datasets to be closed on failure: "
         f"opened={opened_ids}, closed={closed_ids}"
     )
+
+
+def test_prepare_basic_state_whole_request_preflight_denies_before_any_field_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Aggregate metadata and budget preflight rejects late-stage failures before any field decode."""
+    import xarray as xr
+    from openlbm import prepare_basic_state
+    from openlbm.reanalysis import make_synthetic_reanalysis_dataset
+    from xarray.backends.netCDF4_ import NetCDF4ArrayWrapper
+
+    # 1. Small controlled NetCDF4 file with NetCDF4ArrayWrapper read spy and tight max_bytes:
+    #    u + v + t + sp + coords fit in budget, but adding surface anchors (t2m/u10/v10) exceeds it.
+    small = make_synthetic_reanalysis_dataset(n_lat=11, n_lon=16)
+    nc_small = tmp_path / "small_whole_request.nc"
+    small.to_netcdf(nc_small)
+
+    # Exact float64 byte sizes:
+    # u/v/t: 3 * (25 * 11 * 16 * 8) = 105,600 B
+    # sp: 11 * 16 * 8 = 1,408 B; coords (level=25, lat=11, lon=16): 52 * 8 = 416 B
+    # Total without anchors = 107,424 B; with t2m/u10/v10 (+4,224 B) = 111,648 B.
+    nc_reads: list[str] = []
+    real_getitem = NetCDF4ArrayWrapper._getitem
+
+    def _spying_getitem(self: NetCDF4ArrayWrapper, key: object):
+        nc_reads.append(str(self.variable_name))
+        return real_getitem(self, key)
+
+    monkeypatch.setattr(NetCDF4ArrayWrapper, "_getitem", _spying_getitem)
+
+    with pytest.raises(ValueError, match=r"Cumulative reanalysis dataset size.*max_bytes"):
+        prepare_basic_state(
+            nc_small,
+            truncation=5,
+            nlev=5,
+            use_surface_anchors=True,
+            max_bytes=109_000,
+        )
+    data_var_reads = [n for n in nc_reads if n in {"u", "v", "t", "sp", "t2m", "u10", "v10"}]
+    assert data_var_reads == []
+
+    # 2. Small controlled NetCDF4 file where late-stage anchor v10 is VLType:
+    #    must fail before decoding sp, u, v, t, t2m, or u10.
+    nc_vlen_anchor = tmp_path / "small_vlen_anchor.nc"
+    with netCDF4.Dataset(str(nc_vlen_anchor), "w", format="NETCDF4") as ds:
+        ds.createDimension("level", 3)
+        ds.createDimension("latitude", 5)
+        ds.createDimension("longitude", 8)
+        v_lev = ds.createVariable("level", "f8", ("level",))
+        v_lev.units = "hPa"
+        v_lev[:] = [100.0, 500.0, 1000.0]
+        v_lat = ds.createVariable("latitude", "f8", ("latitude",))
+        v_lat[:] = np.linspace(90.0, -90.0, 5)
+        v_lon = ds.createVariable("longitude", "f8", ("longitude",))
+        v_lon[:] = np.linspace(0.0, 360.0, 8, endpoint=False)
+        for name, units, val in (("u", "m s-1", 5.0), ("v", "m s-1", 0.0), ("t", "K", 260.0)):
+            var = ds.createVariable(name, "f8", ("level", "latitude", "longitude"))
+            var.units = units
+            var[:] = val
+        for name, units, val in (
+            ("sp", "Pa", 101325.0),
+            ("t2m", "K", 285.0),
+            ("u10", "m s-1", 2.0),
+        ):
+            var = ds.createVariable(name, "f8", ("latitude", "longitude"))
+            var.units = units
+            var[:] = val
+        vl_t = ds.createVLType(np.int32, "vlen_i32")
+        v_v10 = ds.createVariable("v10", vl_t, ("latitude", "longitude"))
+        v_v10[0, 0] = np.array([1, 2], dtype=np.int32)
+
+    nc_reads.clear()
+    with pytest.raises(ValueError, match="variable-length"):
+        prepare_basic_state(nc_vlen_anchor, truncation=5, nlev=5, use_surface_anchors=True)
+    data_var_reads = [n for n in nc_reads if n in {"u", "v", "t", "sp", "t2m", "u10", "v10"}]
+    assert data_var_reads == []
+
+    # 3. Lazy xarray Dataset: u+v+t+coords fit in max_bytes, but sp pushes aggregate over budget.
+    reads_ps: list[str] = []
+    lazy_ps = _make_lazy_xarray_var_factory(reads_ps, dtype=np.float64)
+    ds_lazy_ps = xr.Dataset(
+        data_vars={
+            name: lazy_ps(
+                name,
+                tuple(str(d) for d in small[name].dims),
+                small[name].values,
+                dict(small[name].attrs),
+            )
+            for name in ("u", "v", "t", "sp", "t2m", "u10", "v10")
+        },
+        coords=small.coords,
+    )
+    with pytest.raises(ValueError, match=r"Cumulative reanalysis dataset size.*max_bytes"):
+        prepare_basic_state(
+            ds_lazy_ps,
+            truncation=5,
+            nlev=5,
+            use_surface_anchors=False,
+            max_bytes=106_500,
+        )
+    assert reads_ps == []
+
+    # 4. Lazy xarray Dataset: late-stage anchor v10 has non-numeric dtype -> zero reads of any field.
+    reads_anchor: list[str] = []
+    lazy_num = _make_lazy_xarray_var_factory(reads_anchor, dtype=np.float64)
+    lazy_str = _make_lazy_xarray_var_factory(reads_anchor, dtype=None)
+    ds_bad_anchor = xr.Dataset(
+        data_vars={
+            **{
+                name: lazy_num(
+                    name,
+                    tuple(str(d) for d in small[name].dims),
+                    small[name].values,
+                    dict(small[name].attrs),
+                )
+                for name in ("u", "v", "t", "sp", "t2m", "u10")
+            },
+            "v10": lazy_str(
+                "v10",
+                ("latitude", "longitude"),
+                np.full((11, 16), "bad", dtype="<U3"),
+                {"units": "m s-1"},
+            ),
+        },
+        coords=small.coords,
+    )
+    with pytest.raises(ValueError, match="unsupported non-numeric dtype"):
+        prepare_basic_state(ds_bad_anchor, truncation=5, nlev=5, use_surface_anchors=True)
+    assert reads_anchor == []
+
+    # 5. Lazy split hybrid sources with formula_terms ps: second dataset's ps has bad dtype ->
+    #    must fail before decoding first dataset's ps or any hybrid coefficient.
+    reads_split_hyb: list[str] = []
+    lazy_h_num = _make_lazy_xarray_var_factory(reads_split_hyb, dtype=np.float64)
+    lazy_h_str = _make_lazy_xarray_var_factory(reads_split_hyb, dtype=None)
+    hyb_coords = {
+        "lev": (
+            "lev",
+            np.array([0.1, 0.5, 0.99]),
+            {
+                "standard_name": "atmosphere_hybrid_sigma_pressure_coordinate",
+                "formula_terms": "ap: ap b: b ps: ps",
+            },
+        ),
+        "lat": ("lat", np.linspace(90.0, -90.0, 5)),
+        "lon": ("lon", np.linspace(0.0, 360.0, 8, endpoint=False)),
+    }
+    ds_hu = xr.Dataset(
+        data_vars={
+            "ua": lazy_h_num("ua", ("lev", "lat", "lon"), np.zeros((3, 5, 8)), {"units": "m s-1"}),
+            "ap": lazy_h_num("ap_u", ("lev",), np.array([10000.0, 5000.0, 0.0]), {"units": "Pa"}),
+            "b": lazy_h_num("b_u", ("lev",), np.array([0.0, 0.5, 1.0]), {"units": "1"}),
+            "ps": lazy_h_num("ps_u", ("lat", "lon"), np.full((5, 8), 101325.0), {"units": "Pa"}),
+        },
+        coords=hyb_coords,
+    )
+    ds_hv = xr.Dataset(
+        data_vars={
+            "va": lazy_h_num("va", ("lev", "lat", "lon"), np.zeros((3, 5, 8)), {"units": "m s-1"}),
+            "ap": lazy_h_num("ap_v", ("lev",), np.array([10000.0, 5000.0, 0.0]), {"units": "Pa"}),
+            "b": lazy_h_num("b_v", ("lev",), np.array([0.0, 0.5, 1.0]), {"units": "1"}),
+            "ps": lazy_h_str(
+                "ps_v", ("lat", "lon"), np.full((5, 8), "bad", dtype="<U3"), {"units": "Pa"}
+            ),
+        },
+        coords=hyb_coords,
+    )
+    ds_ht = xr.Dataset(
+        data_vars={
+            "ta": lazy_h_num(
+                "ta", ("lev", "lat", "lon"), np.full((3, 5, 8), 260.0), {"units": "K"}
+            ),
+            "ap": lazy_h_num("ap_t", ("lev",), np.array([10000.0, 5000.0, 0.0]), {"units": "Pa"}),
+            "b": lazy_h_num("b_t", ("lev",), np.array([0.0, 0.5, 1.0]), {"units": "1"}),
+            "ps": lazy_h_num("ps_t", ("lat", "lon"), np.full((5, 8), 101325.0), {"units": "Pa"}),
+        },
+        coords=hyb_coords,
+    )
+    with pytest.raises(ValueError, match="unsupported non-numeric dtype"):
+        prepare_basic_state(
+            u_source=ds_hu,
+            v_source=ds_hv,
+            t_source=ds_ht,
+            ps_source=ds_hu,
+            truncation=5,
+            nlev=5,
+        )
+    assert reads_split_hyb == []
 
 
 def test_integrate_trajectory_rejects_over_budget_before_allocation() -> None:
