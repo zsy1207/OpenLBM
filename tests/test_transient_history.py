@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import warnings
 from pathlib import Path
+from typing import Any
 
 import netCDF4
 import numpy as np
@@ -1496,15 +1497,21 @@ def test_exact_byte_budget_when_ntime_equals_nlev(tmp_path: Path, ntime: int) ->
         with pytest.raises(ValueError, match="exceeds max_bytes"):
             model.read_state(path, time_index=-1, max_bytes=exact_state_bytes - 1)
 
-        # from_xarray() does not read single-axis `time` coord, so budget excludes `time`
-        exact_xr_bytes = exact_nc_bytes - ntime * 8
+        # from_xarray() budgets and returns 1D numeric `time` just like read_netcdf()
         with xr.open_dataset(path, decode_cf=False) as ds_xr:
-            xr_data = from_xarray(ds_xr, max_bytes=exact_xr_bytes)
+            xr_data = from_xarray(ds_xr, max_bytes=exact_nc_bytes)
             assert xr_data["equivalent_sigma_fields"] == set()
+            np.testing.assert_allclose(xr_data["time"], times)
             np.testing.assert_allclose(xr_data["fields"]["T"], T_hist)
             np.testing.assert_allclose(xr_data["fields"]["ps"], ps_hist)
             with pytest.raises(ValueError, match="exceeds max_bytes"):
-                from_xarray(ds_xr, max_bytes=exact_xr_bytes - 1)
+                from_xarray(ds_xr, max_bytes=exact_nc_bytes - 1)
+
+            xr_state = model.read_state_xarray(ds_xr, time_index=-1, max_bytes=exact_state_bytes)
+            np.testing.assert_allclose(xr_state["T"], T_hist[-1])
+            np.testing.assert_allclose(xr_state["ps"], ps_hist[-1])
+            with pytest.raises(ValueError, match="exceeds max_bytes"):
+                model.read_state_xarray(ds_xr, time_index=-1, max_bytes=exact_state_bytes - 1)
 
         # Non-"time" CF time dimension (valid_time) with ntime == nlev must also not be
         # treated as a candidate vertical coordinate.
@@ -2066,12 +2073,18 @@ def test_transient_export_preserves_damping_hdiff_cf_time_and_exact_budget(
         with pytest.raises(ValueError, match="exceeds max_bytes"):
             model.read_state(nc_path, time_index=1, max_bytes=exact_state_bytes - 1)
 
-        # xarray exact byte budget (from_xarray does not charge single-axis time coord)
-        exact_xr_bytes = exact_nc_bytes - ntime * 8
-        xr_data = from_xarray(ds_xr, max_bytes=exact_xr_bytes)
+        # xarray exact byte budget matches NetCDF (includes 1D numeric time coord)
+        xr_data = from_xarray(ds_xr, max_bytes=exact_nc_bytes)
+        np.testing.assert_allclose(xr_data["time"], traj["time"])
         np.testing.assert_allclose(xr_data["damping_profiles"]["rayleigh_vor"], custom_vor)
         with pytest.raises(ValueError, match="exceeds max_bytes"):
-            from_xarray(ds_xr, max_bytes=exact_xr_bytes - 1)
+            from_xarray(ds_xr, max_bytes=exact_nc_bytes - 1)
+
+        restarted_xr = model.read_state_xarray(ds_xr, time_index=1, max_bytes=exact_state_bytes)
+        np.testing.assert_allclose(restarted_xr["T"], traj["T"][1])
+        np.testing.assert_allclose(restarted_xr["ps"], traj["ps"][1])
+        with pytest.raises(ValueError, match="exceeds max_bytes"):
+            model.read_state_xarray(ds_xr, time_index=1, max_bytes=exact_state_bytes - 1)
 
 
 def test_read_state_pushes_time_slicing_and_skips_unselected_variables(
@@ -2325,3 +2338,354 @@ def test_cli_integrate_restart_t63l20_multistep_default_flags(tmp_path: Path) ->
     out_data = read_netcdf(out_nc)
     assert np.isfinite(out_data["fields"]["T"]).all()
     assert np.isfinite(out_data["fields"]["ps"]).all()
+
+
+def test_from_xarray_multistep_trajectory_time_and_4d_vertical_checks(tmp_path: Path) -> None:
+    """from_xarray preserves time and validates 4D non-sigma vertical coordinates like read_netcdf."""
+    from openlbm.io import from_xarray
+
+    with DryLBM(truncation=5, nlev=4, num_threads=1) as model:
+        fT = _make_forcing(model)
+        traj = model.integrate(
+            forcing_T=fT,
+            dt=1800.0,
+            nsteps=4,
+            output_interval=2,
+            include_initial=True,
+        )
+        ds = model.to_xarray(traj, time_origin="2000-01-01 00:00:00")
+        nc_path = tmp_path / "traj.nc"
+        model.to_netcdf(nc_path, traj, time_origin="2000-01-01 00:00:00")
+
+        xr_data = from_xarray(ds)
+        nc_data = read_netcdf(nc_path)
+        assert xr_data["time"] is not None
+        np.testing.assert_allclose(xr_data["time"], traj["time"])
+        np.testing.assert_allclose(xr_data["time"], nc_data["time"])
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(xr_data["fields"][key], traj[key])
+
+        # time_slices slices lazily to 3D/2D matching read_netcdf
+        sliced = from_xarray(ds, variables=("T", "ps"), time_slices={"T": 1, "ps": 1})
+        np.testing.assert_allclose(sliced["fields"]["T"], traj["T"][1])
+        np.testing.assert_allclose(sliced["fields"]["ps"], traj["ps"][1])
+
+        # 4D field on non-sigma pressure vertical coordinate must be detected and rejected
+        ntime = len(traj["time"])
+        plev = np.array([1000.0, 700.0, 500.0, 200.0], dtype=np.float64)
+        ds_plev = xr.Dataset(
+            data_vars={
+                "T": (
+                    ("time", "plev", "lat", "lon"),
+                    np.zeros((ntime, model.nlev, model.nlat, model.nlon), dtype=np.float64),
+                    {"units": "K"},
+                ),
+            },
+            coords={
+                "time": (("time",), traj["time"], {"units": "seconds"}),
+                "plev": (("plev",), plev, {"units": "hPa", "standard_name": "air_pressure"}),
+                "lat": (("lat",), model.lat, {"units": "degrees_north"}),
+                "lon": (("lon",), model.lon, {"units": "degrees_east"}),
+            },
+        )
+        plev_data = from_xarray(ds_plev)
+        assert plev_data["var_vertical_coord_types"].get("T") == "isobaric"
+        with pytest.raises(ValueError, match=r"isobaric|sigma"):
+            model.orient_fields(plev_data)
+        with pytest.raises(ValueError, match=r"isobaric|sigma"):
+            model.read_state_xarray(ds_plev, time_index=0)
+
+        # 4D field on mismatched alternate vertical coordinate must be rejected
+        ds_alt_bad = xr.Dataset(
+            data_vars={
+                "T": (
+                    ("time", "lev_alt", "lat", "lon"),
+                    np.zeros((ntime, model.nlev, model.nlat, model.nlon), dtype=np.float64),
+                    {"units": "K"},
+                ),
+            },
+            coords={
+                "time": (("time",), traj["time"], {"units": "seconds"}),
+                "sigma": (("sigma",), model.sigma, {"units": "1"}),
+                "lev_alt": (("lev_alt",), np.linspace(0.95, 0.05, model.nlev), {"units": "1"}),
+                "lat": (("lat",), model.lat, {"units": "degrees_north"}),
+                "lon": (("lon",), model.lon, {"units": "degrees_east"}),
+            },
+        )
+        alt_data = from_xarray(ds_alt_bad)
+        assert "T" in alt_data["var_vertical_coord_types"]
+        with pytest.raises(ValueError, match=r"lev_alt|sigma"):
+            model.read_state_xarray(ds_alt_bad, time_index=-1)
+
+
+def test_read_state_xarray_parity_orientation_units_and_lazy_slicing(tmp_path: Path) -> None:
+    """DryLBM.read_state_xarray matches read_state for orientation, units, and lazy slicing."""
+    with DryLBM(truncation=5, nlev=4, num_threads=1) as model:
+        fT = _make_forcing(model)
+        traj = model.integrate(
+            forcing_T=fT,
+            dt=1800.0,
+            nsteps=4,
+            output_interval=2,
+            include_initial=True,
+        )
+        ds_traj = model.to_xarray(traj)
+        nc_traj = tmp_path / "traj.nc"
+        model.to_netcdf(nc_traj, traj)
+
+        for tidx in (0, 1, -1):
+            st_xr = model.read_state_xarray(ds_traj, time_index=tidx)
+            st_nc = model.read_state(nc_traj, time_index=tidx)
+            for key in ("u", "v", "vor", "div", "T", "ps"):
+                assert st_xr[key] is not None and st_nc[key] is not None
+                np.testing.assert_allclose(st_xr[key], st_nc[key])
+
+        # Flipped sigma (top->bottom) and flipped latitude (N->S)
+        ds_flipped = ds_traj.isel(sigma=slice(None, None, -1), lat=slice(None, None, -1))
+        nc_flipped = tmp_path / "traj_flipped.nc"
+        ds_flipped.to_netcdf(nc_flipped)
+        st_flip_xr = model.read_state_xarray(ds_flipped, time_index=1)
+        st_flip_nc = model.read_state(nc_flipped, time_index=1)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            assert st_flip_xr[key] is not None and st_flip_nc[key] is not None
+            np.testing.assert_allclose(st_flip_xr[key], st_flip_nc[key])
+            np.testing.assert_allclose(st_flip_xr[key], traj[key][1])
+
+        # Single-snapshot Dataset (no time dim)
+        snap = model.integrate(forcing_T=fT, dt=1800.0, nsteps=2)
+        ds_snap = model.to_xarray(snap)
+        nc_snap = tmp_path / "snap.nc"
+        model.to_netcdf(nc_snap, snap)
+        st_snap_xr = model.read_state_xarray(ds_snap)
+        st_snap_nc = model.read_state(nc_snap)
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            assert st_snap_xr[key] is not None and st_snap_nc[key] is not None
+            np.testing.assert_allclose(st_snap_xr[key], st_snap_nc[key])
+
+        with pytest.raises(ValueError, match="time_index=1"):
+            model.read_state_xarray(ds_snap, time_index=1)
+
+        # Non-SI units (hPa for ps, degC for T) must be rejected identically to read_state
+        ds_hpa = ds_snap.copy(deep=True)
+        ds_hpa["ps"].attrs["units"] = "hPa"
+        with pytest.raises(ValueError, match=r"units|hPa|Pa"):
+            model.read_state_xarray(ds_hpa)
+
+        ds_degc = ds_snap.copy(deep=True)
+        ds_degc["T"].attrs["units"] = "degC"
+        with pytest.raises(ValueError, match=r"units|degC|K"):
+            model.read_state_xarray(ds_degc)
+
+        # Lazy DataArray verification: unselected vars and full 4D array are never materialized
+        access_log: list[str] = []
+
+        class _LazyDataArray:
+            def __init__(
+                self,
+                name: str,
+                data: np.ndarray,
+                dims: tuple[str, ...],
+                attrs: dict[str, Any] | None = None,
+            ) -> None:
+                self._name = name
+                self._data = data
+                self.dims = dims
+                self.shape = data.shape
+                self.dtype = data.dtype
+                self.attrs = dict(attrs or {})
+                self.encoding: dict[str, Any] = {}
+                self.coords: dict[str, Any] = {}
+
+            def isel(self, indexers: dict[str, int]) -> _LazyDataArray:
+                assert list(indexers.keys()) == [self.dims[0]]
+                idx = indexers[self.dims[0]]
+                access_log.append(f"isel:{self._name}:{idx}")
+                return _LazyDataArray(
+                    f"{self._name}[{idx}]",
+                    self._data[idx],
+                    self.dims[1:],
+                    self.attrs,
+                )
+
+            @property
+            def values(self) -> np.ndarray:
+                access_log.append(f"values:{self._name}")
+                return self._data
+
+        class _LazyDataset:
+            def __init__(self) -> None:
+                self.coords = {
+                    "time": _LazyDataArray("time", traj["time"], ("time",), {"units": "seconds"}),
+                    "sigma": _LazyDataArray("sigma", model.sigma, ("sigma",), {"units": "1"}),
+                    "lat": _LazyDataArray("lat", model.lat, ("lat",), {"units": "degrees_north"}),
+                    "lon": _LazyDataArray("lon", model.lon, ("lon",), {"units": "degrees_east"}),
+                }
+                self.data_vars = {
+                    "T": _LazyDataArray(
+                        "T", traj["T"], ("time", "sigma", "lat", "lon"), {"units": "K"}
+                    ),
+                    "ps": _LazyDataArray("ps", traj["ps"], ("time", "lat", "lon"), {"units": "Pa"}),
+                    "unused_huge": _LazyDataArray(
+                        "unused_huge",
+                        np.zeros((10, model.nlev, model.nlat, model.nlon), dtype=np.float64),
+                        ("time", "sigma", "lat", "lon"),
+                    ),
+                }
+                self.variables = {**self.coords, **self.data_vars}
+                self.attrs: dict[str, Any] = {}
+
+        lazy_ds = _LazyDataset()
+        with pytest.raises(ValueError, match="out of bounds"):
+            model.read_state_xarray(lazy_ds, time_index=99)
+        assert access_log == []
+
+        with pytest.warns(UserWarning, match="unused_huge"):
+            st_lazy = model.read_state_xarray(lazy_ds, time_index=1)
+        np.testing.assert_allclose(st_lazy["T"], traj["T"][1])
+        np.testing.assert_allclose(st_lazy["ps"], traj["ps"][1])
+        assert "values:T" not in access_log
+        assert "values:ps" not in access_log
+        assert "values:unused_huge" not in access_log
+        assert "values:T[1]" in access_log
+        assert "values:ps[1]" in access_log
+
+
+def test_integrate_initial_state_xarray_single_and_multistep() -> None:
+    """DryLBM.integrate safely routes xarray.Dataset initial_state through read_state_xarray."""
+    with DryLBM(truncation=5, nlev=4, num_threads=1) as model:
+        fT = _make_forcing(model)
+        snap = model.integrate(forcing_T=fT, dt=1800.0, nsteps=2)
+        ds_snap = model.to_xarray(snap)
+        ds_flipped = ds_snap.isel(sigma=slice(None, None, -1), lat=slice(None, None, -1))
+
+        oriented_state = model.read_state_xarray(ds_flipped)
+        res_from_dict = model.integrate(
+            initial_state=oriented_state,
+            dt=1800.0,
+            nsteps=4,
+            output_interval=2,
+            include_initial=True,
+        )
+        res_from_ds = model.integrate(
+            initial_state=ds_flipped,
+            dt=1800.0,
+            nsteps=4,
+            output_interval=2,
+            include_initial=True,
+        )
+        np.testing.assert_allclose(res_from_ds["time"], res_from_dict["time"])
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(res_from_ds[key], res_from_dict[key])
+
+        # Singleton time dimension in xarray.Dataset is also accepted cleanly
+        ds_singleton = ds_flipped.expand_dims(time=[0.0])
+        res_from_singleton = model.integrate(
+            initial_state=ds_singleton,
+            dt=1800.0,
+            nsteps=4,
+            output_interval=2,
+            include_initial=True,
+        )
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(res_from_singleton[key], res_from_dict[key])
+
+        # Non-SI units in initial_state Dataset must raise instead of silently corrupting state
+        ds_hpa = ds_snap.copy(deep=True)
+        ds_hpa["ps"].attrs["units"] = "hPa"
+        with pytest.raises(ValueError, match=r"units|hPa|Pa"):
+            model.integrate(initial_state=ds_hpa, dt=1800.0, nsteps=1)
+
+        ds_degc = ds_snap.copy(deep=True)
+        ds_degc["T"].attrs["units"] = "degC"
+        with pytest.raises(ValueError, match=r"units|degC|K"):
+            model.integrate(initial_state=ds_degc, dt=1800.0, nsteps=1)
+
+        # Multi-step xarray.Dataset must raise ValueError pointing to read_state_xarray
+        ds_multi = model.to_xarray(res_from_dict)
+        with pytest.raises(
+            ValueError, match=r"model\.read_state_xarray\(dataset, time_index=\.\.\.\)"
+        ):
+            model.integrate(initial_state=ds_multi, dt=1800.0, nsteps=1)
+
+
+@pytest.mark.parametrize("disable_cftime", [False, True])
+def test_cf_reference_time_without_netcdf4(
+    monkeypatch: pytest.MonkeyPatch, disable_cftime: bool
+) -> None:
+    """CF reference-time validation and equivalence work without netCDF4 (and without cftime)."""
+    import openlbm.io as io_mod
+
+    monkeypatch.setattr(io_mod, "netCDF4", None)
+    if disable_cftime:
+        monkeypatch.setattr(io_mod, "cftime", None)
+
+    # Valid origins in proleptic_gregorian and standard calendars
+    meta = io_mod._resolve_time_meta("2000-01-01 00:00:00", calendar="proleptic_gregorian")
+    assert meta["units"] == "seconds since 2000-01-01 00:00:00"
+    assert meta["calendar"] == "proleptic_gregorian"
+    meta_std = io_mod._resolve_time_meta("2000-01-01", calendar="standard")
+    assert meta_std["units"] == "seconds since 2000-01-01"
+
+    # Malformed origins must still be rejected
+    for bad_origin in ("not-a-date", "2000-02-30 00:00:00", "2000-13-01", "2001-02-29"):
+        with pytest.raises(ValueError, match=r"Invalid CF-1\.8 time_origin/calendar"):
+            io_mod._resolve_time_meta(bad_origin, calendar="proleptic_gregorian")
+
+    # Unsupported non-Gregorian calendars must NOT be silently ignored when cftime is also absent
+    if disable_cftime:
+        with pytest.raises(ValueError, match=r"Invalid CF-1\.8 time_origin/calendar"):
+            io_mod._resolve_time_meta("2000-01-01 00:00:00", calendar="noleap")
+        with pytest.raises(ValueError, match=r"Invalid CF-1\.8 time_origin/calendar"):
+            io_mod._resolve_time_meta("2000-01-01 00:00:00", calendar="360_day")
+
+    # Equivalent Gregorian epochs in different units (hours vs seconds, shifted epoch, tz offset)
+    coord_hours = {
+        "kind": "numeric",
+        "values": np.array([0.0, 1.0, 2.0]),
+        "attrs": {"units": "hours since 2000-01-01", "calendar": "proleptic_gregorian"},
+    }
+    coord_seconds = {
+        "kind": "numeric",
+        "values": np.array([0.0, 3600.0, 7200.0]),
+        "attrs": {"units": "seconds since 2000-01-01 00:00:00", "calendar": "proleptic_gregorian"},
+    }
+    coord_shifted = {
+        "kind": "numeric",
+        "values": np.array([12.0, 13.0, 14.0]),
+        "attrs": {"units": "hours since 1999-12-31T12:00:00Z", "calendar": "proleptic_gregorian"},
+    }
+    coord_diff = {
+        "kind": "numeric",
+        "values": np.array([0.0, 3600.0, 7201.0]),
+        "attrs": {"units": "seconds since 2000-01-01 00:00:00", "calendar": "proleptic_gregorian"},
+    }
+    assert io_mod._time_coords_equivalent(coord_hours, coord_seconds) is True
+    assert io_mod._time_coords_equivalent(coord_hours, coord_shifted) is True
+    assert io_mod._time_coords_equivalent(coord_hours, coord_diff) is False
+
+    # Standard / gregorian calendar alias equivalence
+    coord_std_a = {
+        "kind": "numeric",
+        "values": np.array([0.0, 24.0]),
+        "attrs": {"units": "hours since 2000-01-01", "calendar": "standard"},
+    }
+    coord_std_b = {
+        "kind": "numeric",
+        "values": np.array([0.0, 1.0]),
+        "attrs": {"units": "days since 2000-01-01 00:00:00", "calendar": "gregorian"},
+    }
+    assert io_mod._time_coords_equivalent(coord_std_a, coord_std_b) is True
+
+    # Non-Gregorian calendar comparison without cftime/netCDF4 must fail closed (False)
+    if disable_cftime:
+        coord_noleap_a = {
+            "kind": "numeric",
+            "values": np.array([0.0, 24.0]),
+            "attrs": {"units": "hours since 2000-01-01", "calendar": "noleap"},
+        }
+        coord_noleap_b = {
+            "kind": "numeric",
+            "values": np.array([0.0, 1.0]),
+            "attrs": {"units": "days since 2000-01-01", "calendar": "365_day"},
+        }
+        assert io_mod._time_coords_equivalent(coord_noleap_a, coord_noleap_b) is False

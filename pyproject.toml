@@ -83,6 +83,8 @@ warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
 module = [
+    "cftime",
+    "cftime.*",
     "eccodes",
     "eccodes.*",
     "netCDF4",

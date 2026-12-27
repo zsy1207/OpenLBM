@@ -46,6 +46,7 @@ from .io import (
     _collect_time_dims,
     _inspect_netcdf_data_vars,
     _is_time_dim,
+    _is_xarray_object,
     _open_netcdf_dataset,
     _read_netcdf_dataset,
     _unmask_float64,
@@ -2435,9 +2436,41 @@ class DryLBM:
         *,
         ps_is_pa: bool = True,
     ) -> np.ndarray | None:
-        """Convert an optional grid-space dict or 1D spectral vector into ``x0_spec``."""
+        """Convert an optional grid-space dict, xarray Dataset, or 1D spectral vector."""
         if initial_state is None:
             return None
+        if _is_xarray_object(initial_state) and isinstance(initial_state, Mapping):
+            xr_ds: Any = initial_state
+            _validate_1d_coord_shapes_from_mapping(xr_ds.coords)
+            meta_shapes, meta_dims, meta_attrs, time_dims = _inspect_xarray_data_vars(xr_ds)
+            meta_ndims = {name: len(shape) for name, shape in meta_shapes.items()}
+            resolved = resolve_fields(
+                meta_shapes,
+                STATE_ALIASES,
+                var_attrs=meta_attrs,
+                kind="state",
+                allow_empty=False,
+                warn_unrecognized=False,
+                field_ndims=meta_ndims,
+            )
+            for target_name, key in resolved.items():
+                if key is None:
+                    continue
+                shape = meta_shapes[key]
+                dims = meta_dims[key]
+                expected_ndim = 2 if target_name == "ps" else 3
+                if (
+                    dims
+                    and _is_time_dim(dims[0], time_dims)
+                    and len(dims) in (expected_ndim, expected_ndim + 1)
+                    and shape[0] > 1
+                ):
+                    raise ValueError(
+                        f"initial_state['{target_name}'] has shape {shape} with leading time "
+                        f"dimension '{dims[0]}' of length {shape[0]}; pass a single snapshot "
+                        f"or use model.read_state_xarray(dataset, time_index=...)"
+                    )
+            initial_state = self.read_state_xarray(initial_state)
         if isinstance(initial_state, Mapping):
             valid_keys = {"u", "v", "vor", "div", "T", "ps"}
             ignored_keys = {"info", "time"}
@@ -3511,6 +3544,168 @@ class DryLBM:
             data, allow_empty=allow_empty, resolved=resolved_meta
         )
 
+    def _read_state_metadata_first(
+        self,
+        source: Any,
+        *,
+        backend: Literal["netcdf", "xarray"],
+        idx: int,
+        allow_empty: bool,
+        max_bytes: int | None,
+        stacklevel: int = 4,
+    ) -> dict[str, np.ndarray | None]:
+        """Resolve, time-slice lazily, validate, and orient a state from NetCDF4 or xarray."""
+        limit_bytes = _validate_max_bytes(max_bytes)
+        ctx: AbstractContextManager[Any]
+        inspect_vars: Callable[
+            [Any],
+            tuple[
+                dict[str, tuple[int, ...]],
+                dict[str, tuple[str, ...]],
+                dict[str, dict[str, Any]],
+                Collection[str],
+            ],
+        ]
+        read_selected: Callable[..., dict[str, Any]]
+        if backend == "netcdf":
+            ctx = _open_netcdf_dataset(source)
+            coord_attr = "variables"
+            inspect_vars = _inspect_netcdf_data_vars
+            read_selected = _read_netcdf_dataset
+        elif backend == "xarray":
+            ctx = nullcontext(source)
+            coord_attr = "coords"
+            inspect_vars = _inspect_xarray_data_vars
+            read_selected = _from_xarray
+        else:
+            raise ValueError(f"Unsupported state loader backend: {backend!r}")
+
+        with ctx as ds:
+            _validate_1d_coord_shapes_from_mapping(getattr(ds, coord_attr))
+            meta_shapes, meta_dims, meta_attrs, time_dims = inspect_vars(ds)
+            meta_ndims = {name: len(shape) for name, shape in meta_shapes.items()}
+            resolved = resolve_fields(
+                meta_shapes,
+                STATE_ALIASES,
+                var_attrs=meta_attrs,
+                kind="state",
+                allow_empty=allow_empty,
+                warn_unrecognized=False,
+                field_ndims=meta_ndims,
+            )
+            time_slices: dict[str, int] = {}
+            for target_name, key in resolved.items():
+                if key is None:
+                    continue
+                shape = meta_shapes[key]
+                dims = meta_dims[key]
+                expected_ndim = 2 if target_name == "ps" else 3
+                if len(dims) == expected_ndim + 1 and dims and _is_time_dim(dims[0], time_dims):
+                    ntime = int(shape[0])
+                    if idx < -ntime or idx >= ntime:
+                        raise ValueError(
+                            f"time_index={idx} is out of bounds for field '{target_name}' "
+                            f"with time dimension of length {ntime}"
+                        )
+                    time_slices[key] = idx
+                    post_shape = shape[1:]
+                elif (
+                    len(dims) == expected_ndim
+                    and dims
+                    and _is_time_dim(dims[0], time_dims)
+                    and shape[0] > 1
+                ):
+                    raise ValueError(
+                        f"State field '{target_name}' has a multi-timestep leading time "
+                        f"dimension '{dims[0]}' of length {shape[0]} (shape {shape}) instead "
+                        f"of a vertical level dimension"
+                    )
+                else:
+                    if idx not in (0, -1):
+                        raise ValueError(
+                            f"time_index={idx} cannot be applied to single-snapshot field "
+                            f"'{target_name}' without a time dimension"
+                        )
+                    post_shape = shape
+                if len(post_shape) != expected_ndim:
+                    raise ValueError(
+                        f"State field '{target_name}' must be {expected_ndim}D after time "
+                        f"selection, got shape {post_shape}"
+                    )
+            selected_vars = tuple(key for key in resolved.values() if key is not None)
+            data = read_selected(
+                ds,
+                max_bytes=limit_bytes,
+                variables=selected_vars,
+                time_slices=time_slices,
+            )
+
+        resolve_fields(
+            meta_shapes,
+            STATE_ALIASES,
+            var_attrs=meta_attrs,
+            kind="state",
+            allow_empty=allow_empty,
+            warn_unrecognized=True,
+            field_ndims=meta_ndims,
+            stacklevel=stacklevel,
+        )
+        attrs = data.get("attrs") or {}
+        attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
+        _validate_selected_time_axes(data, selected_vars)
+        selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
+            data,
+            resolved,
+            sigma=data.get("sigma"),
+            use_source_key_for_shape_errors=False,
+            stacklevel=2,
+        )
+        oriented = self._orient_field_mapping(
+            selected,
+            sigma=sigma,
+            lat=data.get("lat"),
+            lon=data.get("lon"),
+            attrs=attrs,
+            var_vertical_coord_types=selected_var_vtypes,
+            selected_keys=tuple(k for k, a in selected.items() if a.ndim == 3),
+            attrs_vertical_coord_type_derived=attrs_vtype_derived,
+        )
+        return {
+            "u": oriented.get("u"),
+            "v": oriented.get("v"),
+            "vor": oriented.get("vor"),
+            "div": oriented.get("div"),
+            "T": oriented.get("T"),
+            "ps": oriented.get("ps"),
+        }
+
+    def read_state_xarray(
+        self,
+        dataset: Any,
+        *,
+        time_index: int = -1,
+        allow_empty: bool = False,
+        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
+    ) -> dict[str, np.ndarray | None]:
+        """Read and orient a grid-space perturbation state from an ``xarray.Dataset``.
+
+        Resolves variables to ``u``, ``v``, ``vor``, ``div``, ``T``, and ``ps``
+        using :data:`~openlbm.io.STATE_ALIASES`. When loading a multi-step
+        trajectory Dataset with a leading time dimension, selects ``time_index``
+        (default ``-1``, the final saved snapshot) lazily before materializing
+        array values, and applies the same vertical-axis, unit, and orientation
+        checks as :meth:`read_state`.
+        """
+        idx = _require_int(time_index, "time_index")
+        return self._read_state_metadata_first(
+            dataset,
+            backend="xarray",
+            idx=idx,
+            allow_empty=allow_empty,
+            max_bytes=max_bytes,
+            stacklevel=4,
+        )
+
     def read_state(
         self,
         path: str | Path,
@@ -3529,159 +3724,92 @@ class DryLBM:
         idx = _require_int(time_index, "time_index")
 
         p = Path(path)
-        if is_grib_path(p):
-            data = read_grib(p, max_bytes=max_bytes)
-            resolved = resolve_fields(
-                data["fields"],
-                STATE_ALIASES,
-                var_attrs=data.get("var_attrs"),
-                kind="state",
+        if not is_grib_path(p):
+            return self._read_state_metadata_first(
+                p,
+                backend="netcdf",
+                idx=idx,
                 allow_empty=allow_empty,
-                stacklevel=3,
-            )
-            attrs = data.get("attrs") or {}
-            var_vtypes = data.get("var_vertical_coord_types")
-            attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
-            orig_var_dims = data.get("var_dims") or {}
-            time_dims = data.get("time_dims")
-
-            _validate_selected_time_axes(
-                data,
-                tuple(key for key in resolved.values() if key is not None),
+                max_bytes=max_bytes,
+                stacklevel=4,
             )
 
-            sliced_fields: dict[str, np.ndarray] = dict(data["fields"])
-            sliced_var_dims: dict[str, tuple[str, ...]] = dict(orig_var_dims)
-            sliced_2d_keys: set[str] = set()
+        data = read_grib(p, max_bytes=max_bytes)
+        resolved = resolve_fields(
+            data["fields"],
+            STATE_ALIASES,
+            var_attrs=data.get("var_attrs"),
+            kind="state",
+            allow_empty=allow_empty,
+            stacklevel=3,
+        )
+        attrs = data.get("attrs") or {}
+        var_vtypes = data.get("var_vertical_coord_types")
+        attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
+        orig_var_dims = data.get("var_dims") or {}
+        time_dims = data.get("time_dims")
 
-            for target_name, key in resolved.items():
-                if key is None:
-                    continue
-                arr = _unmask_float64(data["fields"][key])
-                dims = tuple(orig_var_dims.get(key, ()))
-                expected_ndim = 2 if target_name == "ps" else 3
-                if len(dims) == expected_ndim + 1 and dims and _is_time_dim(dims[0], time_dims):
-                    ntime = int(arr.shape[0])
-                    if idx < -ntime or idx >= ntime:
-                        raise ValueError(
-                            f"time_index={idx} is out of bounds for field '{target_name}' "
-                            f"with time dimension of length {ntime}"
-                        )
-                    arr = np.ascontiguousarray(arr[idx])
-                    sliced_var_dims[key] = dims[1:]
-                elif (
-                    len(dims) == expected_ndim
-                    and dims
-                    and _is_time_dim(dims[0], time_dims)
-                    and arr.shape[0] > 1
-                ):
+        _validate_selected_time_axes(
+            data,
+            tuple(key for key in resolved.values() if key is not None),
+        )
+
+        sliced_fields: dict[str, np.ndarray] = dict(data["fields"])
+        sliced_var_dims: dict[str, tuple[str, ...]] = dict(orig_var_dims)
+        sliced_2d_keys: set[str] = set()
+
+        for target_name, key in resolved.items():
+            if key is None:
+                continue
+            arr = _unmask_float64(data["fields"][key])
+            dims = tuple(orig_var_dims.get(key, ()))
+            expected_ndim = 2 if target_name == "ps" else 3
+            if len(dims) == expected_ndim + 1 and dims and _is_time_dim(dims[0], time_dims):
+                ntime = int(arr.shape[0])
+                if idx < -ntime or idx >= ntime:
                     raise ValueError(
-                        f"State field '{target_name}' has a multi-timestep leading time dimension "
-                        f"'{dims[0]}' of length {arr.shape[0]} (shape {arr.shape}) instead of a "
-                        f"vertical level dimension"
+                        f"time_index={idx} is out of bounds for field '{target_name}' "
+                        f"with time dimension of length {ntime}"
                     )
-                else:
-                    if idx not in (0, -1):
-                        raise ValueError(
-                            f"time_index={idx} cannot be applied to single-snapshot field "
-                            f"'{target_name}' without a time dimension"
-                        )
-                if arr.ndim != expected_ndim:
+                arr = np.ascontiguousarray(arr[idx])
+                sliced_var_dims[key] = dims[1:]
+            elif (
+                len(dims) == expected_ndim
+                and dims
+                and _is_time_dim(dims[0], time_dims)
+                and arr.shape[0] > 1
+            ):
+                raise ValueError(
+                    f"State field '{target_name}' has a multi-timestep leading time dimension "
+                    f"'{dims[0]}' of length {arr.shape[0]} (shape {arr.shape}) instead of a "
+                    f"vertical level dimension"
+                )
+            else:
+                if idx not in (0, -1):
                     raise ValueError(
-                        f"State field '{target_name}' must be {expected_ndim}D after time "
-                        f"selection, got shape {arr.shape}"
+                        f"time_index={idx} cannot be applied to single-snapshot field "
+                        f"'{target_name}' without a time dimension"
                     )
-                sliced_fields[key] = arr
-                if arr.ndim == 2:
-                    sliced_2d_keys.add(key)
-
-            sliced_var_vtypes = (
-                {k: v for k, v in var_vtypes.items() if k not in sliced_2d_keys}
-                if var_vtypes is not None
-                else None
-            )
-            sliced_data = {
-                **data,
-                "fields": sliced_fields,
-                "var_dims": sliced_var_dims,
-                "var_vertical_coord_types": sliced_var_vtypes,
-            }
-        else:
-            limit_bytes = _validate_max_bytes(max_bytes)
-            with _open_netcdf_dataset(p) as ds:
-                _validate_1d_coord_shapes_from_mapping(ds.variables)
-                meta_shapes, meta_dims, meta_attrs, time_dims = _inspect_netcdf_data_vars(ds)
-                meta_ndims = {name: len(shape) for name, shape in meta_shapes.items()}
-                resolved = resolve_fields(
-                    meta_shapes,
-                    STATE_ALIASES,
-                    var_attrs=meta_attrs,
-                    kind="state",
-                    allow_empty=allow_empty,
-                    warn_unrecognized=False,
-                    field_ndims=meta_ndims,
+            if arr.ndim != expected_ndim:
+                raise ValueError(
+                    f"State field '{target_name}' must be {expected_ndim}D after time "
+                    f"selection, got shape {arr.shape}"
                 )
-                time_slices: dict[str, int] = {}
-                for target_name, key in resolved.items():
-                    if key is None:
-                        continue
-                    shape = meta_shapes[key]
-                    dims = meta_dims[key]
-                    expected_ndim = 2 if target_name == "ps" else 3
-                    if len(dims) == expected_ndim + 1 and dims and _is_time_dim(dims[0], time_dims):
-                        ntime = int(shape[0])
-                        if idx < -ntime or idx >= ntime:
-                            raise ValueError(
-                                f"time_index={idx} is out of bounds for field '{target_name}' "
-                                f"with time dimension of length {ntime}"
-                            )
-                        time_slices[key] = idx
-                        post_shape = shape[1:]
-                    elif (
-                        len(dims) == expected_ndim
-                        and dims
-                        and _is_time_dim(dims[0], time_dims)
-                        and shape[0] > 1
-                    ):
-                        raise ValueError(
-                            f"State field '{target_name}' has a multi-timestep leading time "
-                            f"dimension '{dims[0]}' of length {shape[0]} (shape {shape}) instead "
-                            f"of a vertical level dimension"
-                        )
-                    else:
-                        if idx not in (0, -1):
-                            raise ValueError(
-                                f"time_index={idx} cannot be applied to single-snapshot field "
-                                f"'{target_name}' without a time dimension"
-                            )
-                        post_shape = shape
-                    if len(post_shape) != expected_ndim:
-                        raise ValueError(
-                            f"State field '{target_name}' must be {expected_ndim}D after time "
-                            f"selection, got shape {post_shape}"
-                        )
-                selected_vars = tuple(key for key in resolved.values() if key is not None)
-                data = _read_netcdf_dataset(
-                    ds,
-                    max_bytes=limit_bytes,
-                    variables=selected_vars,
-                    time_slices=time_slices,
-                )
+            sliced_fields[key] = arr
+            if arr.ndim == 2:
+                sliced_2d_keys.add(key)
 
-            resolve_fields(
-                meta_shapes,
-                STATE_ALIASES,
-                var_attrs=meta_attrs,
-                kind="state",
-                allow_empty=allow_empty,
-                warn_unrecognized=True,
-                field_ndims=meta_ndims,
-                stacklevel=3,
-            )
-            attrs = data.get("attrs") or {}
-            attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
-            _validate_selected_time_axes(data, selected_vars)
-            sliced_data = data
+        sliced_var_vtypes = (
+            {k: v for k, v in var_vtypes.items() if k not in sliced_2d_keys}
+            if var_vtypes is not None
+            else None
+        )
+        sliced_data = {
+            **data,
+            "fields": sliced_fields,
+            "var_dims": sliced_var_dims,
+            "var_vertical_coord_types": sliced_var_vtypes,
+        }
         selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
             sliced_data,
             resolved,
