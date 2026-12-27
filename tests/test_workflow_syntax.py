@@ -118,6 +118,48 @@ def test_all_workflows_yaml_and_release_gate():
     matrix = jobs["verify-wheel-runtimes"]["strategy"]["matrix"]
     assert matrix["os"] == ["ubuntu-latest", "windows-latest"]
     assert matrix["python-version"] == ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+
+    ci_jobs = docs["ci.yml"]["jobs"]
+    ci_verify = ci_jobs["verify-wheel-runtimes"]
+    assert ci_verify["needs"] == ["build-wheels"]
+    assert ci_verify["timeout-minutes"] == "15"
+    assert ci_verify["strategy"]["fail-fast"] == "false"
+    ci_matrix = ci_verify["strategy"]["matrix"]
+    assert ci_matrix["os"] == matrix["os"]
+    assert ci_matrix["python-version"] == matrix["python-version"]
+
+    ci_uploads = {
+        step["with"]["name"]: step
+        for step in ci_jobs["build-wheels"]["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    }
+    ci_downloads = {
+        step["with"]["name"]: step
+        for step in ci_verify["steps"]
+        if step.get("uses", "").startswith("actions/download-artifact@")
+    }
+    assert set(ci_downloads) == set(ci_uploads)
+    wheel_upload = next(
+        step for step in ci_uploads.values() if step["with"].get("path") == "wheelhouse/*.whl"
+    )
+    proof_upload = next(
+        step
+        for step in ci_uploads.values()
+        if step["with"].get("path") == "windows-repair-proof.json"
+    )
+    assert wheel_upload["with"].get("if-no-files-found") == "error"
+    assert proof_upload.get("if") == "runner.os == 'Windows'"
+    assert proof_upload["with"].get("if-no-files-found") == "error"
+    assert proof_upload["with"].get("retention-days") == "7"
+    assert proof_upload["with"].get("overwrite") == "true"
+    wheel_download = ci_downloads[wheel_upload["with"]["name"]]
+    assert wheel_download["with"]["path"] == "wheelhouse"
+    assert "run-id" not in wheel_download["with"]
+    proof_download = ci_downloads[proof_upload["with"]["name"]]
+    assert proof_download.get("if") == "runner.os == 'Windows'"
+    assert proof_download["with"]["path"] == "windows-proof"
+    assert "run-id" not in proof_download["with"]
+
     for name, job in jobs.items():
         if name not in {"publish-release", "publish-pypi"}:
             assert job.get("permissions", {}).get("id-token") != "write"
@@ -192,8 +234,41 @@ def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
 
 
 def test_ci_upload_artifacts_enable_overwrite_and_distinct_names():
-    expanded_names = _assert_workflow_upload_artifacts("ci.yml", expected_upload_steps=1)
-    assert expanded_names == ["wheels-ubuntu-latest", "wheels-windows-latest"]
+    yaml = pytest.importorskip("yaml")
+    expanded_names = _assert_workflow_upload_artifacts("ci.yml", expected_upload_steps=2)
+    assert expanded_names == [
+        "wheels-ubuntu-latest",
+        "wheels-windows-latest",
+        "windows-repair-proof",
+    ]
+
+    ci_path = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+    ci = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+    verify_job = ci["jobs"]["verify-wheel-runtimes"]
+    assert verify_job["needs"] == ["build-wheels"]
+    timeout = verify_job.get("timeout-minutes")
+    assert type(timeout) is int and 1 <= timeout <= 30
+
+    verify_os_values = verify_job["strategy"]["matrix"]["os"]
+    expanded_downloads = []
+    for step in verify_job.get("steps", []):
+        if not step.get("uses", "").startswith("actions/download-artifact@"):
+            continue
+        step_with = step.get("with", {})
+        assert "run-id" not in step_with, (
+            f"ci.yml: verify-wheel-runtimes / {step.get('name')} must download from the same run"
+        )
+        artifact_name = step_with.get("name")
+        assert isinstance(artifact_name, str) and artifact_name.strip()
+        step_if = step.get("if", "")
+        for os_name in verify_os_values:
+            if "runner.os == 'Linux'" in step_if and not os_name.startswith("ubuntu"):
+                continue
+            if "runner.os == 'Windows'" in step_if and not os_name.startswith("windows"):
+                continue
+            expanded_downloads.append(artifact_name.replace("${{ matrix.os }}", os_name))
+
+    assert expanded_downloads == expanded_names
 
 
 def _makefile_recipe(makefile: str, target: str) -> str:
@@ -241,6 +316,7 @@ def test_agents_and_makefile_ci_parity():
     )
 
     assert "cpp-tests" in agents_md
+    assert "verify-wheel-runtimes" in agents_md
     assert "-DBUILD_TESTING=ON" in agents_md
     assert "-DOPENLBM_WERROR=ON" in agents_md
     assert "cmake -E chdir build ctest -C Release --output-on-failure --no-tests=error" in agents_md
