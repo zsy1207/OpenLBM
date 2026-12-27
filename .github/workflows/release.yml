@@ -413,6 +413,10 @@ jobs:
       - name: Build Linux wheels with cibuildwheel
         if: runner.os == 'Linux'
         uses: pypa/cibuildwheel@faf86a6ed7efa889faf6996aa23820831055001a # v2.23.3
+        # pip must expose backend output, and CMake must print its compiler/linker commands.
+        env:
+          CIBW_BUILD_VERBOSITY: "1"
+          CIBW_CONFIG_SETTINGS_LINUX: "build.verbose=true"
         with:
           output-dir: wheelhouse
 
