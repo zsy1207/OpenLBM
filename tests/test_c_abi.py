@@ -185,6 +185,63 @@ def test_spectral_integration_output_overlap(extended, scheme, nsteps) -> None:
                     np.testing.assert_array_equal(backing[dst + n :], before[dst + n :])
 
 
+@pytest.mark.parametrize("solver", list(SolverType))
+@pytest.mark.parametrize("entry", ["v1", "ex", "energy", "unscaled"])
+def test_steady_forcing_output_overlap(solver, entry):
+    """An aliased output must not erase the RHS and report false physical convergence."""
+    pdouble = ctypes.POINTER(ctypes.c_double)
+    with DryLBM(3, 2, num_threads=1, pi_damping=0.0) as m:
+        n = m.state_size
+
+        def solve(f, out):
+            info = OpenLBMSolveInfo() if entry == "v1" else OpenLBMSolveInfoEx()
+            args = [m._require_handle(), f.ctypes.data_as(pdouble), out.ctypes.data_as(pdouble)]
+            args.extend((1e-10, 25, 12, int(solver)))
+            if entry == "v1":
+                fn = m._lib.openlbm_solve_steady_spec
+            else:
+                info.struct_size = ctypes.sizeof(info)
+                if entry == "ex":
+                    fn = m._lib.openlbm_solve_steady_spec_ex
+                else:
+                    fn = m._lib.openlbm_solve_steady_spec_with_norm
+                    args.append(int(entry == "unscaled"))
+            assert fn(*args, ctypes.byref(info)) == 0
+            return {name: getattr(info, name) for name, _ in info._fields_ if name != "elapsed_sec"}
+
+        for case in ("temperature", "net_mass", "endpoints"):
+            forcing = np.zeros(n)
+            if case == "endpoints":
+                # Both one-element overlaps below must touch a nonzero RHS entry.
+                forcing[0], forcing[-1] = 1e-12, 2e-10
+            else:
+                block = 2 if case == "temperature" else 3
+                forcing[block * m.nlev * m.nmodes] = 1e-8
+            expected = np.empty(n)
+            reference = solve(forcing, expected)
+            true_rel = np.linalg.norm(m.apply_operator(expected) + forcing) / np.linalg.norm(
+                forcing
+            )
+            if case == "net_mass":
+                assert reference["converged"] == 0 and true_rel == 1.0
+            else:
+                assert reference["converged"] == 1 and true_rel < 1e-10
+            assert reference["iterations"] > 0
+            if entry != "v1":
+                assert reference["pinned_converged"] == 1
+            for offset in (0, 1, -1, n - 1, 1 - n, n, -n):
+                arena = np.full(2 * n + 2, -199.0)
+                i = 1 + max(0, -offset)
+                j = i + offset
+                src, out = arena[i : i + n], arena[j : j + n]
+                src[:] = forcing
+                before = arena.copy()
+                assert solve(src, out) == reference
+                np.testing.assert_array_equal(out, expected)
+                np.testing.assert_array_equal(arena[:j], before[:j])
+                np.testing.assert_array_equal(arena[j + n :], before[j + n :])
+
+
 def test_concurrent_solve_and_integrate_diagnostics_isolation() -> None:
     """Concurrent solve and integrate calls on a single DryLBM handle receive isolated diagnostics."""
     with DryLBM(truncation=3, nlev=2, pi_damping=0.0, num_threads=1) as model:

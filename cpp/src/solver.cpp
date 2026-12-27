@@ -1131,8 +1131,6 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
     if (restart <= 0) restart = 30;
     restart = std::min(restart, max_iter);
 
-    std::fill(x_spec, x_spec + N, 0.0);
-
     // Solve D_L * L(x) = D_L * b where b = -f, with right preconditioner M^{-1} D_L^{-1}
     const EquationScale eq(grid, op);
     std::vector<double> b(N);
@@ -1141,6 +1139,8 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
     double b_sc_norm = 0.0;
     const KrylovRhsStatus rhs_status =
         init_krylov_rhs(f_spec, eq, N, b.data(), r.data(), b_norm, b_sc_norm);
+    // The forcing may overlap the output; init_krylov_rhs has now captured all of it.
+    std::fill(x_spec, x_spec + N, 0.0);
     if (rhs_status == KrylovRhsStatus::ZeroForcing) {
         fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
         return;
@@ -1670,8 +1670,6 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     if (restart <= 0) restart = 30;
     restart = std::min(restart, max_iter);
 
-    std::fill(x_spec, x_spec + N, 0.0);
-
     // Flexible GCRO-DR: the non-resting preconditioner works in single precision, so
     // M^{-1}(V y) differs from the combination of stored vectors M^{-1} v_j by O(1e-7) relative
     // errors that would decouple the true residual from its Arnoldi estimate. Z keeps those
@@ -1782,6 +1780,8 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
     double b_norm = 0.0;
     double b_sc_norm = 0.0;
     const KrylovRhsStatus rhs_status = init_krylov_rhs(f_spec, eq, N, b, r, b_norm, b_sc_norm);
+    // The forcing may overlap the output; init_krylov_rhs has now captured all of it.
+    std::fill(x_spec, x_spec + N, 0.0);
     if (rhs_status == KrylovRhsStatus::ZeroForcing) {
         fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
         return;
@@ -2113,7 +2113,6 @@ void solve_bicgstab_ex(const Grid& grid, const LinearOperator& op, const double*
     if (tol <= 0.0) tol = 1e-8;
     if (max_iter <= 0) max_iter = 200;
 
-    std::fill(x_spec, x_spec + N, 0.0);
     const EquationScale eq(grid, op);
     std::vector<double> b(N);
     std::vector<double> b_sc(N);
@@ -2121,6 +2120,8 @@ void solve_bicgstab_ex(const Grid& grid, const LinearOperator& op, const double*
     double b_sc_norm = 0.0;
     const KrylovRhsStatus rhs_status =
         init_krylov_rhs(f_spec, eq, N, b.data(), b_sc.data(), b_norm, b_sc_norm);
+    // The forcing may overlap the output; init_krylov_rhs has now captured all of it.
+    std::fill(x_spec, x_spec + N, 0.0);
     if (rhs_status == KrylovRhsStatus::ZeroForcing) {
         fill_solve_info(info, 1, 0, 0, 0.0, 0.0, 0.0, 1, 0.0, 0.0);
         return;
