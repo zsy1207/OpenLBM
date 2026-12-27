@@ -238,9 +238,9 @@ def test_pressure_filter_in_physical_pa_retains_independent_histories():
 
 def test_invalid_inputs_pressure_and_factor_budget_are_transactional():
     with pytest.raises(ValueError, match="factors require"):
-        _toy(2, 3, max_factor_bytes=863)
-    limited = _toy(2, 3, max_factor_bytes=864)
-    assert limited.factor_bytes == 864
+        _toy(2, 3, max_factor_bytes=647)
+    limited = _toy(2, 3, max_factor_bytes=648)
+    assert limited.factor_bytes == 648
     with pytest.raises(ValueError, match="dividing a day"):
         _toy(delta=1001)
     with pytest.raises(ValueError, match="dividing a day"):
@@ -369,7 +369,7 @@ def test_packed_modal_chunks_independent_full_coupled_system(reverse):
     scales = np.r_[np.full(2 * k, 1e-6), np.ones(k), 1e-3]
     rng = np.random.default_rng(1729)
     state = stepper.start((rng.normal(size=(3 * k + 1, nm)) * scales[:, None]).ravel())
-    assert stepper.factor_bytes == 3 * (t + 1) * (k * k + k) * 8
+    assert stepper.factor_bytes == 3 * (t + 1) * k * k * 8
     for dt in (delta / 4, delta / 2, delta, delta):
         force = rng.normal(size=(3 * k + 1, nm)) * scales[:, None] * 1e-5
         previous = state.previous_spec.reshape(3 * k + 1, nm).copy()
@@ -424,14 +424,15 @@ def test_packed_modal_chunks_concurrent_local_scratch():
 
 @pytest.mark.parametrize("t,k", [(1, 1), (3, 4), (7, 3), (23, 3)])
 def test_packed_midpoint_does_not_contract_empty_triangular_tail(t, k, monkeypatch):
-    # A triangular system's final backward row is a direct diagonal solve.
-    # In particular K=1 has no contraction at all. Avoid relying on an
-    # einsum implementation to initialize an empty reduction to zero.
+    # Each mode chunk uses one nonempty batched einsum contraction for K>1
+    # and a direct scalar multiplication (zero einsum calls) for K=1.
     original = np.einsum
     calls = []
 
     def nonempty_only(subscripts, a, b, *args, **kwargs):
-        assert a.size and b.size, "midpoint attempted an empty triangular contraction"
+        assert a.size and b.size, "midpoint attempted an empty contraction"
+        assert a.ndim == 3 and a.shape[1:] == (k, k)
+        assert b.shape == (k, a.shape[0])
         calls.append((a.shape, b.shape))
         return original(subscripts, a, b, *args, **kwargs)
 
@@ -460,7 +461,111 @@ def test_packed_midpoint_does_not_contract_empty_triangular_tail(t, k, monkeypat
             rtol=2e-12,
             atol=2e-13,
         )
-    assert bool(calls) == (k > 1)
+    if k > 1:
+        width = min(nm, max(1, min(512, 2 * 1024 * 1024 // (8 * (k * k + 24 * k)))))
+    else:
+        width = min(nm, max(2 * t + 1, min(512, 2 * 1024 * 1024 // (8 * k * 24))))
+    chunks_per_step = (nm + width - 1) // width
+    assert len(calls) == (4 * chunks_per_step if k > 1 else 0)
+
+
+@pytest.mark.parametrize("kappa", [1e8, 1e10])
+def test_ill_conditioned_spd_coupling_falls_back_to_lu_with_tight_residual(kappa):
+    # A legal positive-definite nonsingular 4x4 coupling with high condition
+    # number would lose 8-10 digits via cached inverse multiplication, so
+    # LegacyTwoLevelTime must fall back to partial-pivoting LU and account for
+    # the actual LU + permutation bytes.
+    t, k, delta = 1, 4, 1200
+    radius = 6371000.0
+    q, _ = np.linalg.qr(
+        np.array(
+            [
+                [1.0, 1.0, 1.0, 1.0],
+                [1.0, -1.0, 1.0, -1.0],
+                [1.0, 1.0, -1.0, -1.0],
+                [1.0, -1.0, -1.0, 1.0],
+            ]
+        )
+    )
+    scale = 1.0 / (2.0 * (delta / radius) ** 2)
+    hm_target = q @ np.diag(np.array([kappa, 1e4, 1e2, 0.0]) * scale) @ q.T
+    zeros_d = np.zeros((k, t + 1))
+    split = dict(
+        radius=radius,
+        hydro=np.eye(k),
+        temperature_divergence=hm_target,
+        pressure_geopotential=np.zeros(k),
+        sigma_thickness=np.full(k, 1.0 / k),
+        rayleigh_vor=zeros_d,
+        rayleigh_div=zeros_d,
+        newtonian_T=zeros_d,
+    )
+    expected_lu_bytes = 3 * (t + 1) * (k * k + k) * 8
+    with pytest.raises(ValueError, match="factors require"):
+        _toy(t, k, delta, split, max_factor_bytes=expected_lu_bytes - 1)
+    stepper = _toy(t, k, delta, split, max_factor_bytes=expected_lu_bytes)
+    assert stepper.factor_bytes == expected_lu_bytes
+    assert all(plan[0] == "lu" for plan in stepper._plans.values())
+
+    # Verify the midpoint divergence solve achieves machine-precision relative
+    # residual on the coupled 4x4 SPD block for degree 1 across all stages,
+    # whereas an explicit inverse contraction loses 8-10 digits.
+    from openlbm.legacy_history import _ModeLU
+
+    nm = stepper.nmodes
+    d_mid_true = np.array([1.0, -0.5, 0.25, -1.0])
+    previous = np.zeros((3 * k + 1, nm))
+    current = np.zeros((3 * k + 1, nm))
+    max_inv_rel_residual = 0.0
+    for stage_dt in (delta / 4, delta / 2, float(delta)):
+        a = np.eye(k) - (stage_dt * stepper._lap[1]) * stage_dt * hm_target
+        rhs_target = a @ d_mid_true
+        tendency = np.zeros((3 * k + 1, nm))
+        # With zero previous/current state and zero damping/g, rhs = dt * tendency_D.
+        # Mode index 1 has degree 1.
+        tendency[k : 2 * k, 1] = rhs_target / stage_dt
+        out = stepper._advance_mode_groups(
+            previous.ravel(), current.ravel(), tendency.ravel(), stage_dt
+        ).reshape(3 * k + 1, nm)
+        # Since D_previous = 0, out_D = 2 * D_mid.
+        d_mid_got = 0.5 * out[k : 2 * k, 1]
+        rel_residual = np.linalg.norm(a @ d_mid_got - rhs_target) / np.linalg.norm(rhs_target)
+        assert rel_residual < 1e-14
+
+        lu = _ModeLU(a)
+        rhs_used = stage_dt * tendency[k : 2 * k, 1]
+        np.testing.assert_allclose(d_mid_got, lu.solve(rhs_used), rtol=1e-13, atol=1e-13)
+        inv_a = lu.solve(np.eye(k))
+        inv_res = np.linalg.norm(a @ (inv_a @ rhs_used) - rhs_used) / np.linalg.norm(rhs_used)
+        max_inv_rel_residual = max(max_inv_rel_residual, float(inv_res))
+    assert max_inv_rel_residual > 1e-9
+
+
+def test_high_level_t31l192_peak_scratch_stays_bounded():
+    import tracemalloc
+
+    t, k, delta = 31, 192, 1200
+    split = _make_split(t, k, zeros=True)
+    stepper = _toy(t, k, delta, split)
+    assert all(plan[0] == "inv" for plan in stepper._plans.values())
+    assert stepper.factor_bytes == 3 * (t + 1) * k * k * 8
+
+    x = np.zeros(stepper.state_size)
+    f = np.zeros(stepper.state_size)
+    # Warm up once before measuring peak allocation of _advance_mode_groups.
+    _ = stepper._advance_mode_groups(x, x, f, float(delta))
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    out = stepper._advance_mode_groups(x, x, f, float(delta))
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    # The returned state array is (3*192 + 1) * 1024 * 8 ~= 4.51 MiB; bounding
+    # the K^2 inverse block gather keeps total peak allocation well below the
+    # 23 MiB unbounded regression (within ~2.5 MiB above the output buffer).
+    out_bytes = out.nbytes
+    assert peak - out_bytes < 2.5 * 1024 * 1024
+    assert peak < 8.0 * 1024 * 1024
 
 
 def test_copy_f64_actionable_errors_for_all_branches():
