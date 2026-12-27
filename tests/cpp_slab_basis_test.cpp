@@ -624,12 +624,16 @@ int main() {
 
         // A tight limit must not silently spend the saved worker memory on a different
         // numerical restart. Freeze the previous planning boundary using its old 512-wide slots.
-        constexpr std::size_t n = 8192, nt = 4, m = 40;
-        const std::size_t compact = gcrodr_krylov_bytes(n, m, true, k40_max, nt);
-        const std::size_t old_plan = compact + 3 * nt * (512 - 64) * k40_max * sizeof(double);
-        const auto exact = compute_gcrodr_budget(n, 30, true, old_plan, nt);
-        CHECK(exact.m_mem_cap == static_cast<int>(m) && exact.peak_bytes == compact);
-        CHECK(compute_gcrodr_budget(n, 30, true, old_plan - 1, nt).m_mem_cap < static_cast<int>(m));
+        constexpr std::size_t kBoundaryN = 8192, kBoundaryThreads = 4, kBoundaryM = 40;
+        const std::size_t compact =
+            gcrodr_krylov_bytes(kBoundaryN, kBoundaryM, true, k40_max, kBoundaryThreads);
+        const std::size_t old_plan =
+            compact + 3 * kBoundaryThreads * (512 - 64) * k40_max * sizeof(double);
+        const auto exact = compute_gcrodr_budget(kBoundaryN, 30, true, old_plan, kBoundaryThreads);
+        CHECK(exact.m_mem_cap == static_cast<int>(kBoundaryM) && exact.peak_bytes == compact);
+        CHECK(
+            compute_gcrodr_budget(kBoundaryN, 30, true, old_plan - 1, kBoundaryThreads).m_mem_cap <
+            static_cast<int>(kBoundaryM));
 
         // T42L20 grid: N = (3*20 + 1) * (42 + 1)^2 = 112789
         constexpr std::size_t kT42L20N = 112789;
