@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <vector>
 
@@ -447,9 +448,104 @@ void test_gcrodr_restart_tile_kernel_parity() {
 }
 #endif
 
+void test_legendre_analysis_level_slices() {
+    using namespace openlbm;
+
+    const int nlevs[] = {1, 2, 3, 4, 5, 20};
+    for (const int nlev : nlevs) {
+        Config cfg = Config::make_default(15, nlev);
+        Grid g = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                              cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+        SpectralTransform spec(g);
+
+        const std::size_t nmodes = static_cast<std::size_t>(g.nmodes);
+        const std::size_t ngrid =
+            static_cast<std::size_t>(g.nlat) * static_cast<std::size_t>(g.nlon);
+        const std::size_t nl = static_cast<std::size_t>(nlev);
+
+        std::vector<double> A_grid(nl * ngrid, 0.0);
+        std::vector<double> B_grid(nl * ngrid, 0.0);
+        std::vector<double> F0_grid(nl * ngrid, 0.0);
+        std::vector<double> F1_grid(nl * ngrid, 0.0);
+        for (int k = 0; k < nlev; ++k) {
+            const double scale = (k % 2 == 0 ? 1.0 : -1.0) * (0.5 + 0.37 * static_cast<double>(k));
+            for (int j = 0; j < g.nlat; ++j) {
+                const double phi = g.lat_rad[static_cast<std::size_t>(j)];
+                for (int i = 0; i < g.nlon; ++i) {
+                    const double lon = g.lon_rad[static_cast<std::size_t>(i)];
+                    const std::size_t idx =
+                        static_cast<std::size_t>(k) * ngrid +
+                        static_cast<std::size_t>(j) * static_cast<std::size_t>(g.nlon) +
+                        static_cast<std::size_t>(i);
+                    A_grid[idx] = scale * std::cos(phi) * std::sin(2.0 * lon + 0.3 * k);
+                    B_grid[idx] = scale * std::sin(2.0 * phi) * std::cos(3.0 * lon - 0.2 * k);
+                    F0_grid[idx] =
+                        scale * (std::cos(phi) * std::cos(lon + 0.1 * k) + 0.4 * std::sin(phi));
+                    F1_grid[idx] =
+                        -scale * (std::sin(2.0 * phi) * std::sin(4.0 * lon) - 0.25 * std::cos(phi));
+                }
+            }
+        }
+
+        auto run_slice = [&](std::vector<double>& curl_both, std::vector<double>& div_both,
+                             std::vector<double>& s0_out, std::vector<double>& s1_out) {
+            curl_both.assign(nl * nmodes, 0.0);
+            div_both.assign(nl * nmodes, 0.0);
+            std::vector<double> curl_only(nl * nmodes, -777.0);
+            std::vector<double> div_only(nl * nmodes, -888.0);
+
+            spec.curl_div_batch(A_grid.data(), B_grid.data(), curl_both.data(), div_both.data(),
+                                nlev);
+            spec.curl_div_batch(A_grid.data(), B_grid.data(), curl_only.data(), nullptr, nlev);
+            spec.curl_div_batch(A_grid.data(), B_grid.data(), nullptr, div_only.data(), nlev);
+
+            // Optional-output bitwise equality: dual output must match single outputs bit-for-bit.
+            CHECK(std::memcmp(curl_both.data(), curl_only.data(),
+                              curl_both.size() * sizeof(double)) == 0);
+            CHECK(std::memcmp(div_both.data(), div_only.data(), div_both.size() * sizeof(double)) ==
+                  0);
+
+            s0_out.assign(nl * nmodes, 0.0);
+            s1_out.assign(nl * nmodes, 0.0);
+            const double* grid_ptrs[2] = {F0_grid.data(), F1_grid.data()};
+            double* spec_ptrs[2] = {s0_out.data(), s1_out.data()};
+            spec.g2s_batch_multi(grid_ptrs, spec_ptrs, 2, nlev);
+
+            // Verify g2s_batch_multi matches per-level g2s_2d tightly.
+            std::vector<double> s0_2d(nl * nmodes, 0.0);
+            std::vector<double> s1_2d(nl * nmodes, 0.0);
+            for (int k = 0; k < nlev; ++k) {
+                spec.g2s_2d(F0_grid.data() + static_cast<std::size_t>(k) * ngrid,
+                            s0_2d.data() + static_cast<std::size_t>(k) * nmodes);
+                spec.g2s_2d(F1_grid.data() + static_cast<std::size_t>(k) * ngrid,
+                            s1_2d.data() + static_cast<std::size_t>(k) * nmodes);
+            }
+            CHECK(rel_l2_diff(s0_out, s0_2d) < 1e-13);
+            CHECK(rel_l2_diff(s1_out, s1_2d) < 1e-13);
+        };
+
+        std::vector<double> curl_def, div_def, s0_def, s1_def;
+        run_slice(curl_def, div_def, s0_def, s1_def);
+
+#ifdef OPENLBM_STATIC
+        openlbm::detail::set_force_baseline_for_testing(true);
+        std::vector<double> curl_base, div_base, s0_base, s1_base;
+        run_slice(curl_base, div_base, s0_base, s1_base);
+        openlbm::detail::set_force_baseline_for_testing(false);
+
+        CHECK(rel_l2_diff(curl_def, curl_base) < 1e-13);
+        CHECK(rel_l2_diff(div_def, div_base) < 1e-13);
+        CHECK(rel_l2_diff(s0_def, s0_base) < 1e-13);
+        CHECK(rel_l2_diff(s1_def, s1_base) < 1e-13);
+#endif
+    }
+}
+
 } // namespace
 
 int main() {
+    test_legendre_analysis_level_slices();
+
     const bool env_requests_panels = env_requests_avx2_fma_analysis_panels();
     const int initial_panels_c_api = openlbm_avx2_analysis_panels_enabled();
     if (!env_requests_panels) {
