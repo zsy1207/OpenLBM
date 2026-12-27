@@ -434,6 +434,8 @@ jobs:
           name: windows-repair-proof
           path: windows-repair-proof.json
           if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
       - name: Report and stop sccache server (Windows)
         if: runner.os == 'Windows' && always()
@@ -448,6 +450,7 @@ jobs:
     name: Verify ${{ matrix.os }} wheel runtime (Python ${{ matrix.python-version }})
     needs: [build-wheels]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
