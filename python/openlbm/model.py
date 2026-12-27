@@ -4907,6 +4907,10 @@ class DryLBM:
         time_origin: str | None = None,
         calendar: str = "proleptic_gregorian",
         attrs: Mapping[str, Any] | None = None,
+        zlib: bool = True,
+        complevel: int = 4,
+        shuffle: bool = True,
+        chunksizes: Mapping[str, Sequence[int] | None] | Sequence[int] | None = None,
     ) -> Path:
         """Write model output (or current basic state) to a NetCDF4 file.
 
@@ -4919,6 +4923,9 @@ class DryLBM:
         ``p_ref``) so :meth:`from_netcdf` restores them automatically. Runtime
         options such as ``transient_only`` and ``num_threads`` are not
         persisted.
+
+        NetCDF4 storage options ``zlib``, ``complevel``, ``shuffle``, and
+        ``chunksizes`` are forwarded directly to :func:`write_netcdf`.
         """
         fields = self._extract_array_fields(result)
         time = self._extract_time_coord(result)
@@ -4937,6 +4944,10 @@ class DryLBM:
             calendar=calendar,
             attrs=meta,
             damping_profiles=self.get_damping_profiles(),
+            zlib=zlib,
+            complevel=complevel,
+            shuffle=shuffle,
+            chunksizes=chunksizes,
         )
 
     def _warn_if_grib_nonroundtrippable(self) -> None:
