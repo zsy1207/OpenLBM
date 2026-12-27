@@ -737,6 +737,16 @@ def _validate_1d_coord(arr: Any, name: str) -> np.ndarray | None:
     return _io_validate_1d_coord(arr, name)
 
 
+def _reject_xarray_field(val: Any, name: str) -> None:
+    if not isinstance(val, np.ndarray) and _is_xarray_object(val):
+        raise TypeError(
+            f"'{name}' received an xarray.{type(val).__name__}, which raw grid methods "
+            f"cannot validate for coordinate orientation, dimension order, or CF units; "
+            f"use from_xarray(), read_forcing_xarray(), or read_state_xarray(), "
+            f"or extract an oriented SI NumPy array explicitly with .to_numpy()"
+        )
+
+
 @overload
 def _as_c_double(
     arr: None,
@@ -760,6 +770,7 @@ def _as_c_double(
 ) -> tuple[np.ndarray | None, _DoublePtr]:
     if arr is None:
         return None, _DOUBLE_P()
+    _reject_xarray_field(arr, name)
     a = np.ascontiguousarray(_unmask_float64(arr))
     if expected_shape is not None and a.shape != expected_shape:
         raise ValueError(f"Expected '{name}' to have shape {expected_shape}, got {a.shape}")
@@ -2570,8 +2581,15 @@ class DryLBM:
         initial_state: Mapping[str, Any] | np.ndarray | None,
         *,
         ps_is_pa: bool = True,
+        time_index: int | None = None,
+        convert_units: bool = False,
     ) -> np.ndarray | None:
         """Convert an optional grid-space dict, xarray Dataset, or 1D spectral vector."""
+        if time_index is not None:
+            time_index = _require_int(time_index, "initial_time_index")
+        if not isinstance(convert_units, (bool, np.bool_)):
+            raise TypeError("initial_convert_units must be a boolean")
+        convert_units = bool(convert_units)
         if initial_state is None:
             return None
         if _is_xarray_object(initial_state) and isinstance(initial_state, Mapping):
@@ -2585,26 +2603,29 @@ class DryLBM:
                 var_attrs=meta_attrs,
                 kind="state",
                 allow_empty=False,
+                convert_units=convert_units,
                 warn_unrecognized=False,
                 field_ndims=meta_ndims,
             )
-            for target_name, key in resolved.items():
-                if key is None:
-                    continue
-                shape = meta_shapes[key]
-                dims = meta_dims[key]
-                expected_ndim = 2 if target_name == "ps" else 3
-                if (
-                    dims
-                    and _is_time_dim(dims[0], time_dims)
-                    and len(dims) in (expected_ndim, expected_ndim + 1)
-                    and shape[0] > 1
-                ):
-                    raise ValueError(
-                        f"initial_state['{target_name}'] has shape {shape} with leading time "
-                        f"dimension '{dims[0]}' of length {shape[0]}; pass a single snapshot "
-                        f"or use model.read_state_xarray(dataset, time_index=...)"
-                    )
+            if time_index is None:
+                for target_name, key in resolved.items():
+                    if key is None:
+                        continue
+                    shape = meta_shapes[key]
+                    dims = meta_dims[key]
+                    expected_ndim = 2 if target_name == "ps" else 3
+                    if (
+                        dims
+                        and _is_time_dim(dims[0], time_dims)
+                        and len(dims) in (expected_ndim, expected_ndim + 1)
+                        and shape[0] > 1
+                    ):
+                        raise ValueError(
+                            f"initial_state['{target_name}'] has shape {shape} with leading time "
+                            f"dimension '{dims[0]}' of length {shape[0]}; pass a single snapshot, "
+                            f"pass initial_time_index=..., or use "
+                            f"model.read_state_xarray(dataset, time_index=...)"
+                        )
             ps_key = resolved.get("ps")
             if ps_key is not None and not ps_is_pa:
                 ps_units = (_decode_str_attr(meta_attrs.get(ps_key, {}).get("units")) or "").strip()
@@ -2614,7 +2635,13 @@ class DryLBM:
                         f"'{ps_key}' units={ps_units!r} (validated as Pa); pass "
                         f"initial_ps_is_pa=True or omit it"
                     )
-            initial_state = self.read_state_xarray(initial_state)
+            if time_index is not None:
+                initial_state = self.read_state_xarray(
+                    initial_state, time_index=time_index, convert_units=convert_units
+                )
+            else:
+                initial_state = self.read_state_xarray(initial_state, convert_units=convert_units)
+            time_index = None
         if isinstance(initial_state, Mapping):
             valid_keys = {"u", "v", "vor", "div", "T", "ps"}
             ignored_keys = {"info", "time"}
@@ -2636,13 +2663,30 @@ class DryLBM:
                 val = present_valid.get(name)
                 if val is None:
                     return None
+                _reject_xarray_field(val, f"initial_state['{name}']")
                 arr = _unmask_float64(val)
                 if arr.ndim == len(expected_shape) + 1:
-                    raise ValueError(
-                        f"initial_state['{name}'] has shape {arr.shape}, which appears to include "
-                        f"a time axis; pass a single snapshot (expected shape {expected_shape}) "
-                        f"or use model.read_state(path, time_index=...)"
-                    )
+                    if time_index is None:
+                        raise ValueError(
+                            f"initial_state['{name}'] has shape {arr.shape}, which appears to "
+                            f"include a time axis; pass a single snapshot (expected shape "
+                            f"{expected_shape}), pass initial_time_index=-1 (or another snapshot "
+                            f"index), or slice the dict arrays along axis 0"
+                        )
+                    ntime = int(arr.shape[0])
+                    if ntime == 0 or time_index < -ntime or time_index >= ntime:
+                        raise ValueError(
+                            f"initial_time_index={time_index} is out of bounds for "
+                            f"initial_state['{name}'] with time dimension of length {ntime}"
+                        )
+                    arr = arr[time_index]
+                elif arr.ndim == len(expected_shape) and time_index is not None:
+                    if time_index not in (0, -1):
+                        raise ValueError(
+                            f"initial_time_index={time_index} cannot be applied to "
+                            f"single-snapshot field initial_state['{name}'] without a time "
+                            f"dimension"
+                        )
                 if arr.shape != expected_shape:
                     raise ValueError(
                         f"initial_state['{name}'] must have shape {expected_shape}, got {arr.shape}"
@@ -2729,6 +2773,8 @@ class DryLBM:
         forcing_ps_is_pa: bool = True,
         initial_state: Mapping[str, Any] | np.ndarray | None = None,
         initial_ps_is_pa: bool = True,
+        initial_time_index: int | None = None,
+        initial_convert_units: bool = False,
         dt: float = 1800.0,
         nsteps: int = 48,
         scheme: TimeScheme | str = TimeScheme.SEMI_IMPLICIT,
@@ -2738,13 +2784,23 @@ class DryLBM:
         """Integrate ``dx/dt = L(x) + f`` in time on the model grid.
 
         Supports optional grid-space or spectral ``initial_state`` restarts and
-        optional multi-step trajectory recording via ``output_interval``.
+        optional multi-step trajectory recording via ``output_interval``. Pass
+        ``initial_time_index`` (e.g. ``-1``) to select a snapshot from a
+        multi-step ``xarray.Dataset`` or in-memory trajectory dict, and pass
+        ``initial_convert_units=True`` to convert recognized CF units on an
+        ``xarray.Dataset`` ``initial_state`` to SI in memory.
 
         The global means of ``forcing_vor`` and ``forcing_div`` (and any
         ``initial_state`` ``vor``/``div``) are removed as in :meth:`solve_steady`.
         """
         h = self._require_handle()
         scheme_enum, dt_val, nsteps = self._parse_integrate_args(scheme, dt, nsteps)
+
+        if initial_time_index is not None:
+            initial_time_index = _require_int(initial_time_index, "initial_time_index")
+        if not isinstance(initial_convert_units, (bool, np.bool_)):
+            raise TypeError("initial_convert_units must be a boolean")
+        initial_convert_units = bool(initial_convert_units)
 
         if output_interval is not None:
             output_interval = _validate_c_int(
@@ -2783,7 +2839,12 @@ class DryLBM:
             )
             return {**outputs, "info": info}
 
-        x0_spec = self._initial_state_to_spec(initial_state, ps_is_pa=initial_ps_is_pa)
+        x0_spec = self._initial_state_to_spec(
+            initial_state,
+            ps_is_pa=initial_ps_is_pa,
+            time_index=initial_time_index,
+            convert_units=initial_convert_units,
+        )
         has_forcing = any(f is not None for f in (forcing_vor, forcing_div, forcing_T, forcing_ps))
         f_spec = (
             self.state_grid_to_spec(
@@ -4090,6 +4151,8 @@ class DryLBM:
                 if info.output_interval is not None:
                     meta["output_interval"] = int(info.output_interval)
                 meta["matvecs"] = int(info.matvecs)
+                meta["rel_residual"] = float(info.rel_residual)
+                meta["abs_residual"] = float(info.abs_residual)
                 meta["elapsed_sec"] = float(info.elapsed_sec)
             else:
                 meta.update(

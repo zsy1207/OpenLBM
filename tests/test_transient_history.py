@@ -2964,3 +2964,287 @@ def test_read_state_xarray_convert_units_scale_only() -> None:
         assert st["T"][0, 0, 0] == 0.0
         np.testing.assert_allclose(st["ps"], ps_pert_pa[1], rtol=1e-14, atol=1e-14)
         np.testing.assert_allclose(st["u"], u_pert_ms[1], rtol=1e-14, atol=1e-14)
+
+
+def test_raw_grid_methods_reject_xarray_dataarray_and_variable() -> None:
+    """Raw DryLBM grid methods and dict initial_state reject DataArray and Variable inputs."""
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=4, nlev=3, num_threads=1) as model:
+        shape3 = (model.nlev, model.nlat, model.nlon)
+        shape2 = (model.nlat, model.nlon)
+        zeros3 = np.zeros(shape3, dtype=np.float64)
+        zeros2 = np.zeros(shape2, dtype=np.float64)
+        zeros1 = np.full(model.nlev, 280.0, dtype=np.float64)
+
+        da3 = xr.DataArray(
+            zeros3,
+            dims=("sigma", "lat", "lon"),
+            coords={"sigma": model.sigma, "lat": model.lat[::-1], "lon": model.lon},
+            attrs={"units": "degC"},
+        )
+        da2 = xr.DataArray(
+            zeros2,
+            dims=("lat", "lon"),
+            coords={"lat": model.lat[::-1], "lon": model.lon},
+            attrs={"units": "hPa"},
+        )
+        da1 = xr.DataArray(zeros1, dims=("sigma",), coords={"sigma": model.sigma})
+        da_spec = xr.DataArray(np.zeros(model.state_size, dtype=np.float64), dims=("state",))
+        var3 = xr.Variable(("sigma", "lat", "lon"), zeros3, attrs={"units": "degC"})
+        var2 = xr.Variable(("lat", "lon"), zeros2, attrs={"units": "hPa"})
+
+        guidance_re = (
+            r"from_xarray\(\).*read_forcing_xarray\(\).*read_state_xarray\(\).*\.to_numpy\(\)"
+        )
+
+        # set_basic_state & set_basic_state_rest
+        with pytest.raises(TypeError, match=rf"'T'.*{guidance_re}"):
+            model.set_basic_state(T=da3)
+        with pytest.raises(TypeError, match=rf"'ps'.*{guidance_re}"):
+            model.set_basic_state(ps=var2)
+        with pytest.raises(TypeError, match=rf"'T0_profile'.*{guidance_re}"):
+            model.set_basic_state_rest(T0_profile=da1)
+
+        # Spectral transforms
+        with pytest.raises(TypeError, match=rf"'grid'.*{guidance_re}"):
+            model.grid_to_spec_2d(da2)
+        with pytest.raises(TypeError, match=rf"'grid'.*{guidance_re}"):
+            model.grid_to_spec_3d(da3)
+        with pytest.raises(TypeError, match=rf"'grid'.*{guidance_re}"):
+            model.grid_to_spec_3d(var3)
+        with pytest.raises(TypeError, match=rf"'u'.*{guidance_re}"):
+            model.uv_to_vordiv(da3, zeros3)
+        with pytest.raises(TypeError, match=rf"'v'.*{guidance_re}"):
+            model.uv_to_vordiv(zeros3, var3)
+        with pytest.raises(TypeError, match=rf"'T'.*{guidance_re}"):
+            model.state_grid_to_spec(T=da3)
+        with pytest.raises(TypeError, match=rf"'ps'.*{guidance_re}"):
+            model.state_grid_to_spec(ps=da2)
+
+        # solve_steady & integrate forcing arguments
+        with pytest.raises(TypeError, match=rf"'forcing_T'.*{guidance_re}"):
+            model.solve_steady(forcing_T=da3)
+        with pytest.raises(TypeError, match=rf"'forcing_ps'.*{guidance_re}"):
+            model.solve_steady(forcing_ps=var2)
+        with pytest.raises(TypeError, match=rf"'forcing_T'.*{guidance_re}"):
+            model.integrate(forcing_T=da3, dt=1800.0, nsteps=1)
+        with pytest.raises(TypeError, match=rf"'(?:forcing_)?ps'.*{guidance_re}"):
+            model.integrate(forcing_ps=da2, dt=1800.0, nsteps=1, output_interval=1)
+
+        # integrate initial_state (dict values and standalone DataArray/Variable)
+        with pytest.raises(TypeError, match=rf"initial_state\['T'\].*{guidance_re}"):
+            model.integrate(initial_state={"T": da3}, dt=1800.0, nsteps=1)
+        with pytest.raises(TypeError, match=rf"initial_state\['ps'\].*{guidance_re}"):
+            model.integrate(initial_state={"ps": var2}, dt=1800.0, nsteps=1)
+        with pytest.raises(TypeError, match=rf"'initial_state'.*{guidance_re}"):
+            model.integrate(initial_state=da_spec, dt=1800.0, nsteps=1)
+
+
+def test_integrate_restart_multistep_xarray_dataset_and_convert_units() -> None:
+    """integrate() supports initial_time_index and initial_convert_units on xarray Datasets."""
+    xr = pytest.importorskip("xarray")
+
+    with DryLBM(truncation=5, nlev=4, num_threads=1) as model:
+        forcing_T = _make_forcing(model)
+        traj = model.integrate(
+            forcing_T=forcing_T,
+            dt=1800.0,
+            nsteps=4,
+            output_interval=2,
+            include_initial=True,
+        )
+        ds_si = model.to_xarray(traj)
+
+        # Build a flipped multi-step Dataset with non-SI units (hPa, degC, km h-1)
+        ds_non_si = xr.Dataset(
+            data_vars={
+                "T": (
+                    ("time", "sigma", "lat", "lon"),
+                    traj["T"][:, ::-1, ::-1, :].copy(),
+                    {"units": "degC"},
+                ),
+                "ps": (
+                    ("time", "lat", "lon"),
+                    (traj["ps"][:, ::-1, :] / 100.0).copy(),
+                    {"units": "hPa"},
+                ),
+                "u": (
+                    ("time", "sigma", "lat", "lon"),
+                    (traj["u"][:, ::-1, ::-1, :] * 3.6).copy(),
+                    {"units": "km h-1"},
+                ),
+                "v": (
+                    ("time", "sigma", "lat", "lon"),
+                    (traj["v"][:, ::-1, ::-1, :] * 3.6).copy(),
+                    {"units": "km h-1"},
+                ),
+            },
+            coords={
+                "time": traj["time"],
+                "sigma": model.sigma[::-1],
+                "lat": model.lat[::-1],
+                "lon": model.lon,
+            },
+        )
+
+        # Default initial_time_index=None rejects multi-step Dataset with both hints
+        with pytest.raises(
+            ValueError,
+            match=r"initial_time_index=.*model\.read_state_xarray\(dataset, time_index=\.\.\.\)",
+        ):
+            model.integrate(initial_state=ds_si, dt=1800.0, nsteps=1)
+
+        # Default initial_convert_units=False rejects non-SI units even with initial_time_index=-1
+        with pytest.raises(ValueError, match=r"units|hPa|degC|convert_units"):
+            model.integrate(
+                initial_state=ds_non_si,
+                initial_time_index=-1,
+                dt=1800.0,
+                nsteps=2,
+            )
+
+        # Opting in to both initial_time_index and initial_convert_units matches read_state_xarray
+        for idx in (-1, 1):
+            ref_state = model.read_state_xarray(ds_non_si, time_index=idx, convert_units=True)
+            res_ref = model.integrate(initial_state=ref_state, dt=1800.0, nsteps=2)
+            res_direct = model.integrate(
+                initial_state=ds_non_si,
+                initial_time_index=idx,
+                initial_convert_units=True,
+                dt=1800.0,
+                nsteps=2,
+            )
+            for key in ("u", "v", "vor", "div", "T", "ps"):
+                np.testing.assert_allclose(res_direct[key], res_ref[key], rtol=1e-13, atol=1e-13)
+
+        # Single-snapshot Dataset with non-SI units works with initial_convert_units=True
+        ds_single_non_si = ds_non_si.isel(time=-1)
+        res_single_ref = model.integrate(
+            initial_state=model.read_state_xarray(ds_single_non_si, convert_units=True),
+            dt=1800.0,
+            nsteps=2,
+        )
+        res_single_direct = model.integrate(
+            initial_state=ds_single_non_si,
+            initial_convert_units=True,
+            dt=1800.0,
+            nsteps=2,
+        )
+        for key in ("u", "v", "vor", "div", "T", "ps"):
+            np.testing.assert_allclose(
+                res_single_direct[key], res_single_ref[key], rtol=1e-13, atol=1e-13
+            )
+
+        # Invalid option types and out-of-bounds index are rejected cleanly
+        with pytest.raises(ValueError, match="initial_time_index"):
+            model.integrate(initial_state=ds_si, initial_time_index=True, dt=1800.0, nsteps=1)
+        with pytest.raises(TypeError, match="initial_convert_units"):
+            model.integrate(
+                initial_state=ds_si,
+                initial_time_index=-1,
+                initial_convert_units="yes",  # type: ignore[arg-type]
+                dt=1800.0,
+                nsteps=1,
+            )
+        with pytest.raises(ValueError, match="out of bounds"):
+            model.integrate(initial_state=ds_si, initial_time_index=99, dt=1800.0, nsteps=1)
+
+
+def test_integrate_restart_multistep_dict_and_error_hint() -> None:
+    """integrate() restarts from multi-step dict via initial_time_index and gives in-memory hint."""
+    with DryLBM(truncation=5, nlev=4, num_threads=1) as model:
+        forcing_T = _make_forcing(model)
+        traj = model.integrate(
+            forcing_T=forcing_T,
+            dt=1800.0,
+            nsteps=4,
+            output_interval=2,
+            include_initial=True,
+        )
+
+        # Omitting initial_time_index raises ValueError without mentioning model.read_state(path
+        with pytest.raises(ValueError, match=r"initial_time_index=-1.*slice") as exc_info:
+            model.integrate(initial_state=traj, dt=1800.0, nsteps=2)
+        assert "model.read_state(path" not in str(exc_info.value)
+
+        # Restarting from final and initial snapshots matches explicit dict slicing
+        for idx in (-1, 0, 1):
+            sliced = {k: traj[k][idx] for k in ("u", "v", "vor", "div", "T", "ps")}
+            res_ref = model.integrate(initial_state=sliced, dt=1800.0, nsteps=2)
+            res_dict = model.integrate(
+                initial_state=traj,
+                initial_time_index=idx,
+                dt=1800.0,
+                nsteps=2,
+            )
+            for key in ("u", "v", "vor", "div", "T", "ps"):
+                np.testing.assert_allclose(res_dict[key], res_ref[key], rtol=1e-14, atol=1e-14)
+
+        # Out-of-bounds and empty leading time dimension raise ValueError
+        with pytest.raises(ValueError, match="out of bounds"):
+            model.integrate(initial_state=traj, initial_time_index=10, dt=1800.0, nsteps=1)
+        with pytest.raises(ValueError, match="out of bounds"):
+            model.integrate(initial_state=traj, initial_time_index=-10, dt=1800.0, nsteps=1)
+        empty_traj = {"T": np.empty((0, model.nlev, model.nlat, model.nlon), dtype=np.float64)}
+        with pytest.raises(ValueError, match="out of bounds"):
+            model.integrate(initial_state=empty_traj, initial_time_index=0, dt=1800.0, nsteps=1)
+
+        # Single-snapshot dict rejects non-(0, -1) initial_time_index, accepts 0 and -1
+        single = {k: traj[k][-1] for k in ("u", "v", "vor", "div", "T", "ps")}
+        with pytest.raises(ValueError, match="single-snapshot"):
+            model.integrate(initial_state=single, initial_time_index=2, dt=1800.0, nsteps=1)
+        res_single_neg = model.integrate(
+            initial_state=single, initial_time_index=-1, dt=1800.0, nsteps=1
+        )
+        res_single_zero = model.integrate(
+            initial_state=single, initial_time_index=0, dt=1800.0, nsteps=1
+        )
+        np.testing.assert_allclose(res_single_neg["T"], res_single_zero["T"])
+
+
+def test_transient_export_preserves_residuals(tmp_path: Path) -> None:
+    """to_xarray() and to_netcdf() preserve transient rel_residual and abs_residual attrs."""
+    netCDF4 = pytest.importorskip("netCDF4")
+    pytest.importorskip("xarray")
+
+    with DryLBM(truncation=5, nlev=4, num_threads=1) as model:
+        forcing_T = _make_forcing(model)
+        for output_interval in (None, 2):
+            res = model.integrate(
+                forcing_T=forcing_T,
+                dt=1800.0,
+                nsteps=4,
+                output_interval=output_interval,
+            )
+            info = res["info"]
+            assert np.isfinite(info.rel_residual) and info.rel_residual > 0.0
+            assert np.isfinite(info.abs_residual) and info.abs_residual > 0.0
+
+            ds_xr = model.to_xarray(res)
+            assert ds_xr.attrs["mode"] == "transient"
+            assert float(ds_xr.attrs["rel_residual"]) == pytest.approx(info.rel_residual)
+            assert float(ds_xr.attrs["abs_residual"]) == pytest.approx(info.abs_residual)
+            for forbidden in (
+                "converged",
+                "iterations",
+                "pinned_converged",
+                "pinned_rel_residual",
+                "pinned_abs_residual",
+            ):
+                assert forbidden not in ds_xr.attrs
+
+            nc_path = tmp_path / f"transient_{output_interval}.nc"
+            model.to_netcdf(nc_path, res)
+            with netCDF4.Dataset(str(nc_path), "r") as ds_nc:
+                assert ds_nc.getncattr("mode") == "transient"
+                assert float(ds_nc.getncattr("rel_residual")) == pytest.approx(info.rel_residual)
+                assert float(ds_nc.getncattr("abs_residual")) == pytest.approx(info.abs_residual)
+                for forbidden in (
+                    "converged",
+                    "iterations",
+                    "pinned_converged",
+                    "pinned_rel_residual",
+                    "pinned_abs_residual",
+                ):
+                    assert forbidden not in ds_nc.ncattrs()
