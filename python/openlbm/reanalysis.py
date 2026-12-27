@@ -21,9 +21,9 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias, overload
 
 import numpy as np
 import xarray as xr
@@ -145,9 +145,18 @@ def _convert_pressure_to_pa(values: np.ndarray, units: object | None, label: str
 def _convert_temperature_to_k(values: np.ndarray, units: object | None, label: str) -> np.ndarray:
     u = _normalize_unit_str(units)
     if u == "":
+        finite = values[np.isfinite(values)]
+        if finite.size == 0:
+            raise ValueError(f"{label} contains no finite values")
+        min_val = float(np.min(finite))
+        max_val = float(np.max(finite))
+        if min_val <= 0.0 or max_val < 150.0:
+            raise ValueError(
+                f"{label} has no 'units' attribute and values in [{min_val:g}, {max_val:g}] "
+                "look like Celsius rather than Kelvin; "
+                "set explicit temperature units ('K' or 'degC') on the input variable."
+            )
         return values.astype(np.float64, copy=True)
-    if u == "c":
-        return values.astype(np.float64, copy=True) + 273.15
     parsed = _parse_unit(str(units))
     if parsed is not None and parsed[0] == "K":
         _, factor, offset = parsed
@@ -1496,10 +1505,15 @@ def _prepare_basic_state_with_diagnostics(
     t_source: DatasetOrPath | None = None,
     ps_source: DatasetOrPath | None = None,
     surface_source: DatasetOrPath | None = None,
-    truncation: int = 21,
-    nlev: int = 20,
-    vertical_scheme: str | VerticalScheme = "simmons_burridge",
-    hdiff_momentum_mode: str | HdiffMomentumMode = "shifted",
+    target_model: DryLBM | None = None,
+    truncation: int | None = None,
+    nlev: int | None = None,
+    nlat: int | None = None,
+    nlon: int | None = None,
+    sigma: np.ndarray | Sequence[float] | None = None,
+    sigma_half: np.ndarray | Sequence[float] | None = None,
+    vertical_scheme: str | VerticalScheme | None = None,
+    hdiff_momentum_mode: str | HdiffMomentumMode | None = None,
     use_surface_anchors: bool = False,
     vertical_coord: Literal["auto", "pressure", "hybrid"] = "auto",
     output_path: str | os.PathLike[str] | None = None,
@@ -1521,6 +1535,74 @@ def _prepare_basic_state_with_diagnostics(
         raise ValueError(
             f"vertical_coord must be 'auto', 'pressure', or 'hybrid', got {vertical_coord!r}"
         )
+
+    eff_truncation: int = 21
+    eff_nlev: int = 20
+    eff_nlat: int = 0
+    eff_nlon: int = 0
+    eff_vertical_scheme: str | VerticalScheme = "simmons_burridge"
+    eff_hdiff_mode: str | HdiffMomentumMode = "shifted"
+    sigma_arr: np.ndarray | None = None
+    sigma_half_arr: np.ndarray | None = None
+
+    if target_model is not None:
+        if not isinstance(target_model, DryLBM):
+            raise TypeError(
+                f"target_model must be a DryLBM instance, got {type(target_model).__name__}"
+            )
+        conflicting = [
+            name
+            for name, val in (
+                ("truncation", truncation),
+                ("nlev", nlev),
+                ("nlat", nlat),
+                ("nlon", nlon),
+                ("sigma", sigma),
+                ("sigma_half", sigma_half),
+                ("vertical_scheme", vertical_scheme),
+                ("hdiff_momentum_mode", hdiff_momentum_mode),
+            )
+            if val is not None
+        ]
+        if conflicting:
+            raise ValueError(
+                "Cannot specify target_model together with explicit grid/model arguments: "
+                f"{', '.join(conflicting)}"
+            )
+    else:
+        sigma_arr = None if sigma is None else np.asarray(sigma, dtype=np.float64)
+        sigma_half_arr = None if sigma_half is None else np.asarray(sigma_half, dtype=np.float64)
+        if sigma_arr is not None and sigma_arr.ndim != 1:
+            raise ValueError(f"sigma must be a 1D array, got shape {sigma_arr.shape}")
+        if sigma_half_arr is not None and sigma_half_arr.ndim != 1:
+            raise ValueError(f"sigma_half must be a 1D array, got shape {sigma_half_arr.shape}")
+        if (
+            sigma_arr is not None
+            and sigma_half_arr is not None
+            and sigma_half_arr.size != sigma_arr.size + 1
+        ):
+            raise ValueError(
+                f"sigma_half length ({sigma_half_arr.size}) conflicts with "
+                f"sigma length ({sigma_arr.size}); expected {sigma_arr.size + 1}"
+            )
+        if nlev is not None:
+            if sigma_arr is not None and sigma_arr.size != nlev:
+                raise ValueError(f"nlev={nlev} conflicts with len(sigma)={sigma_arr.size}")
+            if sigma_half_arr is not None and sigma_half_arr.size != nlev + 1:
+                raise ValueError(
+                    f"nlev={nlev} conflicts with len(sigma_half)={sigma_half_arr.size} "
+                    f"(expected {nlev + 1})"
+                )
+            eff_nlev = nlev
+        elif sigma_arr is not None:
+            eff_nlev = int(sigma_arr.size)
+        elif sigma_half_arr is not None:
+            eff_nlev = int(sigma_half_arr.size) - 1
+        eff_truncation = 21 if truncation is None else truncation
+        eff_nlat = 0 if nlat is None else nlat
+        eff_nlon = 0 if nlon is None else nlon
+        eff_vertical_scheme = "simmons_burridge" if vertical_scheme is None else vertical_scheme
+        eff_hdiff_mode = "shifted" if hdiff_momentum_mode is None else hdiff_momentum_mode
 
     raw_u = u_source if u_source is not None else source
     raw_v = v_source if v_source is not None else source
@@ -1823,14 +1905,43 @@ def _prepare_basic_state_with_diagnostics(
 
         if use_surface_anchors:
             sfc_ds = ds_sfc if ds_sfc is not None else ds_ps
+            resolved_3d_on_sfc: set[str] = set()
+            if sfc_ds is ds_u:
+                resolved_3d_on_sfc.add(resolved_u)
+            if sfc_ds is ds_v:
+                resolved_3d_on_sfc.add(resolved_v)
+            if sfc_ds is ds_t:
+                resolved_3d_on_sfc.add(resolved_t)
+
+            def _exclude_non_2d_surface_anchor(name: str, da: xr.DataArray) -> bool:
+                if name in resolved_3d_on_sfc:
+                    return True
+                non_time_dims = [dim for dim in da.dims if dim not in _TIME_COORD_ALIASES]
+                return len(non_time_dims) != 2
+
             resolved_t2m = _find_var_name(
-                sfc_ds, t2m_var, _T2M_ALIASES, ("air_temperature",), "2 m temperature"
+                sfc_ds,
+                t2m_var,
+                _T2M_ALIASES,
+                ("air_temperature",),
+                "2 m temperature",
+                exclude_predicate=_exclude_non_2d_surface_anchor,
             )
             resolved_u10 = _find_var_name(
-                sfc_ds, u10_var, _U10_ALIASES, ("eastward_wind",), "10 m zonal wind"
+                sfc_ds,
+                u10_var,
+                _U10_ALIASES,
+                ("eastward_wind",),
+                "10 m zonal wind",
+                exclude_predicate=_exclude_non_2d_surface_anchor,
             )
             resolved_v10 = _find_var_name(
-                sfc_ds, v10_var, _V10_ALIASES, ("northward_wind",), "10 m meridional wind"
+                sfc_ds,
+                v10_var,
+                _V10_ALIASES,
+                ("northward_wind",),
+                "10 m meridional wind",
+                exclude_predicate=_exclude_non_2d_surface_anchor,
             )
             if resolved_t2m is None or resolved_u10 is None or resolved_v10 is None:
                 missing_sfc = [
@@ -1878,18 +1989,32 @@ def _prepare_basic_state_with_diagnostics(
 
         _assert_same_timestamp(timestamps)
 
-        with DryLBM(
-            truncation=truncation,
-            nlev=nlev,
-            vertical_scheme=vertical_scheme,
-            hdiff_momentum_mode=hdiff_momentum_mode,
-        ) as template:
-            target_sigma = template.sigma.copy()
-            target_sigma_half = template.sigma_half.copy()
-            target_lat = template.lat.copy()
-            target_lon = template.lon.copy()
-            target_scheme = template.vertical_scheme.name.lower()
-            target_hdiff_mode = template.hdiff_momentum_mode.name.lower()
+        if target_model is not None:
+            target_truncation = int(target_model.truncation)
+            target_sigma = target_model.sigma.copy()
+            target_sigma_half = target_model.sigma_half.copy()
+            target_lat = target_model.lat.copy()
+            target_lon = target_model.lon.copy()
+            target_scheme = target_model.vertical_scheme.name.lower()
+            target_hdiff_mode = target_model.hdiff_momentum_mode.name.lower()
+        else:
+            with DryLBM(
+                truncation=eff_truncation,
+                nlev=eff_nlev,
+                nlat=eff_nlat,
+                nlon=eff_nlon,
+                sigma=sigma_arr,
+                sigma_half=sigma_half_arr,
+                vertical_scheme=eff_vertical_scheme,
+                hdiff_momentum_mode=eff_hdiff_mode,
+            ) as template:
+                target_truncation = int(template.truncation)
+                target_sigma = template.sigma.copy()
+                target_sigma_half = template.sigma_half.copy()
+                target_lat = template.lat.copy()
+                target_lon = template.lon.copy()
+                target_scheme = template.vertical_scheme.name.lower()
+                target_hdiff_mode = template.hdiff_momentum_mode.name.lower()
 
         if is_hybrid:
             u_sig, anchored_u = interpolate_hybrid_to_sigma(
@@ -1993,7 +2118,7 @@ def _prepare_basic_state_with_diagnostics(
             if not use_surface_anchors:
                 hints.append(
                     "underground pressure levels are not bridged without explicit near-surface "
-                    "anchors; re-run with use_surface_anchors=True (--use-surface-anchors) and "
+                    "anchors; re-run with use_surface_anchors=True and "
                     "2 m T / 10 m u,v inputs"
                 )
             hint_text = f" ({'; '.join(hints)})" if hints else ""
@@ -2002,11 +2127,17 @@ def _prepare_basic_state_with_diagnostics(
                 f"{'; '.join(missing_reports)}{hint_text}"
             )
 
+        vertical_coord_used = "hybrid" if is_hybrid else "pressure"
+        total_anchored = int(np.count_nonzero(anchored_any))
         out_attrs: dict[str, Any] = {
-            "truncation": truncation,
+            "truncation": target_truncation,
             "vertical_coord_type": "sigma",
             "vertical_scheme": target_scheme,
             "hdiff_momentum_mode": target_hdiff_mode,
+            "reanalysis_vertical_coord": vertical_coord_used,
+            "reanalysis_use_surface_anchors": int(bool(use_surface_anchors)),
+            "reanalysis_total_anchored": total_anchored,
+            "reanalysis_anchor_pct_by_level": np.asarray(anchor_pct_by_level, dtype=np.float64),
         }
         out_fields = {"u": u_native, "v": v_native, "T": t_native, "ps": ps_native}
         ds_out = to_xarray(
@@ -2036,9 +2167,9 @@ def _prepare_basic_state_with_diagnostics(
             "src_shape": (src_nlev, lat_u.size, lon_u.size),
             "dst_shape": (target_sigma.size, target_lat.size, target_lon.size),
             "target_sigma": target_sigma,
-            "vertical_coord": "hybrid" if is_hybrid else "pressure",
+            "vertical_coord": vertical_coord_used,
             "anchor_pct_by_level": anchor_pct_by_level,
-            "total_anchored": int(np.count_nonzero(anchored_any)),
+            "total_anchored": total_anchored,
         }
         return ds_out, diagnostics
     finally:
@@ -2046,6 +2177,7 @@ def _prepare_basic_state_with_diagnostics(
             ds.close()
 
 
+@overload
 def prepare_basic_state(
     source: DatasetOrPath | None = None,
     *,
@@ -2054,10 +2186,15 @@ def prepare_basic_state(
     t_source: DatasetOrPath | None = None,
     ps_source: DatasetOrPath | None = None,
     surface_source: DatasetOrPath | None = None,
-    truncation: int = 21,
-    nlev: int = 20,
-    vertical_scheme: str | VerticalScheme = "simmons_burridge",
-    hdiff_momentum_mode: str | HdiffMomentumMode = "shifted",
+    target_model: DryLBM | None = None,
+    truncation: int | None = None,
+    nlev: int | None = None,
+    nlat: int | None = None,
+    nlon: int | None = None,
+    sigma: np.ndarray | Sequence[float] | None = None,
+    sigma_half: np.ndarray | Sequence[float] | None = None,
+    vertical_scheme: str | VerticalScheme | None = None,
+    hdiff_momentum_mode: str | HdiffMomentumMode | None = None,
     use_surface_anchors: bool = False,
     vertical_coord: Literal["auto", "pressure", "hybrid"] = "auto",
     output_path: str | os.PathLike[str] | None = None,
@@ -2074,7 +2211,83 @@ def prepare_basic_state(
     b_var: str | None = None,
     p0_var: str | None = None,
     p0: float | None = None,
-) -> xr.Dataset:
+    return_diagnostics: Literal[False] = False,
+) -> xr.Dataset: ...
+
+
+@overload
+def prepare_basic_state(
+    source: DatasetOrPath | None = None,
+    *,
+    u_source: DatasetOrPath | None = None,
+    v_source: DatasetOrPath | None = None,
+    t_source: DatasetOrPath | None = None,
+    ps_source: DatasetOrPath | None = None,
+    surface_source: DatasetOrPath | None = None,
+    target_model: DryLBM | None = None,
+    truncation: int | None = None,
+    nlev: int | None = None,
+    nlat: int | None = None,
+    nlon: int | None = None,
+    sigma: np.ndarray | Sequence[float] | None = None,
+    sigma_half: np.ndarray | Sequence[float] | None = None,
+    vertical_scheme: str | VerticalScheme | None = None,
+    hdiff_momentum_mode: str | HdiffMomentumMode | None = None,
+    use_surface_anchors: bool = False,
+    vertical_coord: Literal["auto", "pressure", "hybrid"] = "auto",
+    output_path: str | os.PathLike[str] | None = None,
+    time_index: int | None = None,
+    u_var: str | None = None,
+    v_var: str | None = None,
+    t_var: str | None = None,
+    ps_var: str | None = None,
+    t2m_var: str | None = None,
+    u10_var: str | None = None,
+    v10_var: str | None = None,
+    ap_var: str | None = None,
+    a_var: str | None = None,
+    b_var: str | None = None,
+    p0_var: str | None = None,
+    p0: float | None = None,
+    return_diagnostics: Literal[True],
+) -> tuple[xr.Dataset, dict[str, Any]]: ...
+
+
+def prepare_basic_state(
+    source: DatasetOrPath | None = None,
+    *,
+    u_source: DatasetOrPath | None = None,
+    v_source: DatasetOrPath | None = None,
+    t_source: DatasetOrPath | None = None,
+    ps_source: DatasetOrPath | None = None,
+    surface_source: DatasetOrPath | None = None,
+    target_model: DryLBM | None = None,
+    truncation: int | None = None,
+    nlev: int | None = None,
+    nlat: int | None = None,
+    nlon: int | None = None,
+    sigma: np.ndarray | Sequence[float] | None = None,
+    sigma_half: np.ndarray | Sequence[float] | None = None,
+    vertical_scheme: str | VerticalScheme | None = None,
+    hdiff_momentum_mode: str | HdiffMomentumMode | None = None,
+    use_surface_anchors: bool = False,
+    vertical_coord: Literal["auto", "pressure", "hybrid"] = "auto",
+    output_path: str | os.PathLike[str] | None = None,
+    time_index: int | None = None,
+    u_var: str | None = None,
+    v_var: str | None = None,
+    t_var: str | None = None,
+    ps_var: str | None = None,
+    t2m_var: str | None = None,
+    u10_var: str | None = None,
+    v10_var: str | None = None,
+    ap_var: str | None = None,
+    a_var: str | None = None,
+    b_var: str | None = None,
+    p0_var: str | None = None,
+    p0: float | None = None,
+    return_diagnostics: bool = False,
+) -> xr.Dataset | tuple[xr.Dataset, dict[str, Any]]:
     """Prepare a pressure-level or hybrid-sigma-pressure basic state for :class:`~openlbm.DryLBM`.
 
     Accepts ``xarray.Dataset`` objects or NetCDF file paths, converts recognized
@@ -2083,20 +2296,28 @@ def prepare_basic_state(
     horizontally onto the target ``DryLBM`` Gaussian grid.
 
     Returns a native-sigma ``xarray.Dataset`` (with ``sigma``, ``sigma_half``,
-    ``lat``, ``lon``, ``vertical_scheme``, and ``hdiff_momentum_mode`` metadata)
-    that loads directly into :meth:`~openlbm.DryLBM.from_xarray` with zero
-    warnings. If ``output_path`` is provided, also writes the prepared basic
-    state to NetCDF4.
+    ``lat``, ``lon``, ``vertical_scheme``, ``hdiff_momentum_mode``, and
+    reanalysis provenance/anchor-coverage metadata) that loads directly into
+    :meth:`~openlbm.DryLBM.from_xarray` with zero warnings. Pass
+    ``target_model`` to reuse an existing :class:`~openlbm.DryLBM` grid directly,
+    or pass custom ``sigma``/``sigma_half``/``nlat``/``nlon`` grid parameters.
+    If ``output_path`` is provided, also writes the prepared basic state to
+    NetCDF4. When ``return_diagnostics=True``, returns ``(dataset, diagnostics)``.
     """
-    ds_out, _ = _prepare_basic_state_with_diagnostics(
+    ds_out, diagnostics = _prepare_basic_state_with_diagnostics(
         source,
         u_source=u_source,
         v_source=v_source,
         t_source=t_source,
         ps_source=ps_source,
         surface_source=surface_source,
+        target_model=target_model,
         truncation=truncation,
         nlev=nlev,
+        nlat=nlat,
+        nlon=nlon,
+        sigma=sigma,
+        sigma_half=sigma_half,
         vertical_scheme=vertical_scheme,
         hdiff_momentum_mode=hdiff_momentum_mode,
         use_surface_anchors=use_surface_anchors,
@@ -2116,4 +2337,6 @@ def prepare_basic_state(
         p0_var=p0_var,
         p0=p0,
     )
+    if return_diagnostics:
+        return ds_out, diagnostics
     return ds_out

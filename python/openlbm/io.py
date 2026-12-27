@@ -816,6 +816,7 @@ _UNIT_BASES: dict[str, tuple[str, int, float]] = {
 }
 _CELSIUS_UNITS = frozenset(
     {
+        "c",
         "degc",
         "deg_c",
         "celsius",

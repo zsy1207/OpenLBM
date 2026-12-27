@@ -925,3 +925,258 @@ def test_remap_apis_preserve_masked_array_missingness() -> None:
     b_masked = np.ma.array(b.copy(), mask=[False, True, False, False, False, False])
     with pytest.raises(ValueError, match="finite"):
         interpolate_hybrid_to_sigma(field_hyb, ps_hyb, sigma_hyb, ap=ap, b=b_masked)
+
+
+def test_prepare_basic_state_single_dataset_cf_surface_anchor_filtering() -> None:
+    """2D surface anchor lookup excludes 3D atmospheric variables and non-2D distractors."""
+    ds_base = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+
+    # 1. Single CF dataset with 3D u/v/t and 2D t2m/u10/v10 sharing CF standard_name attrs.
+    ds_cf_std = ds_base.copy(deep=True)
+    ds_cf_std["t"].attrs["standard_name"] = "air_temperature"
+    ds_cf_std["u"].attrs["standard_name"] = "eastward_wind"
+    ds_cf_std["v"].attrs["standard_name"] = "northward_wind"
+    ds_cf_std["t2m"].attrs["standard_name"] = "air_temperature"
+    ds_cf_std["u10"].attrs["standard_name"] = "eastward_wind"
+    ds_cf_std["v10"].attrs["standard_name"] = "northward_wind"
+    ds_out_std = prepare_basic_state(ds_cf_std, truncation=7, nlev=5, use_surface_anchors=True)
+    assert isinstance(ds_out_std, xr.Dataset)
+
+    # 2. Non-alias 2D anchor names matched via CF standard_name while 3D t/u/v and 1D distractors are skipped.
+    ds_cf_non_alias = ds_cf_std.rename({"t2m": "sfc_temp", "u10": "sfc_u", "v10": "sfc_v"}).assign(
+        lat_temp_profile=(
+            ("latitude",),
+            np.full(ds_cf_std.sizes["latitude"], 280.0),
+            {"units": "K", "standard_name": "air_temperature"},
+        )
+    )
+    ds_out_non_alias = prepare_basic_state(
+        ds_cf_non_alias, truncation=7, nlev=5, use_surface_anchors=True
+    )
+    for var in ("u", "v", "T", "ps"):
+        np.testing.assert_allclose(ds_out_non_alias[var].values, ds_out_std[var].values, rtol=1e-14)
+
+    # 3. Single CF dataset without 2D surface anchors raises missing-anchor ValueError (not _extract_2d_field crash).
+    ds_no_anchors = ds_cf_std.drop_vars(["t2m", "u10", "v10"])
+    with pytest.raises(ValueError, match=r"use_surface_anchors=True requires.*t2m.*u10.*v10"):
+        prepare_basic_state(ds_no_anchors, truncation=7, nlev=5, use_surface_anchors=True)
+
+
+def test_prepare_basic_state_metadata_and_return_diagnostics(tmp_path: Path) -> None:
+    """Prepared datasets and NetCDF files persist NetCDF4-safe provenance/anchor metadata with zero reload warnings."""
+    ds_pl = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+    out_nc = tmp_path / "prepared_meta.nc"
+
+    ds_out, diag = prepare_basic_state(
+        ds_pl,
+        truncation=7,
+        nlev=20,
+        use_surface_anchors=True,
+        output_path=out_nc,
+        return_diagnostics=True,
+    )
+    assert isinstance(ds_out, xr.Dataset)
+    assert isinstance(diag, dict)
+    assert diag["output_path"] == out_nc
+    assert diag["vertical_coord"] == "pressure"
+    assert diag["total_anchored"] > 0
+    assert len(diag["anchor_pct_by_level"]) == 20
+
+    # Provenance and anchor coverage attributes on ds_out
+    assert ds_out.attrs["reanalysis_vertical_coord"] == "pressure"
+    assert ds_out.attrs["reanalysis_use_surface_anchors"] == 1
+    assert ds_out.attrs["reanalysis_total_anchored"] == diag["total_anchored"]
+    np.testing.assert_allclose(
+        ds_out.attrs["reanalysis_anchor_pct_by_level"],
+        diag["anchor_pct_by_level"],
+        rtol=1e-14,
+    )
+
+    # Verify NetCDF4-safe serialization via both write_netcdf and raw xarray.Dataset.to_netcdf
+    raw_nc = tmp_path / "prepared_raw_xr.nc"
+    ds_out.to_netcdf(raw_nc)
+    with xr.open_dataset(out_nc) as ds_disk:
+        assert ds_disk.attrs["reanalysis_vertical_coord"] == "pressure"
+        assert int(ds_disk.attrs["reanalysis_use_surface_anchors"]) == 1
+        assert int(ds_disk.attrs["reanalysis_total_anchored"]) == diag["total_anchored"]
+        np.testing.assert_allclose(
+            ds_disk.attrs["reanalysis_anchor_pct_by_level"],
+            diag["anchor_pct_by_level"],
+            rtol=1e-14,
+        )
+
+    # Both xarray and NetCDF reload into DryLBM with zero warnings
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_xarray(ds_out, spectral_truncate=True) as m_xr:
+            assert (m_xr.truncation, m_xr.nlev) == (7, 20)
+        with DryLBM.from_netcdf(out_nc, spectral_truncate=True) as m_nc:
+            assert (m_nc.truncation, m_nc.nlev) == (7, 20)
+    assert not caught, f"Unexpected warnings: {[str(w.message) for w in caught]}"
+
+    # Example script must use public prepare_basic_state(..., return_diagnostics=True)
+    example_src = (
+        Path(__file__).resolve().parents[1] / "examples" / "prepare_reanalysis_basic_state.py"
+    ).read_text(encoding="utf-8")
+    assert "_prepare_basic_state_with_diagnostics" not in example_src
+    assert "return_diagnostics=True" in example_src
+
+
+def test_prepare_basic_state_custom_sigma_and_target_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """prepare_basic_state supports custom sigma/sigma_half/nlat/nlon and existing target_model."""
+    ds_pl = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+    custom_sigma_half = np.array([1.0, 0.84, 0.62, 0.35, 0.12, 0.0], dtype=np.float64)
+    custom_sigma = np.array([0.92, 0.73, 0.48, 0.23, 0.06], dtype=np.float64)
+
+    # 1. Explicit custom sigma, sigma_half, nlat, nlon (nlev inferred from sigma)
+    out_nc = tmp_path / "custom_grid.nc"
+    ds_custom = prepare_basic_state(
+        ds_pl,
+        truncation=7,
+        nlat=16,
+        nlon=32,
+        sigma=custom_sigma,
+        sigma_half=custom_sigma_half,
+        vertical_scheme="arakawa_suarez",
+        hdiff_momentum_mode="legacy",
+        use_surface_anchors=True,
+        output_path=out_nc,
+    )
+    np.testing.assert_allclose(ds_custom["sigma"].values, custom_sigma, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(
+        ds_custom["sigma_half"].values, custom_sigma_half, rtol=1e-14, atol=1e-14
+    )
+    assert ds_custom.sizes["lat"] == 16
+    assert ds_custom.sizes["lon"] == 32
+    assert ds_custom.attrs["truncation"] == 7
+    assert ds_custom.attrs["vertical_scheme"] == "arakawa_suarez"
+    assert ds_custom.attrs["hdiff_momentum_mode"] == "legacy"
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with DryLBM.from_xarray(ds_custom, spectral_truncate=True) as m_xr:
+            np.testing.assert_allclose(m_xr.sigma, custom_sigma, rtol=1e-14, atol=1e-14)
+            np.testing.assert_allclose(m_xr.sigma_half, custom_sigma_half, rtol=1e-14, atol=1e-14)
+            assert (m_xr.nlat, m_xr.nlon) == (16, 32)
+        with DryLBM.from_netcdf(out_nc, spectral_truncate=True) as m_nc:
+            np.testing.assert_allclose(m_nc.sigma, custom_sigma, rtol=1e-14, atol=1e-14)
+            np.testing.assert_allclose(m_nc.sigma_half, custom_sigma_half, rtol=1e-14, atol=1e-14)
+    assert not caught, f"Unexpected warnings: {[str(w.message) for w in caught]}"
+
+    # 2. target_model reuses model coordinates directly without constructing a temporary DryLBM
+    #    and without closing or mutating the caller-owned model.
+    with DryLBM(
+        truncation=7,
+        nlev=5,
+        nlat=16,
+        nlon=32,
+        sigma=custom_sigma,
+        sigma_half=custom_sigma_half,
+        vertical_scheme="arakawa_suarez",
+        hdiff_momentum_mode="legacy",
+    ) as model:
+        bs_before = {k: v.copy() for k, v in model.get_basic_state().items()}
+
+        def _forbid_new_model(*args: object, **kwargs: object) -> None:
+            raise AssertionError(
+                "prepare_basic_state must not instantiate DryLBM when target_model is set"
+            )
+
+        monkeypatch.setattr(DryLBM, "__init__", _forbid_new_model)
+        ds_from_model = prepare_basic_state(ds_pl, target_model=model, use_surface_anchors=True)
+        monkeypatch.undo()
+
+        # Model remains open and unmutated
+        bs_after = model.get_basic_state()
+        for k in bs_before:
+            np.testing.assert_array_equal(bs_after[k], bs_before[k])
+
+        np.testing.assert_allclose(
+            ds_from_model["sigma"].values, model.sigma, rtol=1e-14, atol=1e-14
+        )
+        np.testing.assert_allclose(
+            ds_from_model["sigma_half"].values, model.sigma_half, rtol=1e-14, atol=1e-14
+        )
+        np.testing.assert_allclose(ds_from_model["lat"].values, model.lat, rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(ds_from_model["lon"].values, model.lon, rtol=1e-14, atol=1e-14)
+        for var in ("u", "v", "T", "ps"):
+            np.testing.assert_allclose(
+                ds_from_model[var].values, ds_custom[var].values, rtol=1e-14, atol=1e-14
+            )
+
+        # 3. Conflicting grid arguments raise clear ValueError
+        with pytest.raises(ValueError, match="Cannot specify target_model together with"):
+            prepare_basic_state(ds_pl, target_model=model, truncation=7, use_surface_anchors=True)
+        with pytest.raises(ValueError, match="Cannot specify target_model together with"):
+            prepare_basic_state(
+                ds_pl, target_model=model, sigma=custom_sigma, use_surface_anchors=True
+            )
+
+    with pytest.raises(ValueError, match=r"nlev=4 conflicts with len\(sigma\)=5"):
+        prepare_basic_state(
+            ds_pl, truncation=7, nlev=4, sigma=custom_sigma, use_surface_anchors=True
+        )
+    with pytest.raises(
+        ValueError, match=r"sigma_half length \(4\) conflicts with sigma length \(5\)"
+    ):
+        prepare_basic_state(
+            ds_pl,
+            truncation=7,
+            sigma=custom_sigma,
+            sigma_half=np.array([0.0, 0.3, 0.7, 1.0]),
+            use_surface_anchors=True,
+        )
+
+
+def test_temperature_celsius_unit_c_and_unitless_celsius_rejection() -> None:
+    """Unit 'c' is accepted in both io._parse_unit and prepare_basic_state; unitless Celsius is rejected."""
+    from openlbm.io import _parse_unit
+
+    assert _parse_unit("c") == ("K", 1.0, 273.15)
+    assert _parse_unit("C") == ("K", 1.0, 273.15)
+
+    ds_k = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+    ref = prepare_basic_state(ds_k, truncation=7, nlev=5, use_surface_anchors=True)
+
+    # Explicit unit "c" produces identical basic state to Kelvin input
+    ds_c = ds_k.copy(deep=True)
+    ds_c["t"] = (ds_k["t"].dims, ds_k["t"].values - 273.15, {"units": "c"})
+    ds_c["t2m"] = (ds_k["t2m"].dims, ds_k["t2m"].values - 273.15, {"units": "C"})
+    out_c = prepare_basic_state(ds_c, truncation=7, nlev=5, use_surface_anchors=True)
+    np.testing.assert_allclose(out_c["T"].values, ref["T"].values, rtol=1e-13, atol=1e-12)
+
+    # Unitless Celsius-range temperatures (negative values or max < 150) raise ValueError
+    ds_unitless_neg = ds_k.copy(deep=True)
+    ds_unitless_neg["t"] = (ds_k["t"].dims, ds_k["t"].values - 273.15, {})
+    with pytest.raises(ValueError, match=r"'K' or 'degC'"):
+        prepare_basic_state(ds_unitless_neg, truncation=7, nlev=5, use_surface_anchors=True)
+
+    ds_unitless_pos_c = ds_k.copy(deep=True)
+    ds_unitless_pos_c["t2m"] = (
+        ds_k["t2m"].dims,
+        np.full_like(ds_k["t2m"].values, 20.0),
+        {},
+    )
+    with pytest.raises(ValueError, match=r"'K' or 'degC'"):
+        prepare_basic_state(ds_unitless_pos_c, truncation=7, nlev=5, use_surface_anchors=True)
+
+    # Unitless Kelvin-range temperatures remain accepted
+    ds_unitless_k = ds_k.copy(deep=True)
+    ds_unitless_k["t"] = (ds_k["t"].dims, ds_k["t"].values.copy(), {})
+    ds_unitless_k["t2m"] = (ds_k["t2m"].dims, ds_k["t2m"].values.copy(), {})
+    out_unitless_k = prepare_basic_state(
+        ds_unitless_k, truncation=7, nlev=5, use_surface_anchors=True
+    )
+    np.testing.assert_allclose(out_unitless_k["T"].values, ref["T"].values, rtol=1e-14)
+
+
+def test_prepare_basic_state_unsupported_points_error_omits_cli_flag() -> None:
+    """Library unsupported-points ValueError recommends use_surface_anchors=True without leaking CLI flags."""
+    ds_pl = reanalysis.make_synthetic_reanalysis_dataset(n_lat=37, n_lon=72)
+    with pytest.raises(ValueError, match="unsupported masked points") as exc_info:
+        prepare_basic_state(ds_pl, truncation=21, nlev=20, use_surface_anchors=False)
+    msg = str(exc_info.value)
+    assert "use_surface_anchors=True" in msg
+    assert "--use-surface-anchors" not in msg
