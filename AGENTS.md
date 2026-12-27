@@ -115,5 +115,6 @@ Run `make lint`, `make typecheck`, and `make format-check` from a Git checkout b
 `make typecheck` runs `mypy` on `python/openlbm` and `.github/scripts` using `[tool.mypy]` in `pyproject.toml`.
 `make format` applies formatting to tracked Python, C and C++ source/test files.
 The corresponding Lint workflow (`.github/workflows/lint.yml`) runs `make lint`, `make typecheck`, and `make format-check` on pull requests and pushes to `main`.
+The Release workflow (`.github/workflows/release.yml`) enforces the same `lint` (`make lint`, `make typecheck`, `make format-check`) and `cpp-tests` (Linux and Windows CMake `-DBUILD_TESTING=ON -DOPENLBM_WERROR=ON` + `ctest --no-tests=error`, matching local `make ctest`) gates on `v*.*.*` tag pushes and `workflow_dispatch` runs before staging or publishing release assets.
 Optional pre-commit hooks (`.pre-commit-config.yaml`) pin the same Ruff, clang-format, and mypy versions; inspect lint fixes
 before applying them and do not change numerical behavior to satisfy formatting or type checks.

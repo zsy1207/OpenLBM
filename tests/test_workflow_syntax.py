@@ -125,6 +125,102 @@ def test_all_workflows_yaml_and_release_gate():
             assert job.get("permissions", {}).get("contents") != "write"
 
 
+def test_release_workflow_lint_and_cpp_tests_gates():
+    yaml = pytest.importorskip("yaml")
+    repo_root = Path(__file__).resolve().parents[1]
+    release_doc = yaml.load(
+        (repo_root / ".github/workflows/release.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    lint_doc = yaml.load(
+        (repo_root / ".github/workflows/lint.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    agents_md = (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+
+    assert release_doc["permissions"] == {"contents": "read"}
+    jobs = release_doc["jobs"]
+
+    # Lint gate runs in parallel with verify-and-build using read-only permissions
+    # and the exact pinned linter versions from .github/workflows/lint.yml.
+    assert "lint" in jobs
+    release_lint = jobs["lint"]
+    ci_lint = lint_doc["jobs"]["lint"]
+    assert release_lint["runs-on"] == "ubuntu-24.04"
+    assert "needs" not in release_lint
+    assert "permissions" not in release_lint
+
+    lint_checkout = next(
+        s for s in release_lint["steps"] if s.get("uses", "").startswith("actions/checkout@")
+    )
+    assert lint_checkout["with"]["persist-credentials"] == "false"
+
+    ci_lint_install = next(
+        s for s in ci_lint["steps"] if s.get("name") == "Install Ruff, clang-format, and mypy"
+    )
+    release_lint_install = next(
+        s for s in release_lint["steps"] if s.get("name") == "Install Ruff, clang-format, and mypy"
+    )
+    assert release_lint_install["run"] == ci_lint_install["run"]
+    for pinned_pkg in ("ruff==0.17.6", "clang-format==18.1.8", "mypy==2.4.1"):
+        assert pinned_pkg in release_lint_install["run"]
+
+    lint_runs = [s.get("run", "").strip() for s in release_lint["steps"]]
+    assert "make lint" in lint_runs
+    assert "make typecheck" in lint_runs
+    assert "make format-check" in lint_runs
+
+    # C++ tests gate runs in parallel on Linux and Windows with strict warnings and CTest.
+    assert "cpp-tests" in jobs
+    cpp_tests = jobs["cpp-tests"]
+    assert cpp_tests["runs-on"] == "${{ matrix.os }}"
+    assert cpp_tests["strategy"]["fail-fast"] == "false"
+    assert cpp_tests["strategy"]["matrix"]["os"] == ["ubuntu-latest", "windows-latest"]
+    assert "needs" not in cpp_tests
+    assert "permissions" not in cpp_tests
+
+    cpp_checkout = next(
+        s for s in cpp_tests["steps"] if s.get("uses", "").startswith("actions/checkout@")
+    )
+    assert cpp_checkout["with"]["persist-credentials"] == "false"
+
+    cpp_build_steps = [
+        s.get("run", "") for s in cpp_tests["steps"] if "cmake -S . -B build" in s.get("run", "")
+    ]
+    assert len(cpp_build_steps) == 1
+    cmake_run = cpp_build_steps[0]
+    assert "-DCMAKE_BUILD_TYPE=Release" in cmake_run
+    assert "-DBUILD_TESTING=ON" in cmake_run
+    assert "-DOPENLBM_WERROR=ON" in cmake_run
+    assert "cmake --build build --config Release --parallel" in cmake_run
+
+    ctest_step = next(
+        s for s in cpp_tests["steps"] if s.get("name") == "Run C++ unit and API tests with CTest"
+    )
+    assert (
+        "ctest --test-dir build -C Release --output-on-failure --no-tests=error"
+        in ctest_step["run"]
+    )
+
+    # stage-release must require both lint and cpp-tests alongside build/verification jobs.
+    stage_needs = jobs["stage-release"]["needs"]
+    assert set(stage_needs) == {
+        "lint",
+        "cpp-tests",
+        "verify-and-build",
+        "verify-source-windows",
+        "build-wheels",
+        "verify-wheel-runtimes",
+    }
+
+    # AGENTS.md documents release gate parity.
+    assert ".github/workflows/release.yml" in agents_md
+    assert "make lint" in agents_md
+    assert "make typecheck" in agents_md
+    assert "make format-check" in agents_md
+    assert "make ctest" in agents_md
+
+
 def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
     yaml = pytest.importorskip("yaml")
     release_path = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
