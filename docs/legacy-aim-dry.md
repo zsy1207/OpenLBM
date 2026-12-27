@@ -63,7 +63,9 @@ nor certifies the exact old zonal basic state.
 - modify_forcing(f) implements the separate finite-step forcing modification,
   not an ordinary tendency or embedded transient stage. Real old pressure
   forcing is currently unverified; the default rejects it.
-- grid_response(x) uses physical pressure anomaly Ps_b expm1(pi); ordinary
+- grid_response(x_spec) uses physical pressure anomaly Ps_b expm1(pi) and
+  returns canonical keys `{'u', 'v', 'T', 'ps'}` (the legacy key `'ps_Pa'`
+  is retained as a deprecated alias emitting `DeprecationWarning`); ordinary
   modern linear pressure output is left untouched. When comparing an actual
   historical raw file, verify whether its writer emitted anomalies or absolute
   fields and the actual pressure unit. Do not subtract the basic state twice.
@@ -78,7 +80,7 @@ from openlbm.legacy_aim import LegacyAIMDry
 
 aim = LegacyAIMDry(
     model,
-    delta=2400,
+    dt=2400,
     classic_omit_cross_ke=True,
     subtract_arithmetic_temperature_mean=True,
     vor_tau_days=1000,
@@ -87,9 +89,15 @@ aim = LegacyAIMDry(
 )
 x = aim.project(x_spec)
 f = aim.project(f_spec)
-projected_full_stage_residual_spec = aim.apply_operator(x) + aim.modify_forcing(f)
+projected_full_stage_residual_spec = aim.apply_operator(x_spec=x) + aim.modify_forcing(f_spec=f)
 physical_residual_spec = model.apply_operator(x) + f
+response = aim.grid_response(x_spec=x)  # canonical keys {'u', 'v', 'T', 'ps'} (Pa)
 ```
+
+*(Post-`0.2.0`, `main`)*: `dt`, `x_spec`, and `f_spec` are the canonical parameter
+names (`delta`, `state_spec`, and `forcing_spec` remain accepted as backward-compatible
+aliases emitting `DeprecationWarning`), and `grid_response(...)` uses `'ps'` as the
+canonical surface-pressure anomaly key (`'ps_Pa'` is deprecated).
 
 For the old fixed-point iteration, let D_f and D_z be full projected
 one-stage tendencies evaluated with full and zonal basic fields respectively.
