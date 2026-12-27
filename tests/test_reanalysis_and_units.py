@@ -1604,3 +1604,161 @@ def test_prepare_basic_state_rejects_ambiguous_multiple_scalar_height_coords() -
         np.testing.assert_allclose(
             out_explicit[var].values, ref[var].values, rtol=1e-14, atol=1e-14
         )
+
+
+def test_import_openlbm_and_numpy_reanalysis_helpers_without_xarray() -> None:
+    """import openlbm and pure-NumPy reanalysis helpers work when xarray is unavailable."""
+    import os
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parent.parent
+    python_dir = repo_root / "python"
+    env = os.environ.copy()
+    existing_pypath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{python_dir}{os.pathsep}{existing_pypath}" if existing_pypath else str(python_dir)
+    )
+
+    code = """
+import inspect
+import sys
+sys.modules["xarray"] = None
+
+import numpy as np
+import openlbm
+
+# Signature inspection must not eagerly import xarray.
+assert "source" in inspect.signature(openlbm.prepare_basic_state).parameters
+
+# Pure-NumPy reanalysis helpers must work without xarray.
+src_lat = np.linspace(90.0, -90.0, 5)
+src_lon = np.linspace(0.0, 360.0, 8, endpoint=False)
+dst_lat = np.array([45.0, 0.0, -45.0])
+dst_lon = np.linspace(0.0, 360.0, 4, endpoint=False)
+field = np.ones((5, 8), dtype=np.float64) * 280.0
+regridded = openlbm.regrid_horizontal_to_gaussian(field, src_lat, src_lon, dst_lat, dst_lon)
+assert regridded.shape == (3, 4)
+assert np.allclose(regridded, 280.0)
+
+plev_pa = np.array([10000.0, 50000.0, 100000.0], dtype=np.float64)
+ps_pa = np.full((1, 2), 100000.0, dtype=np.float64)
+p_field = np.broadcast_to(np.array([220.0, 260.0, 290.0])[:, None, None], (3, 1, 2)).copy()
+sigma = np.array([0.2, 0.5, 0.9], dtype=np.float64)
+interp_p, _ = openlbm.interpolate_pressure_to_sigma(p_field, plev_pa, ps_pa, sigma)
+assert interp_p.shape == (3, 1, 2)
+assert np.all(np.isfinite(interp_p))
+
+ap = np.array([10000.0, 5000.0, 0.0], dtype=np.float64)
+b = np.array([0.0, 0.45, 1.0], dtype=np.float64)
+interp_h, _ = openlbm.interpolate_hybrid_to_sigma(p_field, ps_pa, sigma, ap=ap, b=b)
+assert interp_h.shape == (3, 1, 2)
+assert np.all(np.isfinite(interp_h))
+
+# xarray-dependent reanalysis entry points must raise actionable ImportError.
+for fn in (
+    lambda: openlbm.prepare_basic_state(source="nonexistent.nc"),
+    openlbm.reanalysis.make_synthetic_reanalysis_dataset,
+    openlbm.reanalysis.make_synthetic_hybrid_dataset,
+):
+    try:
+        fn()
+    except ImportError as exc:
+        msg = str(exc)
+        assert "python -m pip install 'openlbm[xarray]'" in msg, msg
+        assert "python -m pip install xarray" in msg, msg
+    else:
+        raise AssertionError("Expected ImportError when xarray is unavailable")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+def test_reconstruct_fu_forcing_help_and_missing_scipy_error(tmp_path: Path) -> None:
+    """examples/reconstruct_fu_forcing.py --help works without SciPy and errors clearly when run."""
+    import subprocess
+    import sys
+
+    script = Path(__file__).resolve().parent.parent / "examples" / "reconstruct_fu_forcing.py"
+
+    help_code = f"""
+import runpy, sys
+sys.modules["scipy"] = None
+sys.modules["scipy.optimize"] = None
+sys.argv = [{str(script)!r}, "--help"]
+runpy.run_path({str(script)!r}, run_name="__main__")
+"""
+    proc_help = subprocess.run(
+        [sys.executable, "-c", help_code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_help.returncode == 0, f"stdout:\n{proc_help.stdout}\nstderr:\n{proc_help.stderr}"
+    assert "--eps" in proc_help.stdout
+    assert "--output" in proc_help.stdout
+
+    run_code = f"""
+import runpy, sys
+sys.modules["scipy"] = None
+sys.modules["scipy.optimize"] = None
+sys.argv = [
+    {str(script)!r},
+    "--eps",
+    {str(tmp_path / "dummy.eps")!r},
+    "--output",
+    {str(tmp_path / "out")!r},
+]
+try:
+    runpy.run_path({str(script)!r}, run_name="__main__")
+except ImportError as exc:
+    msg = str(exc)
+    assert "python -m pip install 'openlbm[aim]'" in msg, msg
+    assert "python -m pip install scipy" in msg, msg
+else:
+    raise AssertionError("Expected ImportError when scipy is unavailable")
+"""
+    proc_run = subprocess.run(
+        [sys.executable, "-c", run_code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_run.returncode == 0, f"stdout:\n{proc_run.stdout}\nstderr:\n{proc_run.stderr}"
+
+
+def test_public_reanalysis_type_hints_resolve_at_runtime() -> None:
+    """Public reanalysis annotations resolve via typing.get_type_hints() when xarray is installed."""
+    import os
+    import typing
+
+    import openlbm
+
+    prepare_hints = typing.get_type_hints(openlbm.prepare_basic_state)
+    assert set(typing.get_args(prepare_hints["return"])) == {
+        xr.Dataset,
+        tuple[xr.Dataset, dict[str, typing.Any]],
+    }
+    expected_source_args = {xr.Dataset, str, os.PathLike[str], type(None)}
+    for param in ("source", "u_source", "v_source", "t_source", "ps_source", "surface_source"):
+        assert set(typing.get_args(prepare_hints[param])) == expected_source_args
+
+    for fn in (
+        openlbm.reanalysis.make_synthetic_reanalysis_dataset,
+        openlbm.reanalysis.make_synthetic_hybrid_dataset,
+    ):
+        assert typing.get_type_hints(fn)["return"] is xr.Dataset
+
+    for fn in (
+        openlbm.regrid_horizontal_to_gaussian,
+        openlbm.interpolate_pressure_to_sigma,
+        openlbm.interpolate_hybrid_to_sigma,
+    ):
+        hints = typing.get_type_hints(fn)
+        assert "return" in hints
