@@ -421,14 +421,54 @@ def test_persisted_physical_constants_invalid_attrs_rejected_unless_overridden(
         assert {k: overridden.get_physical_config()[k] for k in _FIELDS} == _EXPLICIT
 
 
-def test_persisted_physical_constants_bool_attr_rejected_in_xarray():
+@pytest.mark.parametrize(
+    "bad_bool",
+    [True, False, np.bool_(True), np.array(True), np.array(False)],
+)
+def test_persisted_physical_constants_bool_attr_rejected_in_xarray(bad_bool):
     with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=_EXPLICIT) as m:
         ds = m.to_xarray()
-    ds.attrs["physical_constants_p_ref"] = True
+    ds.attrs["physical_constants_p_ref"] = bad_bool
     with pytest.raises(ValueError, match="not bool"):
         DryLBM.from_xarray(ds, num_threads=1)
     with DryLBM.from_xarray(ds, num_threads=1, physical_constants=_EXPLICIT) as overridden:
         assert {k: overridden.get_physical_config()[k] for k in _FIELDS} == _EXPLICIT
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        6300000.0 + 0j,
+        6300000.0 + 1j,
+        np.complex64(6300000.0 + 0j),
+        np.complex128(6300000.0 + 1j),
+        np.array(6300000.0 + 1j),
+        np.array([6300000.0]),
+        np.ma.array(6300000.0, mask=True),
+        None,
+    ],
+)
+def test_persisted_physical_constants_non_real_attr_rejected_in_xarray(bad_value):
+    with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=_EXPLICIT) as m:
+        ds = m.to_xarray()
+    ds.attrs["physical_constants_radius"] = bad_value
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(ValueError, match="finite real scalar"):
+            DryLBM.from_xarray(ds, num_threads=1)
+    with DryLBM.from_xarray(ds, num_threads=1, physical_constants=_EXPLICIT) as overridden:
+        assert {k: overridden.get_physical_config()[k] for k in _FIELDS} == _EXPLICIT
+
+
+def test_persisted_physical_constants_zero_dim_real_scalar_accepted_in_xarray():
+    with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=_EXPLICIT) as m:
+        expected_cfg = m.get_physical_config()
+        ds = m.to_xarray()
+    for key, val in _EXPLICIT.items():
+        ds.attrs[f"physical_constants_{key}"] = np.array(val, dtype=np.float64)
+    ds.attrs["physical_constants_radius"] = np.array(int(_EXPLICIT["radius"]), dtype=np.int64)
+    with DryLBM.from_xarray(ds, num_threads=1) as restored:
+        assert restored.get_physical_config() == expected_cfg
 
 
 @pytest.mark.parametrize("fmt", ["netcdf", "xarray"])

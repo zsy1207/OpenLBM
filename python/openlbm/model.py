@@ -139,13 +139,17 @@ def _parse_damping_preset(value: Any) -> str:
 
 
 def _parse_persisted_float(value: Any, name: str, *, allow_negative: bool) -> float:
+    if isinstance(value, np.ma.MaskedArray) and np.ma.is_masked(value):
+        raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        value = value.item()
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be a finite number, not bool")
-    if isinstance(value, (str, bytes, np.bytes_)):
-        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    if not isinstance(value, Real):
+        raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
     try:
         val = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
     if not math.isfinite(val):
         raise ValueError(f"{name} must be finite, got {value!r}")
