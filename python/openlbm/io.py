@@ -952,6 +952,38 @@ def _contradicts_field(name: str, attrs: Mapping[str, Any]) -> bool:
     return "standard_name" in FIELD_META[name] and _STANDARD_NAME_TO_FIELD.get(std_key) != name
 
 
+def _convert_single_field_to_si(
+    value: Any,
+    attrs: Mapping[str, Any],
+    role: str,
+    *,
+    scale_only: bool = False,
+) -> tuple[Any, dict[str, Any]]:
+    """Convert a single field array and its attribute dict to the SI units of ``role``."""
+    out_attrs = dict(attrs)
+    raw_units = _decode_str_attr(out_attrs.get("units"))
+    if raw_units is None or role not in FIELD_META:
+        return value, out_attrs
+    si_unit = FIELD_META[role]["units"]
+    if role in _ROLE_CF_SPECS and _units_match_role(role, raw_units):
+        out_attrs["units"] = si_unit
+        return value, out_attrs
+    parsed = _parse_unit(raw_units)
+    if parsed is None or parsed[0] != si_unit:
+        return value, out_attrs
+    _, factor, offset = parsed
+    if scale_only or _is_difference(out_attrs):
+        offset = 0.0
+    out_val = value
+    if (factor, offset) != (1.0, 0.0):
+        if np.ma.isMaskedArray(value):
+            out_val = np.ma.asarray(value, dtype=np.float64) * factor + offset
+        else:
+            out_val = np.asarray(value, dtype=np.float64) * factor + offset
+    out_attrs["units"] = si_unit
+    return out_val, out_attrs
+
+
 def convert_fields_to_si(
     fields: Mapping[str, np.ndarray],
     var_attrs: Mapping[str, Mapping[str, Any]] | None,
@@ -966,26 +998,37 @@ def convert_fields_to_si(
     """
     out_fields = dict(fields)
     out_attrs = {name: dict(attrs) for name, attrs in (var_attrs or {}).items()}
-    for name, attrs in out_attrs.items():
-        raw_units = _decode_str_attr(attrs.get("units"))
-        if raw_units is None or name not in out_fields:
+    for name, attrs in list(out_attrs.items()):
+        if name not in out_fields:
             continue
         role = _known_role(name, attrs)
         if role is None:
             continue
-        parsed = _parse_unit(raw_units)
-        si_unit = FIELD_META[role]["units"]
-        if role in _ROLE_CF_SPECS and _units_match_role(role, raw_units):
-            attrs["units"] = si_unit
+        out_fields[name], out_attrs[name] = _convert_single_field_to_si(
+            out_fields[name], attrs, role
+        )
+    return out_fields, out_attrs
+
+
+def _convert_resolved_fields_to_si(
+    fields: Mapping[str, np.ndarray],
+    var_attrs: Mapping[str, Mapping[str, Any]] | None,
+    resolved: Mapping[str, str | None],
+    *,
+    scale_only: bool = False,
+) -> tuple[dict[str, np.ndarray], dict[str, dict[str, Any]]]:
+    """Convert selected fields to SI using their resolved canonical roles."""
+    out_fields = dict(fields)
+    out_attrs = {name: dict(attrs) for name, attrs in (var_attrs or {}).items()}
+    for role, src_name in resolved.items():
+        if src_name is None or src_name not in out_fields:
             continue
-        if parsed is None or parsed[0] != si_unit:
+        attrs = out_attrs.get(src_name)
+        if not attrs:
             continue
-        _, factor, offset = parsed
-        if _is_difference(attrs):
-            offset = 0.0
-        if (factor, offset) != (1.0, 0.0):
-            out_fields[name] = np.asarray(out_fields[name], dtype=np.float64) * factor + offset
-        attrs["units"] = si_unit
+        out_fields[src_name], out_attrs[src_name] = _convert_single_field_to_si(
+            out_fields[src_name], attrs, role, scale_only=scale_only
+        )
     return out_fields, out_attrs
 
 
@@ -1022,6 +1065,14 @@ def _units_match_role(role: str, raw_units: str) -> bool:
     )
 
 
+def _units_convertible_to_role(role: str, raw_units: str) -> bool:
+    if _units_match_role(role, raw_units):
+        return True
+    spec = _ROLE_CF_SPECS[role]
+    parsed = _parse_unit(raw_units)
+    return parsed is not None and parsed[0] == spec["expected_units"]
+
+
 def _has_only_wrong_units(role: str, attrs: Mapping[str, Any]) -> bool:
     """Return True if ``units`` contradict ``role`` while ``standard_name`` does not."""
     raw_std = _decode_str_attr(attrs.get("standard_name"))
@@ -1031,7 +1082,12 @@ def _has_only_wrong_units(role: str, attrs: Mapping[str, Any]) -> bool:
     return raw_units is not None and not _units_match_role(role, raw_units)
 
 
-def _cf_metadata_incompatibility_reason(role: str, attrs: Mapping[str, Any] | None) -> str | None:
+def _cf_metadata_incompatibility_reason(
+    role: str,
+    attrs: Mapping[str, Any] | None,
+    *,
+    convert_units: bool = False,
+) -> str | None:
     """Return a diagnostic message if CF metadata contradicts ``role``, else ``None``."""
     if not attrs:
         return None
@@ -1049,15 +1105,26 @@ def _cf_metadata_incompatibility_reason(role: str, attrs: Mapping[str, Any] | No
             issues.append(f"standard_name={raw_std!r}")
 
     raw_units = _decode_str_attr(attrs.get("units"))
-    if raw_units is not None and not _units_match_role(role, raw_units):
-        issues.append(f"units={raw_units!r} (expected {spec['expected_units']!r})")
+    if raw_units is not None:
+        units_ok = (
+            _units_convertible_to_role(role, raw_units)
+            if convert_units
+            else _units_match_role(role, raw_units)
+        )
+        if not units_ok:
+            issues.append(f"units={raw_units!r} (expected {spec['expected_units']!r})")
 
     if not issues:
         return None
     return f"incompatible CF metadata for role '{role}': {', '.join(issues)}"
 
 
-def _has_positive_cf_metadata(role: str, attrs: Mapping[str, Any] | None) -> bool:
+def _has_positive_cf_metadata(
+    role: str,
+    attrs: Mapping[str, Any] | None,
+    *,
+    convert_units: bool = False,
+) -> bool:
     """Return True if ``attrs`` provides positive CF ``standard_name`` or SI ``units`` for ``role``."""  # noqa: E501
     if not attrs:
         return False
@@ -1070,8 +1137,12 @@ def _has_positive_cf_metadata(role: str, attrs: Mapping[str, Any] | None) -> boo
         return True
 
     raw_units = _decode_str_attr(attrs.get("units"))
-    if raw_units is not None and _units_match_role(role, raw_units):
-        return True
+    if raw_units is not None:
+        if convert_units:
+            if _units_convertible_to_role(role, raw_units):
+                return True
+        elif _units_match_role(role, raw_units):
+            return True
 
     return False
 
@@ -1089,6 +1160,7 @@ def resolve_fields(
     metadata_required_aliases: Mapping[str, tuple[str, ...]] | None = None,
     kind: str = "field",
     allow_empty: bool = False,
+    convert_units: bool = False,
     stacklevel: int = 2,
     warn_unrecognized: bool = True,
     field_ndims: Mapping[str, int] | None = None,
@@ -1177,7 +1249,7 @@ def resolve_fields(
                         break
 
         if role is not None:
-            incompat = _cf_metadata_incompatibility_reason(role, attrs)
+            incompat = _cf_metadata_incompatibility_reason(role, attrs, convert_units=convert_units)
             if incompat is not None:
                 rejected_metadata[var_name] = incompat
                 if (
@@ -1192,7 +1264,9 @@ def resolve_fields(
                     if target_role in alias_table:
                         grid_relative_rejected[var_name] = (target_role, incompat)
                 unrecognized.append(var_name)
-            elif requires_positive_metadata and not _has_positive_cf_metadata(role, attrs):
+            elif requires_positive_metadata and not _has_positive_cf_metadata(
+                role, attrs, convert_units=convert_units
+            ):
                 spec = _ROLE_CF_SPECS.get(role)
                 expected_units = spec["expected_units"] if spec else "expected SI units"
                 rejected_metadata[var_name] = (
@@ -1266,7 +1340,10 @@ def resolve_fields(
         (_parse_unit(str(var_attrs[v]["units"])) or ("",))[0] == _ROLE_CF_SPECS[r]["expected_units"]
         for v, r in wrong_units.items()
     ):
-        hint = " ('openlbm convert' can convert common units in files on sigma levels)"
+        hint = (
+            " (pass convert_units=True to the loader, call openlbm.convert_fields_to_si, "
+            "or run 'openlbm convert' on sigma-level files)"
+        )
     reasons = "".join(f" {v}: {reason}." for v, reason in rejected_metadata.items())
 
     if not matched:

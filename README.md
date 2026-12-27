@@ -31,7 +31,7 @@ python3 -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2
 python -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2.0/openlbm-0.2.0-py3-none-win_amd64.whl
 ```
 
-> **Released `0.2.0` vs. `main`**: `pip install openlbm` installs `0.2.0`. Post-`0.2.0` features on `main` (`VerticalScheme.ARAKAWA_SUAREZ`, `hdiff_momentum_mode="historical_shifted"`, `transient_only`, and newer CLI flags) require a `main` source install.
+> **Released `0.2.0` vs. `main`**: `pip install openlbm` installs `0.2.0`. Post-`0.2.0` features on `main` (`VerticalScheme.ARAKAWA_SUAREZ`, `hdiff_momentum_mode="historical_shifted"`, `transient_only`, NetCDF4/xarray persistence of damping/hyper-diffusion settings and custom six-constant `physical_constants`, and newer CLI flags) require a `main` source install.
 
 For editable development from a local checkout (adding test, lint, and formatting tools):
 
@@ -183,8 +183,8 @@ See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#variable-naming-cf-meta
 
 ### Vertical Discretization, Legacy Files & GRIB2 Compatibility
 
-New `DryLBM(...)` models default to `VerticalScheme.SIMMONS_BURRIDGE` (with `LEGACY_MIDPOINT` in `0.2.0`, plus `ARAKAWA_SUAREZ` on `main`); NetCDF4/xarray round-trip `sigma_half`, `vertical_scheme`, and `hdiff_momentum_mode` automatically, while legacy files and GRIB2 default to `LEGACY_MIDPOINT` unless specified.
-See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#vertical-discretization-legacy-files--grib2-compatibility) for I/O compatibility and [Building from source — C ABI, C++ API & Versioning Policy](docs/building-from-source.md#c-abi-c-api--versioning-policy) for C ABI v1/v2 layout and feature detection.
+New `DryLBM(...)` models default to `VerticalScheme.SIMMONS_BURRIDGE` (with `LEGACY_MIDPOINT` in `0.2.0`, plus `ARAKAWA_SUAREZ` on `main`). `model.to_netcdf()` and `model.to_xarray()` persist `sigma_half`, `vertical_scheme`, and `hdiff_momentum_mode`—and on `main` also persist damping/hyper-diffusion settings (`damping_preset`, `hdiff_order`, `hdiff_efold_sec`, `pi_damping`, 1D damping profiles `rayleigh_vor`/`rayleigh_div`/`newtonian_T`) and custom `physical_constants` (`physical_constants_*` attributes for `radius`, `omega`, `gravity`, `r_gas`, `cp`, `p_ref`)—so `from_netcdf()`/`from_xarray()` restore them automatically (explicit keyword arguments override persisted attributes; runtime options such as `transient_only`, `num_threads`, and TINTGR history are not persisted). Legacy v0.1 files and GRIB2 default to `LEGACY_MIDPOINT` with arithmetic-midpoint interfaces, `HdiffMomentumMode.LEGACY`, and default damping and Earth constants unless specified (`model.to_grib()` warns on non-default settings or custom `physical_constants`).
+See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#vertical-discretization-legacy-files--grib2-compatibility) for full I/O compatibility details and [Building from source — C ABI, C++ API & Versioning Policy](docs/building-from-source.md#c-abi-c-api--versioning-policy) for C ABI v1/v2 layout and feature detection.
 
 ## Documentation Index
 

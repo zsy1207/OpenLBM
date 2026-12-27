@@ -9,7 +9,8 @@ fingerprint=BC5EDDCADF502C077F1582882AE81E8ACED7258B
 # The public key fingerprint comes from https://almalinux.org/security/ .
 # Verify the key already installed in the pinned build image, not any key downloaded with source.
 gpg_command=$(command -v gpg || command -v gpg2)
-export GNUPGHOME=$(mktemp -d)
+GNUPGHOME=$(mktemp -d)
+export GNUPGHOME
 key_found=false
 for key in /etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux*; do
     [[ -f "$key" ]] || continue
