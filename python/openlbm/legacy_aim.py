@@ -366,7 +366,7 @@ class LegacyAIMDry:
             rv, rd, rt = self._rv[:, n, None], self._rd[:, n, None], self._rt[:, n, None]
             C = 1 + 2 * dt * rt
             rhs = C * ((1 + dt * rd) * D + dt * fd) - dt * self._lap[n] * (
-                self._H @ ((1 + dt * rt) * T + dt * ft) + C * self._g[:, None] * (pi + 2 * dt * fp)
+                self._H @ ((1 + dt * rt) * T + dt * ft) + C * self._g[:, None] * (pi + dt * fp)
             )
             center = self._factors[n].solve(rhs)
             pre[:K, ix] = (z + 2 * dt * fz) / (1 + 2 * dt * rv)
