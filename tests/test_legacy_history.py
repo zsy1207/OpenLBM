@@ -238,9 +238,9 @@ def test_pressure_filter_in_physical_pa_retains_independent_histories():
 
 def test_invalid_inputs_pressure_and_factor_budget_are_transactional():
     with pytest.raises(ValueError, match="factors require"):
-        _toy(2, 3, max_factor_bytes=863)
-    limited = _toy(2, 3, max_factor_bytes=864)
-    assert limited.factor_bytes == 864
+        _toy(2, 3, max_factor_bytes=647)
+    limited = _toy(2, 3, max_factor_bytes=648)
+    assert limited.factor_bytes == 648
     with pytest.raises(ValueError, match="dividing a day"):
         _toy(delta=1001)
     with pytest.raises(ValueError, match="dividing a day"):
@@ -369,7 +369,7 @@ def test_packed_modal_chunks_independent_full_coupled_system(reverse):
     scales = np.r_[np.full(2 * k, 1e-6), np.ones(k), 1e-3]
     rng = np.random.default_rng(1729)
     state = stepper.start((rng.normal(size=(3 * k + 1, nm)) * scales[:, None]).ravel())
-    assert stepper.factor_bytes == 3 * (t + 1) * (k * k + k) * 8
+    assert stepper.factor_bytes == 3 * (t + 1) * k * k * 8
     for dt in (delta / 4, delta / 2, delta, delta):
         force = rng.normal(size=(3 * k + 1, nm)) * scales[:, None] * 1e-5
         previous = state.previous_spec.reshape(3 * k + 1, nm).copy()
@@ -424,14 +424,15 @@ def test_packed_modal_chunks_concurrent_local_scratch():
 
 @pytest.mark.parametrize("t,k", [(1, 1), (3, 4), (7, 3), (23, 3)])
 def test_packed_midpoint_does_not_contract_empty_triangular_tail(t, k, monkeypatch):
-    # A triangular system's final backward row is a direct diagonal solve.
-    # In particular K=1 has no contraction at all. Avoid relying on an
-    # einsum implementation to initialize an empty reduction to zero.
+    # Each mode chunk uses one nonempty batched einsum contraction for K>1
+    # and a direct scalar multiplication (zero einsum calls) for K=1.
     original = np.einsum
     calls = []
 
     def nonempty_only(subscripts, a, b, *args, **kwargs):
-        assert a.size and b.size, "midpoint attempted an empty triangular contraction"
+        assert a.size and b.size, "midpoint attempted an empty contraction"
+        assert a.ndim == 3 and a.shape[1:] == (k, k)
+        assert b.shape == (k, a.shape[0])
         calls.append((a.shape, b.shape))
         return original(subscripts, a, b, *args, **kwargs)
 
@@ -460,4 +461,6 @@ def test_packed_midpoint_does_not_contract_empty_triangular_tail(t, k, monkeypat
             rtol=2e-12,
             atol=2e-13,
         )
-    assert bool(calls) == (k > 1)
+    width = min(nm, max(2 * t + 1, min(512, 2 * 1024 * 1024 // (8 * k * 24))))
+    chunks_per_step = (nm + width - 1) // width
+    assert len(calls) == (4 * chunks_per_step if k > 1 else 0)

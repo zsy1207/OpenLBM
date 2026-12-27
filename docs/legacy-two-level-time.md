@@ -60,15 +60,16 @@ ordinary physical midpoint coupling only when the relevant matrices
 commute (e.g. uniform thermal damping). Do not take this historical
 choice as a universally preferable discretization.
 
-The Python implementation factors each degree block with partial
-pivoting, never a cached inverse. It stores each degree's LU and permutation
-once for each stage; a retained-factor memory gate covers the three plans.
-The triangular recurrence and fast split evaluate contiguous bounded groups
-of packed modes, gathering only one row of each degree's factor at a time.
-No factor is expanded to a dense per-mode matrix. Floating-point contraction
-order can differ from earlier per-degree Python implementations at roundoff;
-exact bitwise replay requires the same software revision and runtime.
-This remains an experimental Python primitive, not a native integrator.
+The Python implementation inverts each degree block via partial-pivoting LU
+during setup, rejecting singular or nonfinite blocks. It stores one `(T + 1, K, K)`
+float64 inverse array for each stage; a retained-factor memory gate covers the
+three plans. The midpoint solve and fast split evaluate contiguous bounded groups
+of packed modes with a single batched contraction per chunk (or direct scalar
+multiplication when `K = 1`), without persisting a dense per-mode factor array.
+Floating-point contraction order can differ from earlier per-degree Python
+implementations at roundoff; exact bitwise replay requires the same software
+revision and runtime. This remains an experimental Python primitive, not a
+native integrator.
 
 ## Bootstrap, physical pressure history and sample clock
 

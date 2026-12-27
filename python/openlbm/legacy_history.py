@@ -153,9 +153,10 @@ class LegacyTwoLevelTime:
     t=0 and the terminal sample. The caller retains states and supplies the
     continuous tendency at each current state. No configured native basic
     state or model default is modified; native scalar transforms may reuse
-    their own scratch. Three small degree-batched LU plans are cached with an explicit
-    retained-factor byte gate. This Python reference-style implementation
-    is not a claim of an optimized native historical integrator.
+    their own scratch. Three small degree-batched inverse plans (computed via
+    partial-pivoting LU) are cached with an explicit retained-factor byte gate.
+    This Python reference-style implementation is not a claim of an optimized
+    native historical integrator.
     """
 
     def __init__(
@@ -254,28 +255,28 @@ class LegacyTwoLevelTime:
             self.delta / 2.0,
             float(self.delta),
         )
-        # A matrix and its permutation per degree/stage; count actual
-        # float64/int64 elements. The temporary setup product is O(K²).
+        # One K-by-K float64 inverse per degree/stage; count actual elements.
+        # The temporary setup product is O(K²).
         if (
             isinstance(max_factor_bytes, (bool, np.bool_))
             or not isinstance(max_factor_bytes, Integral)
             or max_factor_bytes < 0
         ):
             raise ValueError("max_factor_bytes must be a nonnegative integer")
-        estimate = len(self._stages) * (self.truncation + 1) * (k * k + k) * 8
+        estimate = len(self._stages) * (self.truncation + 1) * k * k * 8
         if estimate > max_factor_bytes:
             raise ValueError(
                 f"historical midpoint factors require {estimate} bytes; cap is {max_factor_bytes}"
             )
         self._factor_bytes: int = estimate
         hm = self._h @ self._m
-        self._factors = {}
+        eye = np.eye(k, dtype=np.float64)
+        self._inverses: dict[float, np.ndarray] = {}
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             for dt in self._stages:
-                # Same retained LU/permutation bytes as the per-degree factors;
-                # place them contiguously for bounded packed-mode gathers.
-                factors = np.empty((self.truncation + 1, k, k))
-                permutations = np.empty((self.truncation + 1, k), dtype=np.int64)
+                # Invert each degree block via partial-pivoting LU during setup
+                # and store contiguously for batched packed-mode solves.
+                inverses = np.empty((self.truncation + 1, k, k), dtype=np.float64)
                 for j in range(self.truncation + 1):
                     b = 1 + 2 * dt * self._rd[:, j]
                     c = 1 + 2 * dt * self._rt[:, j]
@@ -283,9 +284,8 @@ class LegacyTwoLevelTime:
                         hm + np.outer(c * self._g, self._s)
                     )
                     factor = _ModeLU(a)
-                    factors[j] = factor._lu
-                    permutations[j] = factor._permutation
-                self._factors[dt] = (_readonly(factors), _readonly(permutations))
+                    inverses[j] = factor.solve(eye)
+                self._inverses[dt] = _readonly(inverses)
 
     @property
     def truncation(self) -> int:
@@ -309,7 +309,7 @@ class LegacyTwoLevelTime:
 
     @property
     def factor_bytes(self) -> int:
-        """Bytes in the retained dense per-degree LU and permutations."""
+        """Bytes in the retained dense per-degree inverse matrices."""
         return self._factor_bytes
 
     @classmethod
@@ -402,7 +402,7 @@ class LegacyTwoLevelTime:
         now = current.reshape(old.shape)
         physical = tendency.reshape(old.shape)
         out = np.empty_like(old)
-        factors, permutations = self._factors[dt]
+        invs = self._inverses[dt]
         # Bound temporary column matrices by a moderate packed-mode chunk, at
         # least one of the original degree-group widths. Contiguous slices
         # avoid packed-state copies. No K*K*nmodes factor expansion.
@@ -425,21 +425,14 @@ class LegacyTwoLevelTime:
             rhs = c * ((1 + dt * rd) * D + dt * fd) - dt * lap * (
                 self._h @ ((1 + dt * rt) * T + dt * ft) + c * self._g[:, None] * (pi + dt * fp)
             )
-            # Each real packed mode uses the factor for its degree. The
-            # triangular row recurrence is unchanged; gather just one row of
-            # coefficients for a column chunk at a time, not all K*K*modes.
-            # BLAS/einsum contraction order may differ at floating roundoff.
-            center = rhs[permutations[degree].T, np.arange(degree.size)]
-            for row in range(1, k):
-                center[row] -= np.einsum("mr,rm->m", factors[degree, row, :row], center[:row])
-            # The last triangular row has no upper terms (including K=1).
-            # Divide directly instead of invoking an empty einsum reduction.
-            center[k - 1] /= factors[degree, k - 1, k - 1]
-            for row in range(k - 2, -1, -1):
-                center[row] = (
-                    center[row]
-                    - np.einsum("mr,rm->m", factors[degree, row, row + 1 :], center[row + 1 :])
-                ) / factors[degree, row, row]
+            # Each real packed mode uses the precomputed inverse for its degree.
+            # Keep optimize=False (NumPy default) so small K x K batches stay in
+            # NumPy's single-threaded C loop. Contraction order may differ at
+            # floating roundoff.
+            if k == 1:
+                center = (invs[degree, 0, 0] * rhs[0])[None, :]
+            else:
+                center = np.einsum("mij,jm->im", invs[degree], rhs)
             out[:k, m] = (z + 2 * dt * fz) / (1 + 2 * dt * rv)
             out[k : 2 * k, m] = 2 * center - D
             out[2 * k : 3 * k, m] = (T + 2 * dt * (ft - self._m @ center)) / c
