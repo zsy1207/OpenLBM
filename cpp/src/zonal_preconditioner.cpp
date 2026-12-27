@@ -9,6 +9,7 @@
 #include "damping_floor.hpp"
 #include "flush_denormals.hpp"
 #include "openlbm/portability.hpp"
+#include "portable_baseline_guard.hpp"
 #include "split_complex_dense.hpp"
 #include "zonal_preconditioner_kernels.hpp"
 

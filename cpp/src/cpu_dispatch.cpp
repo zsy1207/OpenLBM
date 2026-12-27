@@ -1,4 +1,5 @@
 #include "cpu_dispatch.hpp"
+#include "portable_baseline_guard.hpp"
 
 #include <atomic>
 #include <cctype>

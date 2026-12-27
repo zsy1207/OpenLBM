@@ -909,3 +909,157 @@ def test_cmake_ninja_multi_config_release_linker_validation(tmp_path: Path):
     if readelf is not None:
         reconfigured_sections, _ = _read_exec_sections(readelf, release_lib)
         assert _AVX2_SECTION_NAME in reconfigured_sections
+
+
+def _load_windows_verifier_module():
+    script = _REPO_ROOT / ".github" / "scripts" / "verify_windows_wheel_runtime.py"
+    spec = importlib.util.spec_from_file_location("verify_windows_wheel_runtime_simd_test", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _require_windows_pe_disasm_deps() -> None:
+    missing: list[str] = []
+    for pkg in ("pefile", "capstone"):
+        if importlib.util.find_spec(pkg) is None:
+            missing.append(pkg)
+    if missing:
+        msg = (
+            "Windows PE ISA isolation audit proof unavailable: missing "
+            f"{', '.join(missing)} disassembler dependency"
+        )
+        if os.environ.get("CI") or os.environ.get("OPENLBM_REQUIRE_ISA_AUDIT") == "1":
+            pytest.fail(msg)
+        pytest.skip(msg)
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="Windows x86-64 PE disassembly ISA isolation check",
+)
+def test_windows_x86_64_disassembly_isa_isolation():
+    """Verify loaded Windows openlbm.dll isolates AVX2+FMA in .lbmavx2 with zero baseline leaks."""
+    _require_windows_pe_disasm_deps()
+
+    import openlbm
+
+    loaded_path = Path(openlbm.find_library())
+    assert loaded_path.is_file(), f"Missing loaded Windows library: {loaded_path}"
+
+    verifier = _load_windows_verifier_module()
+    summary = verifier.audit_pe_x86_64_isa_isolation(loaded_path.read_bytes())
+    assert summary["avx2_section"] == ".lbmavx2"
+    assert ".text" in summary["exec_sections"]
+    assert ".lbmavx2" in summary["exec_sections"]
+    assert summary["avx2_ymm_instructions"] > 0
+    assert summary["avx2_fma_instructions"] > 0
+    assert summary["non_avx2_leaks"] == 0
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="Windows x86-64 elevated-CXXFLAGS PE ISA isolation check",
+)
+def test_cmake_portable_windows_x86_64_elevated_cxxflags(tmp_path: Path):
+    """Portable Windows x86-64 builds under CXXFLAGS='/arch:AVX2' must emit zero baseline leaks."""
+    _require_windows_pe_disasm_deps()
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        if os.environ.get("CI") or os.environ.get("OPENLBM_REQUIRE_ISA_AUDIT") == "1":
+            pytest.fail("cmake is required for Windows elevated-CXXFLAGS ISA audit")
+        pytest.skip("cmake not available")
+
+    build_dir = tmp_path / "elevated-avx2-build"
+    env = os.environ.copy()
+    env["CXXFLAGS"] = "/arch:AVX2"
+    subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(_REPO_ROOT),
+            "-B",
+            str(build_dir),
+            "-DSKBUILD=OFF",
+            "-DBUILD_TESTING=OFF",
+            "-DOPENLBM_BUILD_STATIC=OFF",
+            "-DOPENLBM_NATIVE_ARCH=OFF",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded",
+        ],
+        env=env,
+        check=True,
+    )
+    subprocess.run(
+        [
+            cmake,
+            "--build",
+            str(build_dir),
+            "--config",
+            "Release",
+            "--target",
+            "openlbm",
+            "--parallel",
+        ],
+        env=env,
+        check=True,
+    )
+
+    candidates = [build_dir / "openlbm.dll", build_dir / "Release" / "openlbm.dll"]
+    built_dll = next((p for p in candidates if p.is_file()), None)
+    assert built_dll is not None, f"Missing built openlbm.dll under {build_dir}"
+
+    verifier = _load_windows_verifier_module()
+    summary = verifier.audit_pe_x86_64_isa_isolation(built_dll.read_bytes())
+    assert summary["avx2_section"] == ".lbmavx2"
+    assert summary["avx2_ymm_instructions"] > 0
+    assert summary["avx2_fma_instructions"] > 0
+    assert summary["non_avx2_leaks"] == 0
+
+
+@pytest.mark.skipif(
+    platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="x86-64 portable baseline compile-time guard check",
+)
+def test_portable_baseline_guard_rejects_avx2_compile(tmp_path: Path):
+    """Compiling a portable baseline TU with AVX2 enabled must fail at compile time."""
+    if sys.platform == "win32":
+        compiler = shutil.which("cl") or shutil.which("clang-cl")
+        if compiler is None:
+            pytest.skip("MSVC cl or clang-cl not available")
+        cmd = [
+            compiler,
+            "/c",
+            "/EHsc",
+            "/std:c++20",
+            "/arch:AVX2",
+            "/DOPENLBM_PORTABLE_BASELINE_TU=1",
+            f"/I{_REPO_ROOT / 'cpp' / 'include'}",
+            f"/I{_REPO_ROOT / 'cpp' / 'src'}",
+            str(_REPO_ROOT / "cpp" / "src" / "cpu_dispatch.cpp"),
+            f"/Fo{tmp_path / 'cpu_dispatch.obj'}",
+        ]
+    else:
+        compiler = shutil.which("g++") or shutil.which("clang++")
+        if compiler is None:
+            pytest.skip("C++ compiler not available")
+        cmd = [
+            compiler,
+            "-c",
+            "-std=c++20",
+            "-mavx2",
+            "-DOPENLBM_PORTABLE_BASELINE_TU=1",
+            f"-I{_REPO_ROOT / 'cpp' / 'include'}",
+            f"-I{_REPO_ROOT / 'cpp' / 'src'}",
+            str(_REPO_ROOT / "cpp" / "src" / "cpu_dispatch.cpp"),
+            "-o",
+            str(tmp_path / "cpu_dispatch.o"),
+        ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert proc.returncode != 0, "Expected portable baseline TU compiled with AVX2 to fail"
+    combined = proc.stdout + "\n" + proc.stderr
+    assert (
+        "Portable x86-64 baseline translation units must not be compiled with AVX or AVX2"
+        in combined
+    )

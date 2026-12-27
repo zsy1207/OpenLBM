@@ -1,5 +1,6 @@
 #include "openlbm/grid.hpp"
 #include "openlbm/state.hpp"
+#include "portable_baseline_guard.hpp"
 
 #include <algorithm>
 #include <bit>

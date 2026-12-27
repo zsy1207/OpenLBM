@@ -3,6 +3,7 @@
 #include "krylov_workspace.hpp"
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
+#include "portable_baseline_guard.hpp"
 #include "slab_basis.hpp"
 #include "solve_info_detail.hpp"
 #include "solver_kernels.hpp"

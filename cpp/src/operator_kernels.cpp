@@ -4,6 +4,7 @@
 
 #include "operator_kernels.hpp"
 #include "openlbm/portability.hpp"
+#include "portable_baseline_guard.hpp"
 #include "vertical_recurrence_detail.hpp"
 
 #include <algorithm>

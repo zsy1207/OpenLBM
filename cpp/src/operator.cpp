@@ -2,6 +2,7 @@
 #include "krylov_workspace.hpp"
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
+#include "portable_baseline_guard.hpp"
 
 #include "damping_floor.hpp"
 #include "flush_denormals.hpp"

@@ -132,14 +132,50 @@ if(_openlbm_enable_avx2_dispatch)
         cpp/src/solver_kernels_avx2.cpp
     )
     list(APPEND _openlbm_sources ${_openlbm_avx2_sources})
+    set_property(SOURCE ${_openlbm_baseline_sources} APPEND PROPERTY
+        COMPILE_DEFINITIONS OPENLBM_PORTABLE_BASELINE_TU=1
+    )
+    if(MSVC)
+        # On portable MSVC/clang-cl x86-64 builds (OPENLBM_NATIVE_ARCH=OFF),
+        # strip inherited /arch:* flags from CMAKE_CXX_FLAGS* so baseline
+        # translation units remain on baseline SSE2 while *_avx2.cpp explicitly
+        # enables /arch:AVX2.
+        foreach(_openlbm_flags_var
+            CMAKE_CXX_FLAGS
+            CMAKE_CXX_FLAGS_DEBUG
+            CMAKE_CXX_FLAGS_RELEASE
+            CMAKE_CXX_FLAGS_RELWITHDEBINFO
+            CMAKE_CXX_FLAGS_MINSIZEREL
+        )
+            if(DEFINED ${_openlbm_flags_var} AND NOT "${${_openlbm_flags_var}}" STREQUAL "")
+                string(REGEX REPLACE
+                    "(^|[ \t]+)[/-][Aa][Rr][Cc][Hh]:[^ \t]+"
+                    "\\1"
+                    _openlbm_sanitized_flags
+                    "${${_openlbm_flags_var}}"
+                )
+                string(STRIP "${_openlbm_sanitized_flags}" _openlbm_sanitized_flags)
+                if(NOT "${_openlbm_sanitized_flags}" STREQUAL "${${_openlbm_flags_var}}")
+                    message(STATUS
+                        "Stripped inherited /arch:* flag from ${_openlbm_flags_var} for portable x86-64 build "
+                        "(use -DOPENLBM_NATIVE_ARCH=ON to pass custom /arch:* flags)."
+                    )
+                    set(${_openlbm_flags_var} "${_openlbm_sanitized_flags}")
+                endif()
+            endif()
+        endforeach()
+    endif()
     if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         set_source_files_properties(${_openlbm_baseline_sources} PROPERTIES
-            COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma"
+            COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma;/clang:-fno-lto"
         )
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2;/clang:-fno-lto"
         )
     elseif(MSVC)
+        set_source_files_properties(${_openlbm_baseline_sources} PROPERTIES
+            COMPILE_OPTIONS "/GL-"
+        )
         set_source_files_properties(${_openlbm_avx2_sources} PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2;/GL-"
         )

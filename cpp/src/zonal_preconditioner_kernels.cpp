@@ -10,6 +10,7 @@
 
 #include "damping_floor.hpp"
 #include "openlbm/portability.hpp"
+#include "portable_baseline_guard.hpp"
 #include "split_complex_dense.hpp"
 
 namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE {

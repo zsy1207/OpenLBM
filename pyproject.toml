@@ -83,6 +83,8 @@ warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
 module = [
+    "capstone",
+    "capstone.*",
     "eccodes",
     "eccodes.*",
     "netCDF4",
@@ -114,5 +116,5 @@ repair-wheel-command = 'python .github/scripts/repair_manylinux_wheel.py --wheel
 [tool.cibuildwheel.windows]
 # Use the selected stable toolset: static CRT, C ABI-only DLL, original OpenMP redistributable.
 # A raw ctypes DLL requires delvewheel --analyze-existing, but never mangle Microsoft DLL bytes.
-before-build = "pip install --only-binary=:all: delvewheel==1.13.4 pefile==2024.8.26"
+before-build = "pip install --only-binary=:all: delvewheel==1.13.4 pefile==2024.8.26 capstone==5.0.9"
 repair-wheel-command = 'python .github/scripts/repair_windows_wheel.py --wheel "{wheel}" --dest-dir "{dest_dir}"'

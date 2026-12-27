@@ -6,6 +6,7 @@
 #include "openlbm/solver.hpp"
 #include "openlbm/spectral.hpp"
 #include "openlbm/state.hpp"
+#include "portable_baseline_guard.hpp"
 #include "solve_info_detail.hpp"
 
 #include <algorithm>

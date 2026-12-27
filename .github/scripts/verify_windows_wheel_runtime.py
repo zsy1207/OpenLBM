@@ -22,9 +22,18 @@ import zipfile
 from pathlib import Path
 
 NATIVE = "openlbm/openlbm.dll"
+AVX2_SECTION_NAME = ".lbmavx2"
 RUNTIMES = frozenset({"vcomp140.dll"})
 RUNTIME_MODE = "static-crt-c-abi-only"
 RUNTIME_MEMBERS = {name: f"openlbm.libs/{name}" for name in RUNTIMES}
+_YMM_RE = re.compile(r"\bymm\d+\b")
+_ZMM_RE = re.compile(r"\bzmm\d+\b")
+_FMA_RE = re.compile(r"^vf(?:n)?m(?:add|sub)\d*(?:pd|ps|sd|ss)$")
+_F16C_MNEMONICS = frozenset({"vcvtph2ps", "vcvtps2ph"})
+_BMI1_MNEMONICS = frozenset({"andn", "bextr", "blsi", "blsmsk", "blsr", "tzcnt"})
+_BMI2_MNEMONICS = frozenset({"bzhi", "mulx", "pdep", "pext", "rorx", "sarx", "shlx", "shrx"})
+_NON_SIMD_V_MNEMONICS = frozenset({"verr", "verw"})
+_VEX_EVEX_PREFIX_BYTES = frozenset({0xC4, 0xC5, 0x62})
 
 
 def require(condition, message):
@@ -118,6 +127,185 @@ def actual_c_exports(data):
         "Windows wheel must export exactly the public C ABI (no C++ exports)",
     )
     return sorted(names)
+
+
+def _decode_pe_section_name(raw_name: bytes) -> str:
+    return raw_name.rstrip(b"\x00").decode("ascii", errors="replace")
+
+
+def _classify_disallowed_x86_64_insn(
+    mnemonic: str, op_str: str, first_byte: int
+) -> tuple[bool, bool, tuple[str, ...]]:
+    """Return (has_ymm, has_fma, disallowed_reasons) for one x86-64 instruction."""
+    mnem = mnemonic.lower()
+    ops = op_str.lower()
+    reasons: list[str] = []
+
+    has_ymm = bool(_YMM_RE.search(ops))
+    has_zmm = bool(_ZMM_RE.search(ops))
+    has_fma = bool(_FMA_RE.match(mnem))
+    has_f16c = mnem in _F16C_MNEMONICS
+    has_movbe = mnem == "movbe"
+    has_bmi1 = mnem in _BMI1_MNEMONICS
+    has_bmi2 = mnem in _BMI2_MNEMONICS
+    has_lzcnt = mnem == "lzcnt"
+    has_vex = first_byte in _VEX_EVEX_PREFIX_BYTES or (
+        mnem.startswith("v") and mnem not in _NON_SIMD_V_MNEMONICS
+    )
+
+    if has_vex:
+        reasons.append("VEX")
+    if has_ymm or has_zmm:
+        reasons.append("YMM" if has_ymm else "ZMM")
+    if has_fma:
+        reasons.append("FMA")
+    if has_f16c:
+        reasons.append("F16C")
+    if has_movbe:
+        reasons.append("MOVBE")
+    if has_bmi1:
+        reasons.append("BMI1")
+    if has_bmi2:
+        reasons.append("BMI2")
+    if has_lzcnt:
+        reasons.append("LZCNT")
+
+    return has_ymm, has_fma, tuple(reasons)
+
+
+def audit_pe_x86_64_isa_isolation(data: bytes) -> dict[str, object]:
+    """Fail-closed full-section PE disassembly ISA audit for shipped x86-64 openlbm.dll."""
+    import capstone
+    import pefile
+
+    try:
+        image = pefile.PE(data=data)
+    except pefile.PEFormatError as exc:
+        raise RuntimeError("invalid PE member in Windows wheel") from exc
+    require(
+        image.FILE_HEADER.Machine == 0x8664 and image.OPTIONAL_HEADER.Magic == 0x20B,
+        "expected AMD64 PE32+ binary for ISA isolation audit",
+    )
+
+    image_base = int(image.OPTIONAL_HEADER.ImageBase)
+    exec_sections: dict[str, tuple[int, int, bytes]] = {}
+    for section in image.sections:
+        if not (section.Characteristics & 0x20000000):
+            continue
+        sec_name = _decode_pe_section_name(section.Name)
+        require(
+            sec_name not in exec_sections,
+            f"duplicate executable PE section in Windows DLL: {sec_name}",
+        )
+        virt_size = int(section.Misc_VirtualSize)
+        raw_size = int(section.SizeOfRawData)
+        span = min(virt_size, raw_size) if virt_size > 0 else raw_size
+        code = bytes(section.get_data()[:span])
+        require(
+            len(code) == span,
+            f"truncated executable PE section {sec_name}: expected {span} bytes, got {len(code)}",
+        )
+        exec_sections[sec_name] = (int(section.VirtualAddress), span, code)
+
+    require(".text" in exec_sections, "missing .text executable PE section")
+    require(
+        AVX2_SECTION_NAME in exec_sections,
+        f"x86_64 PE ISA isolation proof unavailable: missing dedicated {AVX2_SECTION_NAME} section",
+    )
+    avx2_rva, avx2_span, _ = exec_sections[AVX2_SECTION_NAME]
+    require(avx2_span > 0, f"empty {AVX2_SECTION_NAME} executable PE section")
+
+    directory = getattr(image, "DIRECTORY_ENTRY_EXPORT", None)
+    if directory is None or not directory.symbols:
+        raise RuntimeError("missing public C ABI exports for PE ISA isolation audit")
+    exports_in_avx2: list[str] = []
+    for item in directory.symbols:
+        sec = image.get_section_by_rva(item.address)
+        sec_name = _decode_pe_section_name(sec.Name) if sec is not None else ""
+        if sec_name == AVX2_SECTION_NAME or (avx2_rva <= item.address < avx2_rva + avx2_span):
+            label = (
+                item.name.decode("ascii", errors="replace")
+                if item.name is not None
+                else f"#{item.ordinal}"
+            )
+            exports_in_avx2.append(label)
+    require(
+        not exports_in_avx2,
+        f"public C ABI exports placed inside {AVX2_SECTION_NAME}: {exports_in_avx2[:5]}",
+    )
+
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = False
+    md.skipdata = True
+
+    section_counts: dict[str, tuple[int, int, int, int]] = {}
+    leak_samples: dict[str, list[dict[str, object]]] = {}
+    for sec_name in sorted(exec_sections):
+        sec_rva, span, code = exec_sections[sec_name]
+        base_addr = image_base + sec_rva
+        total = ymm = fma = disallowed = 0
+        decoded_bytes = 0
+        for addr, size, mnemonic, op_str in md.disasm_lite(code, base_addr):
+            decoded_bytes += size
+            if mnemonic == ".byte":
+                continue
+            total += 1
+            offset = addr - base_addr
+            first_byte = code[offset] if 0 <= offset < span else -1
+            has_ymm, has_fma, reasons = _classify_disallowed_x86_64_insn(
+                mnemonic, op_str, first_byte
+            )
+            if has_ymm:
+                ymm += 1
+            if has_fma:
+                fma += 1
+            if reasons:
+                disallowed += 1
+                if sec_name != AVX2_SECTION_NAME:
+                    samples = leak_samples.setdefault(sec_name, [])
+                    if len(samples) < 5:
+                        samples.append(
+                            {
+                                "address": f"0x{addr:x}",
+                                "instruction": f"{mnemonic} {op_str}".strip(),
+                                "categories": list(reasons),
+                            }
+                        )
+        require(
+            decoded_bytes == span,
+            f"incomplete PE disassembly of {sec_name}: decoded {decoded_bytes} of {span} bytes",
+        )
+        section_counts[sec_name] = (total, ymm, fma, disallowed)
+
+    leaks = {
+        sec: {"counts": counts, "samples": leak_samples.get(sec, [])}
+        for sec, counts in section_counts.items()
+        if sec != AVX2_SECTION_NAME and counts[3] > 0
+    }
+    require(
+        not leaks,
+        f"disallowed VEX/YMM/FMA/F16C/MOVBE/BMI1/BMI2/LZCNT instructions leaked outside "
+        f"{AVX2_SECTION_NAME}: {leaks}",
+    )
+
+    require(section_counts[".text"][0] > 0, "expected executable instructions in .text section")
+    avx2_total, avx2_ymm, avx2_fma, _ = section_counts[AVX2_SECTION_NAME]
+    require(
+        avx2_total > 0 and avx2_ymm > 0 and avx2_fma > 0,
+        f"expected YMM+FMA instructions in {AVX2_SECTION_NAME}, "
+        f"got {section_counts[AVX2_SECTION_NAME]}",
+    )
+
+    summary: dict[str, object] = {
+        "avx2_section": AVX2_SECTION_NAME,
+        "exec_sections": sorted(exec_sections),
+        "avx2_instructions": avx2_total,
+        "avx2_ymm_instructions": avx2_ymm,
+        "avx2_fma_instructions": avx2_fma,
+        "non_avx2_leaks": 0,
+    }
+    print(f"Verified Windows PE x86_64 ISA isolation: {summary}")
+    return summary
 
 
 def parse_pe_evidence(data: bytes, *, native: bool, expected_name: str | None = None):
@@ -298,6 +486,22 @@ def validate_archive(wheel: Path, proof_path: Path):
         "OpenMP DLL unexpectedly imports dynamic CRT/OpenMP",
     )
     require(proof.get("exports") == expected_c_exports(), "invalid public C ABI export proof")
+    isa_proof = proof.get("isa_isolation")
+    require(
+        isinstance(isa_proof, dict)
+        and isa_proof.get("avx2_section") == AVX2_SECTION_NAME
+        and isinstance(isa_proof.get("exec_sections"), list)
+        and ".text" in isa_proof["exec_sections"]
+        and AVX2_SECTION_NAME in isa_proof["exec_sections"]
+        and type(isa_proof.get("avx2_instructions")) is int
+        and isa_proof["avx2_instructions"] > 0
+        and type(isa_proof.get("avx2_ymm_instructions")) is int
+        and isa_proof["avx2_ymm_instructions"] > 0
+        and type(isa_proof.get("avx2_fma_instructions")) is int
+        and isa_proof["avx2_fma_instructions"] > 0
+        and isa_proof.get("non_avx2_leaks") == 0,
+        "invalid Windows PE ISA isolation proof",
+    )
     with zipfile.ZipFile(wheel) as z:
         verify_record(z)
         notices = [
@@ -316,6 +520,10 @@ def validate_archive(wheel: Path, proof_path: Path):
         require(
             actual_c_exports(native_data) == proof["exports"],
             "actual public C ABI export proof mismatch",
+        )
+        require(
+            audit_pe_x86_64_isa_isolation(native_data) == isa_proof,
+            "actual Windows PE ISA isolation audit does not match proof",
         )
         actual_iat, linker = parse_pe_evidence(native_data, native=True)
         require(

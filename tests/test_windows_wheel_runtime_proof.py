@@ -81,6 +81,14 @@ def _make_case(tmp_path: Path, *, mangled: bool = False, minor: int = 44, patch:
         "schema_version": 2,
         "runtime_mode": "static-crt-c-abi-only",
         "exports": _load().expected_c_exports(),
+        "isa_isolation": {
+            "avx2_section": ".lbmavx2",
+            "exec_sections": [".lbmavx2", ".text"],
+            "avx2_instructions": 42,
+            "avx2_ymm_instructions": 12,
+            "avx2_fma_instructions": 6,
+            "non_avx2_leaks": 0,
+        },
         "raw_linker": [14, minor],
         "toolset": f"14.{minor}.{patch}",
         "compilers": {
@@ -124,6 +132,9 @@ def _fixture_pe_verifier(monkeypatch, spec):
 
     monkeypatch.setattr(module, "parse_pe_evidence", parse)
     monkeypatch.setattr(module, "actual_c_exports", lambda _: immutable["exports"])
+    monkeypatch.setattr(
+        module, "audit_pe_x86_64_isa_isolation", lambda _: copy.deepcopy(immutable["isa_isolation"])
+    )
     return module
 
 
@@ -199,6 +210,9 @@ def test_cross_family_mismatches_fail_closed(
         ("out-of-range-slot", "invalid IAT slot"),
         ("duplicated-slot", "duplicate IAT slot"),
         ("replaced-in-bounds-slot", "actual native PE IAT/linker does not match proof"),
+        ("missing-isa-isolation", "invalid Windows PE ISA isolation proof"),
+        ("nonzero-isa-leaks", "invalid Windows PE ISA isolation proof"),
+        ("mismatched-isa-counts", "actual Windows PE ISA isolation audit does not match proof"),
     ],
 )
 def test_proof_fails_closed(tmp_path: Path, monkeypatch, problem: str, expected: str):
@@ -233,6 +247,12 @@ def test_proof_fails_closed(tmp_path: Path, monkeypatch, problem: str, expected:
         spec["iat"][NATIVE]["imports"]["vcomp140.dll"] = [8, 8]
     elif problem == "replaced-in-bounds-slot":
         spec["iat"][NATIVE]["imports"]["vcomp140.dll"] = [64]
+    elif problem == "missing-isa-isolation":
+        del spec["isa_isolation"]
+    elif problem == "nonzero-isa-leaks":
+        spec["isa_isolation"]["non_avx2_leaks"] = 1
+    elif problem == "mismatched-isa-counts":
+        spec["isa_isolation"]["avx2_ymm_instructions"] = 999
     proof.write_text(json.dumps(spec), encoding="utf-8")
     with pytest.raises(RuntimeError, match=expected):
         module.validate_archive(wheel, proof)
@@ -595,7 +615,14 @@ def test_repair_windows_wheel_reuses_shared_verifier_helpers(monkeypatch):
     repair_module = _load_repair(monkeypatch, lambda **_: None)
     verify_module = sys.modules["verify_windows_wheel_runtime"]
 
-    for name in ("NATIVE", "RUNTIMES", "require", "sha", "verify_record"):
+    for name in (
+        "NATIVE",
+        "RUNTIMES",
+        "audit_pe_x86_64_isa_isolation",
+        "require",
+        "sha",
+        "verify_record",
+    ):
         assert getattr(repair_module, name) is getattr(verify_module, name)
 
     assert not hasattr(repair_module, "ALLOWED")
@@ -634,3 +661,171 @@ def test_repair_windows_wheel_rejects_malformed_record_rows(
 
     with pytest.raises(RuntimeError, match=expected):
         repair_module.repair(wheel, tmp_path / "repaired")
+
+
+_BASELINE_SSE2_CODE = (
+    b"\x66\x0f\x58\xc1"  # addpd xmm0, xmm1
+    b"\x66\x0f\x59\xc2"  # mulpd xmm0, xmm2
+    b"\xc3"  # ret
+)
+_AVX2_YMM_FMA_CODE = (
+    b"\xc5\xf5\x58\xc1"  # vaddpd ymm0, ymm1, ymm1
+    b"\xc4\xe2\xf5\xb8\xc1"  # vfmadd231pd ymm0, ymm1, ymm1
+    b"\xc5\xf8\x77"  # vzeroupper
+    b"\xc3"  # ret
+)
+
+
+def _mock_pe_for_isa_audit(
+    monkeypatch,
+    *,
+    sections: list[tuple[bytes, int, bytes, int]],
+    export_rva: int = 0x1000,
+):
+    import sys
+    from types import SimpleNamespace as Obj
+
+    pe_sections = []
+    for raw_name, rva, code, characteristics in sections:
+        pe_sections.append(
+            Obj(
+                Name=raw_name.ljust(8, b"\x00"),
+                VirtualAddress=rva,
+                Misc_VirtualSize=len(code),
+                SizeOfRawData=len(code),
+                Characteristics=characteristics,
+                get_data=lambda data=code: data,
+            )
+        )
+
+    def get_section_by_rva(rva: int):
+        for sec in pe_sections:
+            span = max(sec.Misc_VirtualSize, sec.SizeOfRawData)
+            if sec.VirtualAddress <= rva < sec.VirtualAddress + span:
+                return sec
+        return None
+
+    exports = [
+        Obj(name=name.encode(), ordinal=i + 1, forwarder=None, address=export_rva)
+        for i, name in enumerate(sorted(EXPECTED_C_EXPORTS))
+    ]
+    image = Obj(
+        FILE_HEADER=Obj(Machine=0x8664),
+        OPTIONAL_HEADER=Obj(Magic=0x20B, ImageBase=0x180000000),
+        sections=pe_sections,
+        DIRECTORY_ENTRY_EXPORT=Obj(symbols=exports),
+        get_section_by_rva=get_section_by_rva,
+    )
+    monkeypatch.setitem(sys.modules, "pefile", Obj(PE=lambda **_: image, PEFormatError=ValueError))
+    return image
+
+
+def test_audit_pe_x86_64_isa_isolation_passes_clean_pe(monkeypatch):
+    pytest.importorskip("capstone")
+    module = _load()
+    _mock_pe_for_isa_audit(
+        monkeypatch,
+        sections=[
+            (b".text", 0x1000, _BASELINE_SSE2_CODE, 0x60000020),
+            (b".rdata", 0x2000, b"\x00" * 16, 0x40000040),
+            (b".lbmavx2", 0x3000, _AVX2_YMM_FMA_CODE, 0x60000020),
+        ],
+    )
+    summary = module.audit_pe_x86_64_isa_isolation(b"synthetic-pe")
+    assert summary == {
+        "avx2_section": ".lbmavx2",
+        "exec_sections": [".lbmavx2", ".text"],
+        "avx2_instructions": 4,
+        "avx2_ymm_instructions": 2,
+        "avx2_fma_instructions": 1,
+        "non_avx2_leaks": 0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("label", "leak_bytes"),
+    [
+        ("vex-xmm", b"\xc5\xf3\x58\xc1"),  # vaddsd xmm0, xmm1, xmm1
+        ("ymm", b"\xc5\xf5\x58\xc1"),  # vaddpd ymm0, ymm1, ymm1
+        ("fma", b"\xc4\xe2\xf5\xb8\xc1"),  # vfmadd231pd ymm0, ymm1, ymm1
+        ("f16c", b"\xc4\xe2\x79\x13\xc1"),  # vcvtph2ps xmm0, xmm1
+        ("movbe", b"\x0f\x38\xf0\x00"),  # movbe eax, dword ptr [rax]
+        ("bmi1-andn", b"\xc4\xe2\x70\xf2\xc2"),  # andn eax, ecx, edx
+        ("bmi1-tzcnt", b"\xf3\x0f\xbc\xc1"),  # tzcnt eax, ecx
+        ("bmi2-shlx", b"\xc4\xe2\x71\xf7\xc2"),  # shlx eax, edx, ecx
+        ("lzcnt", b"\xf3\x0f\xbd\xc1"),  # lzcnt eax, ecx
+    ],
+)
+def test_audit_pe_x86_64_isa_isolation_rejects_leaked_instructions(
+    monkeypatch, label: str, leak_bytes: bytes
+):
+    pytest.importorskip("capstone")
+    module = _load()
+    _mock_pe_for_isa_audit(
+        monkeypatch,
+        sections=[
+            (b".text", 0x1000, _BASELINE_SSE2_CODE + leak_bytes, 0x60000020),
+            (b".lbmavx2", 0x3000, _AVX2_YMM_FMA_CODE, 0x60000020),
+        ],
+    )
+    with pytest.raises(RuntimeError, match=r"leaked outside \.lbmavx2"):
+        module.audit_pe_x86_64_isa_isolation(b"synthetic-pe")
+
+
+def test_audit_pe_x86_64_isa_isolation_rejects_structural_violations(monkeypatch):
+    pytest.importorskip("capstone")
+    module = _load()
+
+    # 1. Missing .lbmavx2 section
+    _mock_pe_for_isa_audit(
+        monkeypatch,
+        sections=[(b".text", 0x1000, _BASELINE_SSE2_CODE, 0x60000020)],
+    )
+    with pytest.raises(RuntimeError, match=r"missing dedicated \.lbmavx2"):
+        module.audit_pe_x86_64_isa_isolation(b"synthetic-pe")
+
+    # 2. Empty .lbmavx2 section
+    _mock_pe_for_isa_audit(
+        monkeypatch,
+        sections=[
+            (b".text", 0x1000, _BASELINE_SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x3000, b"", 0x60000020),
+        ],
+    )
+    with pytest.raises(RuntimeError, match=r"empty \.lbmavx2"):
+        module.audit_pe_x86_64_isa_isolation(b"synthetic-pe")
+
+    # 3. .lbmavx2 missing FMA instructions
+    _mock_pe_for_isa_audit(
+        monkeypatch,
+        sections=[
+            (b".text", 0x1000, _BASELINE_SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x3000, b"\xc5\xf5\x58\xc1\xc3", 0x60000020),  # vaddpd ymm + ret
+        ],
+    )
+    with pytest.raises(RuntimeError, match=r"expected YMM\+FMA instructions in \.lbmavx2"):
+        module.audit_pe_x86_64_isa_isolation(b"synthetic-pe")
+
+    # 4. Public C ABI export placed inside .lbmavx2
+    _mock_pe_for_isa_audit(
+        monkeypatch,
+        sections=[
+            (b".text", 0x1000, _BASELINE_SSE2_CODE, 0x60000020),
+            (b".lbmavx2", 0x3000, _AVX2_YMM_FMA_CODE, 0x60000020),
+        ],
+        export_rva=0x3000,
+    )
+    with pytest.raises(RuntimeError, match=r"public C ABI exports placed inside \.lbmavx2"):
+        module.audit_pe_x86_64_isa_isolation(b"synthetic-pe")
+
+    # 5. Leak in an additional executable section outside .lbmavx2
+    _mock_pe_for_isa_audit(
+        monkeypatch,
+        sections=[
+            (b".text", 0x1000, _BASELINE_SSE2_CODE, 0x60000020),
+            (b".extra", 0x2000, b"\xf3\x0f\xbd\xc1\xc3", 0x60000020),  # lzcnt eax, ecx; ret
+            (b".lbmavx2", 0x3000, _AVX2_YMM_FMA_CODE, 0x60000020),
+        ],
+    )
+    with pytest.raises(RuntimeError, match=r"leaked outside \.lbmavx2.*\.extra"):
+        module.audit_pe_x86_64_isa_isolation(b"synthetic-pe")

@@ -22,7 +22,9 @@ def test_all_workflows_yaml_and_release_gate():
         )  # preserve the YAML 1.2 'on' key
         assert "on" in docs[path.name] and docs[path.name]["jobs"]
     assert {"ci.yml", "lint.yml", "release.yml"} <= docs.keys()
-    proof_install = "python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26"
+    proof_install = (
+        "python -m pip install --no-deps --only-binary=:all: pefile==2024.8.26 capstone==5.0.9"
+    )
     for doc in (docs["ci.yml"], docs["release.yml"]):
         steps = [step for job in doc["jobs"].values() for step in job.get("steps", [])]
         validators = [
@@ -571,7 +573,7 @@ def test_cpp_tests_compiler_matrix_ci_contract():
     assert clang_cl_block is not None
     block_text = clang_cl_block.group(1)
     assert (
-        'COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma"'
+        'COMPILE_OPTIONS "/clang:-mno-sse3;/clang:-mno-avx;/clang:-mno-avx2;/clang:-mno-fma;/clang:-fno-lto"'
         in block_text
     )
     assert 'COMPILE_OPTIONS "/arch:AVX2;/clang:-fno-lto"' in block_text

@@ -4,6 +4,7 @@
 
 #include "spectral_kernels.hpp"
 #include "openlbm/portability.hpp"
+#include "portable_baseline_guard.hpp"
 
 #include <algorithm>
 #include <cmath>

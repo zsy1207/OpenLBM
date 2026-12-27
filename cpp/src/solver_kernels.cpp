@@ -5,6 +5,7 @@
 #include "solver_kernels.hpp"
 #include "omp_bounds.hpp"
 #include "openlbm/portability.hpp"
+#include "portable_baseline_guard.hpp"
 
 #include <algorithm>
 #include <cmath>
