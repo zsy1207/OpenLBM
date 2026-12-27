@@ -186,10 +186,11 @@ void test_fp16_roundtrip_and_scaling() {
         check(qre[i] == 0u && qim[i] == 0u, "zero column bits", i, qre[i]);
     }
 
-    // Subnormal FP32 entries (e.g. 1e-40f)
+    // Subnormal FP32 entries (2^-133 ~= 9.18e-41, strictly below FLT_MIN)
+    const float sub_unit = std::ldexp(1.0f, -133);
     for (int i = 0; i < len; ++i) {
-        re[i] = (i % 2 == 0 ? 1.0f : -1.0f) * 1e-40f * static_cast<float>(i + 1);
-        im[i] = 5e-41f * static_cast<float>(i);
+        re[i] = (i % 2 == 0 ? 1.0f : -1.0f) * sub_unit * static_cast<float>(i + 1);
+        im[i] = 0.5f * sub_unit * static_cast<float>(i);
     }
     const float sub_scale =
         split_pack_fp16_column(len, re.data(), im.data(), qre.data(), qim.data());

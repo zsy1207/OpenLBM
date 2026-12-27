@@ -8,7 +8,10 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(OPENLBM_WHEEL_C_ABI_ONLY)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -57,7 +60,7 @@ inline std::size_t schur_matrix_bytes(int dim, bool use_fp16) noexcept {
 
 bool ZonalPreconditioner::use_fp16_schur_precision() noexcept {
     const char* env_val = nullptr;
-#if defined(OPENLBM_WHEEL_C_ABI_ONLY)
+#if defined(_WIN32)
     constexpr DWORD env_capacity = 64;
     wchar_t wide_buf[env_capacity] = {};
     char env_buf[env_capacity] = {};
@@ -76,13 +79,6 @@ bool ZonalPreconditioner::use_fp16_schur_precision() noexcept {
         if (ascii) {
             env_val = env_buf;
         }
-    }
-#elif defined(_MSC_VER)
-    char env_buf[64] = {};
-    std::size_t env_len = 0;
-    if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OPENLBM_SCHUR_PRECISION") == 0 &&
-        env_len > 1) {
-        env_val = env_buf;
     }
 #else
     env_val = std::getenv("OPENLBM_SCHUR_PRECISION");

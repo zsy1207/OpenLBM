@@ -108,21 +108,25 @@ struct ZonalApplyKernelContext {
 
 } // namespace openlbm::detail
 
-OPENLBM_DETAIL_DECLARE_DUAL_ISA_KERNEL(void, zonal_preconditioner_build_wavenumber,
-                                       (int m, const detail::ZonalBuildKernelContext& ctx,
-                                        const detail::ZonalBuildScratchView& sc), );
-OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(void, zonal_preconditioner_build_wavenumber_f16c,
-                                   (int m, const detail::ZonalBuildKernelContext& ctx,
-                                    const detail::ZonalBuildScratchView& sc), );
+namespace openlbm::kernels::baseline {
+void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernelContext& ctx,
+                                           const detail::ZonalBuildScratchView& sc);
+void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ctx, const double* r,
+                                double* z, float* scratch) noexcept;
+} // namespace openlbm::kernels::baseline
 
-OPENLBM_DETAIL_DECLARE_DUAL_ISA_KERNEL(void, zonal_preconditioner_apply,
-                                       (int m, const detail::ZonalApplyKernelContext& ctx,
-                                        const double* r, double* z, float* scratch),
-                                       noexcept);
-OPENLBM_DETAIL_DECLARE_AVX2_KERNEL(void, zonal_preconditioner_apply_f16c,
-                                   (int m, const detail::ZonalApplyKernelContext& ctx,
-                                    const double* r, double* z, float* scratch),
-                                   noexcept);
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+namespace openlbm::kernels::avx2 {
+void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernelContext& ctx,
+                                           const detail::ZonalBuildScratchView& sc);
+void zonal_preconditioner_build_wavenumber_f16c(int m, const detail::ZonalBuildKernelContext& ctx,
+                                                const detail::ZonalBuildScratchView& sc);
+void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ctx, const double* r,
+                                double* z, float* scratch) noexcept;
+void zonal_preconditioner_apply_f16c(int m, const detail::ZonalApplyKernelContext& ctx,
+                                     const double* r, double* z, float* scratch) noexcept;
+} // namespace openlbm::kernels::avx2
+#endif
 
 namespace openlbm::detail {
 
