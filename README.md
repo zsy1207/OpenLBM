@@ -5,7 +5,7 @@
 OpenLBM applies its linear operator without assembling a dense matrix. It provides steady-state GMRES/BiCGSTAB solvers, transient semi-implicit/RK4 integration, a C ABI, and a Python command-line interface. The scientific model is a **dry linear baroclinic model**, not a nonlinear general circulation model or an operational forecasting system.
 
 - **Matrix-free steady solves** with spectral preconditioning for resting, zonal, and zonally asymmetric basic states.
-- **C++20 + OpenMP dynamical core** with a Python `DryLBM` API and `openlbm` CLI (`info`, `prepare`, `solve`, `integrate`, `convert`).
+- **C++20 + OpenMP dynamical core** with a Python `DryLBM` API and `openlbm` CLI (`info`, `solve`, `integrate`, `convert`, plus `prepare` on `main`).
 - **NetCDF4, xarray, and GRIB2 I/O** via `netCDF4`, `xarray`, and the official `eccodes` Python package.
 
 ## Installation
@@ -31,7 +31,7 @@ python3 -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2
 python -m pip install https://github.com/zsy1207/OpenLBM/releases/download/v0.2.0/openlbm-0.2.0-py3-none-win_amd64.whl
 ```
 
-> **Released `0.2.0` vs. `main`**: `pip install openlbm` installs `0.2.0`. Post-`0.2.0` features on `main` (`VerticalScheme.ARAKAWA_SUAREZ`, `hdiff_momentum_mode="historical_shifted"`, `transient_only`, NetCDF4/xarray persistence of damping/hyper-diffusion settings and custom six-constant `physical_constants`, in-package reanalysis preparation via `openlbm.reanalysis` / `prepare_basic_state` and opt-in `convert_units=True` / `convert_fields_to_si`, xarray CF trajectory export and restarts via `to_xarray(..., time_origin=..., calendar=...)` / `read_forcing_xarray` / `read_state_xarray` / `integrate(..., initial_state=ds)`, harmonized legacy keywords `dt`/`ps`/`x_spec`/`f_spec`, and newer CLI flags) require a `main` source install.
+> **Released `0.2.0` vs. `main`**: `pip install openlbm` installs `0.2.0`. Post-`0.2.0` features on `main` (`VerticalScheme.ARAKAWA_SUAREZ`, `hdiff_momentum_mode="historical_shifted"`, `transient_only`, NetCDF4/xarray persistence of damping/hyper-diffusion settings and custom six-constant `physical_constants`, in-package reanalysis preparation via `openlbm.reanalysis` / `prepare_basic_state` and opt-in `convert_units=True` / `convert_fields_to_si`, xarray CF trajectory export and restarts via `to_xarray(..., time_origin=..., calendar=...)` / `read_forcing_xarray` / `read_state_xarray` / `integrate(..., initial_state=ds)`, harmonized legacy keywords `dt`/`ps`/`x_spec`/`f_spec`, and newer CLI commands/flags including `openlbm prepare`, file-aware `openlbm info <file>`, and `--convert-units`) require a `main` source install.
 
 For editable development from a local checkout (adding test, lint, and formatting tools):
 
@@ -243,7 +243,7 @@ All `DryLBM` loaders (`from_netcdf`, `from_grib`, `from_xarray`, `read_forcing`,
 
 ### Reanalysis Basic-State Preparation (`main`)
 
-Installed wheel and package users can prepare pressure-level or hybrid-sigma-pressure ERA5/NCEP/CMIP datasets onto native `DryLBM` sigma and Gaussian grids directly in Python via `openlbm.prepare_basic_state` and the composable helpers in `openlbm.reanalysis` (`regrid_horizontal_to_gaussian`, `interpolate_pressure_to_sigma`, `interpolate_hybrid_to_sigma`), without cloning the repository. See [Reanalysis-driven transient experiments](docs/reanalysis_experiments.md#prepare-your-own-inputs) for usage details and scientific guardrails.
+Installed wheel and package users on `main` can prepare pressure-level or hybrid-sigma-pressure ERA5/NCEP/CMIP datasets onto native `DryLBM` sigma and Gaussian grids via the packaged `openlbm prepare` CLI or directly in Python via `openlbm.prepare_basic_state` and the composable helpers in `openlbm.reanalysis` (`regrid_horizontal_to_gaussian`, `interpolate_pressure_to_sigma`, `interpolate_hybrid_to_sigma`), without cloning the repository. See [Reanalysis-driven transient experiments](docs/reanalysis_experiments.md#prepare-your-own-inputs) for usage details and scientific guardrails.
 
 ### Variable Naming, CF Metadata & Forcing Migration
 
@@ -271,7 +271,7 @@ See [Migrating from v0.1 to v0.2](docs/migration-v0.2.md#vertical-discretization
 - [Independent Gaussian harmonic diagnostics for dry-model comparison](validation/legacy_alignment/README.md) — NumPy-only diagnostic suite for strictly dry daily anomaly archives on native Gaussian grids.
 - [Historical LBM comparison: dry-only protocol](examples/legacy_comparison/README.md) — Dry heating-only comparison templates, provenance rules, and a [measured historical dry TINTGR snapshot](examples/legacy_comparison/measured-historical-dry-e0355b10.md).
 - [Matsuno-Gill quickstart example](examples/matsuno_gill_quickstart.py) — Source-checkout example (not packaged in binary wheels) running a self-contained steady-state and transient experiment with `numpy` and `openlbm`, with optional `--write-forcing`, `--write-basic-state`, and `--write-response` NetCDF4 exports.
-- [Reanalysis basic-state preparation](docs/reanalysis_experiments.md#prepare-your-own-inputs) — Wheel-compatible CLI (`openlbm prepare`) and Python workflow via `openlbm.prepare_basic_state` and `openlbm.reanalysis` helpers (`regrid_horizontal_to_gaussian`, `interpolate_pressure_to_sigma`, `interpolate_hybrid_to_sigma`) to convert pressure-level or hybrid-level ERA5/NCEP/CMIP NetCDF/xarray inputs (`u`, `v`, `T`, true surface pressure `ps`, and optional 2 m `T` / 10 m `u`/`v` anchors) onto native OpenLBM sigma and Gaussian grids; [examples/prepare_reanalysis_basic_state.py](examples/prepare_reanalysis_basic_state.py) provides a thin source-checkout wrapper around `openlbm prepare` (not packaged in binary wheels, supports `--demo`).
+- [Reanalysis basic-state preparation](docs/reanalysis_experiments.md#prepare-your-own-inputs) — Wheel-compatible (`main`, post-`v0.2.0`) CLI (`openlbm prepare`) and Python workflow via `openlbm.prepare_basic_state` and `openlbm.reanalysis` helpers (`regrid_horizontal_to_gaussian`, `interpolate_pressure_to_sigma`, `interpolate_hybrid_to_sigma`) to convert pressure-level or hybrid-level ERA5/NCEP/CMIP NetCDF/xarray inputs (`u`, `v`, `T`, true surface pressure `ps`, and optional 2 m `T` / 10 m `u`/`v` anchors) onto native OpenLBM sigma and Gaussian grids; [examples/prepare_reanalysis_basic_state.py](examples/prepare_reanalysis_basic_state.py) provides a thin source-checkout wrapper around `openlbm prepare` (not packaged in binary wheels, supports `--demo`).
 - [T42L20 reanalysis transient example](examples/reanalysis_transient.py) — Runnable transient integration script for user-supplied native-sigma reanalysis data.
 - [Fu et al. (2024) heating reconstruction example](examples/reconstruct_fu_forcing.py) — Constrained heating candidate digitization script from user-supplied Fig. S8 EPS.
 
