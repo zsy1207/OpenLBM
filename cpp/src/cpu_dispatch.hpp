@@ -31,29 +31,39 @@ bool cpu_supports_avx2_fma() noexcept;
 // and the internal testing override hook.
 bool use_avx2_fma() noexcept;
 
-// Returns true when the opted-in AVX2+FMA horizontal-reduction forward Legendre
-// analysis panels should be used. Requires use_avx2_fma() == true AND either
+// Returns true when the AVX2+FMA horizontal-reduction forward Legendre
+// analysis panels should be used. Enabled by default on AVX2+FMA hardware when
+// OPENLBM_SIMD is unset or "auto", or when explicitly requested via
 // OPENLBM_SIMD="avx2-fma-panels" (case-insensitive) or the internal testing
-// override hook. Disabled by default to preserve established checkpoint identity.
+// override hook. Disabled by OPENLBM_SIMD="avx2-fma-legacy",
+// OPENLBM_SIMD="avx2-fma-packed", baseline SSE2 overrides, or testing hooks
+// that select baseline, legacy, or packed dispatch.
 bool use_avx2_fma_analysis_panels() noexcept;
 
 // Returns true when the opted-in AVX2+FMA exact-order packed forward Legendre
 // analysis kernels should be used. Requires use_avx2_fma() == true,
 // use_avx2_fma_analysis_panels() == false, AND either
 // OPENLBM_SIMD="avx2-fma-packed" (case-insensitive) or the internal testing
-// override hook. Disabled by default to preserve established checkpoint identity.
+// override hook. Disabled by default; overridden by explicit panels/legacy
+// testing hooks.
 bool use_avx2_fma_analysis_packed() noexcept;
 
 // Internal hook for unit tests to force the baseline SSE2 path on AVX2 hardware.
 void set_force_baseline_for_testing(bool force_baseline) noexcept;
 
-// Internal hook for unit tests to enable/disable the opted-in AVX2+FMA
-// horizontal-reduction analysis panels on AVX2 hardware.
+// Internal hook for unit tests to force the AVX2+FMA horizontal-reduction
+// analysis panels on AVX2 hardware (takes precedence over packed/legacy hooks).
 void set_avx2_fma_analysis_panels_for_testing(bool enable) noexcept;
 
-// Internal hook for unit tests to enable/disable the opted-in AVX2+FMA
-// exact-order packed analysis kernels on AVX2 hardware.
+// Internal hook for unit tests to force the opted-in AVX2+FMA exact-order
+// packed analysis kernels on AVX2 hardware (overrides default env panels unless
+// the panels testing hook is also active).
 void set_avx2_fma_analysis_packed_for_testing(bool enable) noexcept;
+
+// Internal hook for unit tests to force the legacy openlbm::kernels::avx2::*
+// forward Legendre analysis kernels on AVX2 hardware (disables env panels and
+// packed dispatch unless overridden by explicit panels/packed testing hooks).
+void set_avx2_fma_analysis_legacy_for_testing(bool enable) noexcept;
 
 } // namespace openlbm::detail
 
