@@ -94,7 +94,7 @@ physical_residual_spec = model.apply_operator(x) + f
 response = aim.grid_response(x_spec=x)  # canonical keys {'u', 'v', 'T', 'ps'} (Pa)
 ```
 
-*(Post-`0.2.0`, `main`)*: `dt`, `x_spec`, and `f_spec` are the canonical parameter
+*(v0.3.0)*: `dt`, `x_spec`, and `f_spec` are the canonical parameter
 names (`delta`, `state_spec`, and `forcing_spec` remain accepted as backward-compatible
 aliases emitting `DeprecationWarning`), and `grid_response(...)` uses `'ps'` as the
 canonical surface-pressure anomaly key (`'ps_Pa'` is deprecated).

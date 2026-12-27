@@ -77,7 +77,7 @@ with DryLBM(truncation=7, nlev=5, num_threads=1) as model:
     split = mixing.step(model, x0_spec=state, f_spec=f)
 ```
 
-*(Post-`0.2.0`, `main`)*: `dt` and `x_spec` (on `mixing.apply(x_spec=...)`) are the
+*(v0.3.0)*: `dt` and `x_spec` (on `mixing.apply(x_spec=...)`) are the
 canonical parameter names; `delta` and `state_spec` remain accepted as
 backward-compatible aliases emitting `DeprecationWarning`.
 

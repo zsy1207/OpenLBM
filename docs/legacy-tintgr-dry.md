@@ -108,7 +108,7 @@ with DryLBM(
     assert second.duration_seconds == 86400
 ```
 
-*(Post-`0.2.0`, `main`)*: `dt`, `f_spec`, and `history` are the canonical parameter
+*(v0.3.0)*: `dt`, `f_spec`, and `history` are the canonical parameter
 names (`delta` and `state` remain accepted as backward-compatible aliases emitting
 `DeprecationWarning`). `LegacyDryDay` exposes canonical `.ps` (and `.to_grid_dict()`
 returning `{'u', 'v', 'T', 'ps'}`) alongside `.ps_Pa`; across the legacy AIM

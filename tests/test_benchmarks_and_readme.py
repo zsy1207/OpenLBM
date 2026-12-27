@@ -222,7 +222,7 @@ def _strip_grib_blocks(code: str) -> str:
     return "\n".join(out) + "\n"
 
 
-_DEV_ONLY_CLI_FLAGS = frozenset({"--vertical-scheme", "--precond-max-bytes", "--pi-damping"})
+_ADDITIONAL_CLI_FLAGS = frozenset({"--vertical-scheme", "--precond-max-bytes", "--pi-damping"})
 
 
 def _extract_readme_bash_commands(readme_text: str, heading: str) -> list[list[str]]:
@@ -259,20 +259,23 @@ def _extract_readme_bash_commands(readme_text: str, heading: str) -> list[list[s
 
 
 def _extract_readme_cli_commands(readme_text: str) -> list[list[str]]:
-    """Extract commands from ``## Command-Line Interface`` and verify v0.2.0 wheel compatibility."""
+    """Extract commands from ``## Command-Line Interface`` and keep advanced flags in the separate example."""
     commands = _extract_readme_bash_commands(readme_text, "## Command-Line Interface")
     for tokens in commands:
-        disallowed = _DEV_ONLY_CLI_FLAGS.intersection(tokens)
+        disallowed = _ADDITIONAL_CLI_FLAGS.intersection(tokens)
         assert not disallowed, (
-            f"Primary README CLI block must remain compatible with the published v0.2.0 wheel; "
-            f"found development-only flags {sorted(disallowed)} in {tokens!r}"
+            f"Primary README CLI block must remain introductory; "
+            f"found advanced-example flags {sorted(disallowed)} in {tokens!r}"
         )
     return commands
 
 
-def _extract_readme_dev_cli_commands(readme_text: str) -> list[list[str]]:
-    """Extract commands from ``### Development-Source CLI Options (`main`)``."""
-    return _extract_readme_bash_commands(readme_text, "### Development-Source CLI Options (`main`)")
+def _extract_readme_additional_cli_commands(readme_text: str) -> list[list[str]]:
+    """Extract commands from ``### Additional CLI Options``."""
+    commands = _extract_readme_bash_commands(readme_text, "### Additional CLI Options")
+    flags = {token for tokens in commands for token in tokens}
+    assert _ADDITIONAL_CLI_FLAGS <= flags, "Additional CLI example lost advanced flag coverage"
+    return commands
 
 
 def _is_grib_cli_command(tokens: list[str]) -> bool:
@@ -292,7 +295,7 @@ def _run_readme_cli_commands(
     cwd: str | Path,
     env: dict[str, str],
     include_grib: bool,
-    dev_commands: list[list[str]] | None = None,
+    additional_commands: list[list[str]] | None = None,
 ) -> None:
     """Execute parsed README CLI commands verbatim in an isolated working directory."""
     ran_basic_state_solve = False
@@ -342,13 +345,15 @@ def _run_readme_cli_commands(
         resp_grb = cwd_path / "response.grib2"
         assert resp_grb.exists() and resp_grb.stat().st_size > 0
 
-    for tokens in dev_commands or ():
+    for tokens in additional_commands or ():
         if tokens[0] == "openlbm":
             cmd = [*cli, *tokens[1:]]
         elif tokens[0] in ("python", "python3"):
             cmd = [sys.executable, *tokens[1:]]
         else:
-            raise AssertionError(f"Unexpected executable in README dev CLI block: {tokens!r}")
+            raise AssertionError(
+                f"Unexpected executable in README additional CLI block: {tokens!r}"
+            )
         proc = subprocess.run(
             cmd,
             check=False,
@@ -358,7 +363,7 @@ def _run_readme_cli_commands(
             text=True,
         )
         assert proc.returncode == 0, (
-            f"README development-source CLI command {tokens!r} failed:\n"
+            f"README additional CLI command {tokens!r} failed:\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
 
@@ -371,7 +376,7 @@ def test_readme_python_and_cli_snippets_run() -> None:
     py_blocks = re.findall(r"```python\n(.*?)```", text, flags=re.DOTALL)
     assert len(py_blocks) >= 2, f"Expected >=2 Python snippets in README.md, found {len(py_blocks)}"
     cli_commands = _extract_readme_cli_commands(text)
-    dev_cli_commands = _extract_readme_dev_cli_commands(text)
+    additional_cli_commands = _extract_readme_additional_cli_commands(text)
 
     cli = resolve_openlbm_cli()
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
@@ -395,7 +400,7 @@ def test_readme_python_and_cli_snippets_run() -> None:
                 f"README Python snippet #{idx + 1} emitted unexpected legacy fallback warning:\n{proc.stderr}"
             )
 
-    # Run the README Command-Line Interface and development-source CLI blocks verbatim in a separate empty directory
+    # Run the README Command-Line Interface and additional CLI blocks verbatim in a separate empty directory
     with tempfile.TemporaryDirectory() as cli_tmpdir:
         _run_readme_cli_commands(
             cli_commands,
@@ -403,7 +408,7 @@ def test_readme_python_and_cli_snippets_run() -> None:
             cwd=cli_tmpdir,
             env=env,
             include_grib=conftest.has_eccodes(),
-            dev_commands=dev_cli_commands,
+            additional_commands=additional_cli_commands,
         )
 
 
@@ -977,7 +982,7 @@ def test_readme_grib2_snippets_and_cli_convert_run() -> None:
     py_blocks = re.findall(r"```python\n(.*?)```", text, flags=re.DOTALL)
     assert len(py_blocks) >= 2, f"Expected >=2 Python snippets in README.md, found {len(py_blocks)}"
     cli_commands = _extract_readme_cli_commands(text)
-    dev_cli_commands = _extract_readme_dev_cli_commands(text)
+    additional_cli_commands = _extract_readme_additional_cli_commands(text)
 
     cli = resolve_openlbm_cli()
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
@@ -1008,7 +1013,7 @@ def test_readme_grib2_snippets_and_cli_convert_run() -> None:
             cwd=cli_tmpdir,
             env=env,
             include_grib=True,
-            dev_commands=dev_cli_commands,
+            additional_commands=additional_cli_commands,
         )
 
 
