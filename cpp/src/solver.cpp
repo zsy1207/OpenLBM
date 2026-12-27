@@ -2391,8 +2391,6 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
         }
     }
 
-    std::copy(x.begin(), x.end(), x_out_spec);
-
     // Trailing tendency residual uses the raw (unscaled) Euclidean 2-norm ||L(x) + f||_2
     // (and ||L(x) + f||_2 / ||f||_2 when ||f||_2 > 0; otherwise rel_res = abs_res = ||L(x)||_2).
     // Evaluating whenever info != nullptr keeps f_spec == nullptr (unforced) consistent with
@@ -2410,6 +2408,9 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
         const double fn = f_spec ? norm2(f_spec, N) : 0.0;
         rel_res = (fn > 0.0) ? (abs_res / fn) : abs_res;
     }
+
+    // Publish only after the final read of f_spec: output may reuse either input.
+    std::copy(x.begin(), x.end(), x_out_spec);
 
     const auto t1 = std::chrono::steady_clock::now();
     if (info) {

@@ -717,7 +717,7 @@ OPENLBM_C_API int openlbm_integrate_skips_null_info(void);
  * - dt: time step [s] (> 0).
  * - nsteps: number of steps (>= 0).
  * - scheme: OPENLBM_SCHEME_SEMI_IMPLICIT (0) or OPENLBM_SCHEME_RK4 (1).
- * - x_out_spec[state_size]: output final spectral state (may alias x0_spec).
+ * - x_out_spec[state_size]: output final spectral state (may overlap x0_spec or f_spec).
  * - info: optional diagnostic struct (may be NULL).
  */
 OPENLBM_C_API int openlbm_integrate_spec(const OpenLBMHandle* handle, const double* x0_spec,
