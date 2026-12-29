@@ -1,4 +1,4 @@
-"""Repair an official manylinux wheel and retain exact GNU OpenMP provenance.
+"""Repair a manylinux wheel and retain exact GNU OpenMP provenance.
 
 The build proof identifies the original RPM and source RPM. Corresponding
 source availability/redistribution obligations still require release-owner
@@ -37,6 +37,12 @@ IMAGE_X86_64 = (
     "quay.io/pypa/manylinux_2_28_x86_64@sha256:"
     "7d89e036b9493f94a0bb252c1db4ab3f71f5b83874cb274f85b3c40be712f513"
 )
+# Local compatibility builds have a different compiler runtime from release wheels.
+CENTOS7_IMAGE = (
+    "quay.io/pypa/manylinux2014_x86_64@sha256:"
+    "f81113e126974508e12937930bb5a5bcee46584068c63bad39b0c2f55b9ed302"
+)
+CENTOS7_SOURCE_RPM = "gcc-4.8.5-44.el7.src.rpm"
 SOURCE_X86_64 = {
     "filename": "gcc-8.5.0-26.el8_10.alma.1.src.rpm",
     "url": "https://ftp.gwdg.de/pub/linux/almalinux-vault/8/BaseOS/Source/Packages/"
@@ -392,7 +398,14 @@ def rewrite_with_proof(repaired: Path, final: Path, proof):
         out.writestr(rec, buffer.getvalue().encode())
 
 
-def verify_final(wheel: Path):
+def wheel_suffix(architecture: str, *, centos7: bool) -> str:
+    if centos7:
+        require(architecture == "x86_64", "CentOS 7 builds require x86_64")
+        return "-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+    return f"-py3-none-manylinux_2_28_{architecture}.whl"
+
+
+def verify_final(wheel: Path, *, centos7: bool = False):
     with zipfile.ZipFile(wheel) as z:
         verify_record(z)
         members = [
@@ -404,7 +417,7 @@ def verify_final(wheel: Path):
         architecture = proof.get("architecture")
         require(architecture in ("x86_64", "aarch64"), "unexpected Linux wheel architecture")
         require(
-            wheel.name.endswith(f"-py3-none-manylinux_2_28_{architecture}.whl"),
+            wheel.name.endswith(wheel_suffix(architecture, centos7=centos7)),
             "unexpected final manylinux wheel tag",
         )
         origin = proof["original_libgomp"]
@@ -413,7 +426,14 @@ def verify_final(wheel: Path):
             and origin["rpm"]["source_rpm"].endswith(".src.rpm"),
             "unverified original libgomp source RPM",
         )
-        if architecture == "x86_64":
+        if centos7:
+            require(
+                proof["image_ref"] == CENTOS7_IMAGE
+                and origin["rpm"]["source_rpm"] == CENTOS7_SOURCE_RPM
+                and "corresponding_source" not in proof,
+                "unexpected CentOS 7 runtime provenance",
+            )
+        elif architecture == "x86_64":
             require(proof["image_ref"] == IMAGE_X86_64, "unexpected manylinux image provenance")
             require(
                 origin["rpm"]["source_rpm"] == SOURCE_X86_64["filename"]
@@ -421,6 +441,12 @@ def verify_final(wheel: Path):
                 "unexpected exact libgomp corresponding source identity",
             )
     runtime, elf = inspected_archive(wheel, architecture)
+    if centos7:
+        for member, info in elf.items():
+            require(
+                (0, 0) < tuple(info["glibc_max"]) <= (2, 17),
+                f"{member} lacks a valid glibc baseline for manylinux_2_17",
+            )
     require(
         proof["runtime_member"] == runtime and proof["elf"] == elf,
         "repaired Linux ELF provenance mismatch",
@@ -433,26 +459,29 @@ def verify_final(wheel: Path):
     )
 
 
-def repair(wheel: Path, dest: Path):
+def repair(wheel: Path, dest: Path, *, centos7: bool = False):
     architecture = platform.machine()
     require(
         architecture in ("x86_64", "aarch64"), "unsupported Linux architecture for verified repair"
     )
+    suffix = wheel_suffix(architecture, centos7=centos7)
     origin = original_runtime(wheel)
     if architecture == "x86_64":
+        expected_source = CENTOS7_SOURCE_RPM if centos7 else SOURCE_X86_64["filename"]
         require(
-            origin["rpm"]["source_rpm"] == SOURCE_X86_64["filename"],
+            origin["rpm"]["source_rpm"] == expected_source,
             "different GNU runtime source requires review",
         )
     run("auditwheel", "show", str(wheel))
     version = run("auditwheel", "--version").strip()
     with tempfile.TemporaryDirectory(prefix="openlbm-auditwheel-") as temp:
-        run("auditwheel", "repair", "-w", temp, str(wheel))
+        plat = ("--plat", "manylinux_2_17_x86_64") if centos7 else ()
+        run("auditwheel", "repair", *plat, "-w", temp, str(wheel))
         outputs = list(Path(temp).glob("openlbm-*.whl"))
         require(len(outputs) == 1, "expected one repaired manylinux wheel")
         repaired = outputs[0]
         require(
-            repaired.name.endswith(f"-py3-none-manylinux_2_28_{architecture}.whl"),
+            repaired.name.endswith(suffix),
             "unexpected repaired wheel tag",
         )
         runtime, elf = inspected_archive(repaired, architecture)
@@ -470,13 +499,15 @@ def repair(wheel: Path, dest: Path):
             "elf": elf,
             "license_text_source": "https://github.com/gcc-mirror/gcc/tree/7c682eb0562d2a1ac21dc78f4256614826908679",
         }
-        if architecture == "x86_64":
+        if centos7:
+            proof["image_ref"] = CENTOS7_IMAGE
+        elif architecture == "x86_64":
             proof["corresponding_source"] = SOURCE_X86_64
         dest.mkdir(parents=True, exist_ok=True)
         final = dest / repaired.name
         rewrite_with_proof(repaired, final, proof)
         run("auditwheel", "show", str(final))
-        verify_final(final)
+        verify_final(final, centos7=centos7)
 
 
 def main():
@@ -484,12 +515,15 @@ def main():
     parser.add_argument("--wheel", required=True, type=Path)
     parser.add_argument("--dest-dir", type=Path)
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument(
+        "--centos7", action="store_true", help="Use the local x86-64 glibc 2.17 build policy"
+    )
     args = parser.parse_args()
     if args.verify_only:
-        verify_final(args.wheel.resolve())
+        verify_final(args.wheel.resolve(), centos7=args.centos7)
     else:
         require(args.dest_dir is not None, "repair requires destination")
-        repair(args.wheel.resolve(), args.dest_dir.resolve())
+        repair(args.wheel.resolve(), args.dest_dir.resolve(), centos7=args.centos7)
 
 
 if __name__ == "__main__":

@@ -61,16 +61,16 @@ def _archive(path, *, notice=True, extra=False):
             z.writestr(name, data)
 
 
-def _mock_elf(module, monkeypatch):
+def _mock_elf(module, monkeypatch, *, core_glibc=(2, 14), omp_glibc=(2, 17)):
     def inspect(path, arch):
         assert arch == "x86_64"
         if path.name == "libopenlbm.so":
             return {
                 "needed": [Path(RUNTIME).name],
                 "rpath": ["$ORIGIN/../openlbm.libs"],
-                "glibc_max": [2, 14],
+                "glibc_max": list(core_glibc),
             }
-        return {"needed": ["libc.so.6"], "rpath": [], "glibc_max": [2, 17]}
+        return {"needed": ["libc.so.6"], "rpath": [], "glibc_max": list(omp_glibc)}
 
     monkeypatch.setattr(module, "inspect_elf", inspect)
 
@@ -96,12 +96,61 @@ def test_linux_provenance_repack_record_and_verify(tmp_path, monkeypatch):
     repaired = tmp_path / "openlbm-0.1.0-py3-none-manylinux_2_28_x86_64.whl"
     module.rewrite_with_proof(raw, repaired, proof)
     module.verify_final(repaired)
+    with pytest.raises(RuntimeError, match="unexpected final manylinux wheel tag"):
+        module.verify_final(repaired, centos7=True)
     proof["elf"][NATIVE]["sha256"] = "0" * 64
     bad = tmp_path / "bad" / repaired.name
     bad.parent.mkdir()
     module.rewrite_with_proof(raw, bad, proof)
     with pytest.raises(RuntimeError, match="ELF provenance mismatch"):
         module.verify_final(bad)
+
+
+def _centos7_wheel(module, tmp_path):
+    raw = tmp_path / "auditwheel.whl"
+    _archive(raw)
+    member, elf = module.inspected_archive(raw, "x86_64")
+    proof = {
+        "schema_version": 1,
+        "architecture": "x86_64",
+        "image_ref": module.CENTOS7_IMAGE,
+        "original_libgomp": {
+            "sha256": _sha(b"runtime"),
+            "rpm": {"source_rpm": module.CENTOS7_SOURCE_RPM},
+        },
+        "runtime_member": member,
+        "elf": elf,
+    }
+    wheel = tmp_path / "openlbm-1.0.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+    module.rewrite_with_proof(raw, wheel, proof)
+    return wheel, raw, proof
+
+
+def test_centos7_provenance_is_separate_from_release(tmp_path, monkeypatch):
+    module = _load(monkeypatch)
+    _mock_elf(module, monkeypatch)
+    wheel, raw, proof = _centos7_wheel(module, tmp_path)
+    module.verify_final(wheel, centos7=True)
+    with pytest.raises(RuntimeError, match="unexpected final manylinux wheel tag"):
+        module.verify_final(wheel)
+
+    # A matching record and ELF inventory cannot make an EL8 source valid for EL7.
+    proof["original_libgomp"]["rpm"]["source_rpm"] = module.SOURCE_X86_64["filename"]
+    wrong = tmp_path / "other" / wheel.name
+    wrong.parent.mkdir()
+    module.rewrite_with_proof(raw, wrong, proof)
+    with pytest.raises(RuntimeError, match="CentOS 7 runtime provenance"):
+        module.verify_final(wrong, centos7=True)
+
+
+@pytest.mark.parametrize("field", ["core_glibc", "omp_glibc"])
+@pytest.mark.parametrize("version", [(2, 18), (0, 0)])
+def test_centos7_requires_proven_glibc_compatibility(tmp_path, monkeypatch, field, version):
+    module = _load(monkeypatch)
+    _mock_elf(module, monkeypatch, **{field: version})
+    wheel, _, _ = _centos7_wheel(module, tmp_path)
+    with pytest.raises(RuntimeError, match="manylinux_2_17"):
+        module.verify_final(wheel, centos7=True)
 
 
 @pytest.mark.parametrize(
