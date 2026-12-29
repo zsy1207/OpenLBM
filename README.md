@@ -1,12 +1,12 @@
 # OpenLBM
 
-**OpenLBM** is a modern, high-performance **Dry Linear Baroclinic Model (LBM)** built with a **C++20 + OpenMP** spectral dynamical core and a clean **Python** API supporting **NetCDF4**, **xarray**, and **GRIB2** (`ecCodes`) I/O.
+**OpenLBM** is a **dry linear baroclinic model (LBM)** for studying how the atmosphere responds to heating and other forcing. Run experiments on your **personal computer** from Python or the command line.
 
-OpenLBM applies its linear operator without assembling a dense matrix. It provides steady-state GMRES/BiCGSTAB solvers, transient semi-implicit/RK4 integration, a C ABI, and a Python command-line interface. The scientific model is a **dry linear baroclinic model**, not a nonlinear general circulation model or an operational forecasting system.
+- **One-command installation.** Run `pip install openlbm` on [supported](#installation) x86-64 Windows and Linux systems, including CentOS 7. pip installs the compiled model and its dependencies automatically. No compiler or manual library setup is needed.
+- **High performance with C++20 and OpenMP.** In our [steady-state benchmark](https://github.com/zsy1207/OpenLBM/blob/v1.0.1/docs/historical-benchmarks.md#2-measured-dense-vs-matrix-free-solves-of-the-same-openlbm-operator-t7l5-zonal-jet), OpenLBM's matrix-free solver was **over 10× faster** than the dense solution method used by the original Fortran LBM.
+- **Python and command-line workflows.** Use the `DryLBM` API or the `openlbm` CLI to prepare, solve, integrate and convert data with NetCDF4, xarray and GRIB2 (ecCodes).
 
-- **Matrix-free steady solves** with spectral preconditioning for resting, zonal, and zonally asymmetric basic states.
-- **C++20 + OpenMP dynamical core** with a Python `DryLBM` API and `openlbm` CLI (`info`, `solve`, `integrate`, `convert`, `prepare`).
-- **NetCDF4, xarray, and GRIB2 I/O** via `netCDF4`, `xarray`, and the official `eccodes` Python package.
+The spectral core provides GMRES and BiCGSTAB steady solvers, semi-implicit and RK4 time integration, and a C ABI. It supports resting, zonal and zonally asymmetric basic states. Nonlinear circulation modeling and operational forecasting are outside its scope.
 
 ## Installation
 
