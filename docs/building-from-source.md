@@ -28,6 +28,56 @@ python -m pip install -e '.[dev]'
 
 You can also invoke CMake directly (`cmake -S . -B build && cmake --build build --parallel`) or use the thin Linux `Makefile` wrapper (`make`, `make clean`, `make test`).
 
+### CentOS 7 x86-64 (glibc 2.17)
+
+Use this local build for a legacy machine that cannot install the published
+`manylinux_2_28_x86_64` wheel. CentOS 7 is end-of-life. Run the build from the
+repository root on a modern x86-64 Linux host with Docker, Bash, curl, GNU tar,
+bzip2 and sha256sum. The host downloads two images pinned by digest and checks
+the package hashes. Both containers run with networking disabled.
+
+```bash
+bash .github/scripts/build_centos7.sh
+```
+
+The script runs CTest with the manylinux2014 toolchain and builds a local
+`manylinux_2_17_x86_64` wheel. It checks the glibc requirements of the model and
+its bundled OpenMP runtime, then tests the unpacked Python 3.12 environment
+in a clean CentOS 7.9 container. Checks include a nonzero steady solve,
+NetCDF, xarray and GRIB2 round trips, SSE2 dispatch and the SciPy AIM solver.
+This exercises CentOS user space on the host kernel.
+
+Copy the contents of the printed `dist/centos7.*` directory to the target.
+In that directory, verify the files and unpack once into a new permanent
+directory under your home directory. Use a path without spaces.
+
+```bash
+set -e
+sha256sum -c SHA256SUMS
+prefix=$(mktemp -d "$HOME/openlbm.XXXXXXXX")
+echo "$prefix"
+tar -xzf openlbm-centos7-x86_64.tar.gz -C "$prefix"
+export PATH="$prefix/bin:$PATH" PYTHONNOUSERSITE=1
+python "$prefix/bin/conda-unpack"
+python -m pip check
+openlbm info -T 7 -L 5
+```
+
+Expect `T7L5`, a `12x24` grid and 64 modes. In future shells, set `prefix` to
+the printed path and repeat the `export` line. Unset any `OPENLBM_LIB` or
+`PYTHONPATH` pointing to a different installation. To relocate the environment
+again, unpack the original archive into a fresh directory.
+
+The archive supplies the full dependency stack. Installing just the wheel with
+pip can select native ecCodes dependencies that require a newer glibc.
+The [explicit conda-forge lock](../.github/scripts/centos7/runtime-linux-64.lock)
+uses `CONDA_OVERRIDE_GLIBC=2.17` with Python 3.12, pip, NumPy, netCDF4, xarray,
+SciPy, pthreads OpenBLAS, conda-pack 0.9.2, python-eccodes and ecCodes 2.50.0.
+JasPer 4.2.9 provides the required `libjasper.so.7`. Keep the SHA-256 pins
+and repeat the full build when updating the lock. These local artifacts are
+separate from the official GitHub Release and PyPI builds. Review [NOTICE](../NOTICE)
+and the bundled dependencies' terms before redistribution.
+
 ## Windows (MSVC)
 
 Install **Visual Studio 2022** (or **Build Tools for Visual Studio** with the *Desktop development with C++* workload), **CMake**, and **Python 3.10+**, then run from a developer shell or PowerShell:

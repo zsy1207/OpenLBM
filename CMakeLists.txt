@@ -705,9 +705,9 @@ else()
                 list(GET _arg_UNPARSED_ARGUMENTS 0 _link_target)
             endif()
             add_executable(${test_name} "${source_file}")
-            if(NOT "${_link_target}" STREQUAL "")
-                target_link_libraries(${test_name} PRIVATE ${_link_target} Threads::Threads)
-            endif()
+            # Standalone tests also use std::thread. On older glibc, pthread_create
+            # lives in libpthread even when the test links no OpenLBM library.
+            target_link_libraries(${test_name} PRIVATE ${_link_target} Threads::Threads)
             if(_arg_INCLUDE_DIRS)
                 target_include_directories(${test_name} PRIVATE ${_arg_INCLUDE_DIRS})
             endif()
@@ -949,8 +949,5 @@ else()
                 "${CMAKE_CURRENT_SOURCE_DIR}/cpp/include"
                 "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src"
         )
-        if(TARGET cpp_dense_scratch_pool_test)
-            target_link_libraries(cpp_dense_scratch_pool_test PRIVATE Threads::Threads)
-        endif()
     endif()
 endif()

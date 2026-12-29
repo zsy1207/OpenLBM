@@ -23,7 +23,10 @@ Prebuilt `py3-none` binary wheels cover Linux (`manylinux_2_28_x86_64`) and 64-b
 
 This guide describes OpenLBM **1.0.0**. Check [PyPI](https://pypi.org/project/openlbm/) or the [GitHub releases](https://github.com/zsy1207/OpenLBM/releases) for the version actually available. Features described here may not be available in older wheels. For a not-yet-published version, install the matching source checkout or a verified candidate wheel instead.
 
-The Linux x86-64 wheel requires glibc 2.28 or newer; CentOS 7 (glibc 2.17) cannot use this wheel. No CentOS 7 wheel compatibility is promised.
+The published Linux x86-64 wheel requires glibc 2.28 or newer. For **CentOS 7
+(glibc 2.17)**, [build a local wheel and offline Python environment](docs/building-from-source.md#centos-7-x86-64-glibc-217)
+on a modern Linux machine with Docker. The offline package includes compatible
+ecCodes libraries and runs without upgrading the system glibc.
 
 For direct installation, download the wheel for the target version and platform from its GitHub Release, verify it as described below, and install the downloaded file. For example, for 1.0.0 once its release assets are available:
 
