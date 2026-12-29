@@ -139,19 +139,32 @@ def test_stage_and_protected_publish_identity(workflow, tmp_path):
             "win_amd64",
         )
     ]
-    metadata = b"Metadata-Version: 2.1\nName: openlbm\nVersion: 0.2.0\n\n"
-    with tarfile.open(sd, "w:gz") as z:
-        entry = tarfile.TarInfo("openlbm-0.2.0/PKG-INFO")
-        entry.size = len(metadata)
-        z.addfile(entry, io.BytesIO(metadata))
-    for wheel in wheels:
-        with zipfile.ZipFile(wheel, "w") as z:
-            z.writestr("openlbm-0.2.0.dist-info/METADATA", metadata)
-    (assets / "SHA256SUMS.txt").write_text(
-        "".join(f"{_sha(p)}  {p.name}\n" for p in (sd, source, *wheels)), encoding="utf-8"
-    )
-    _run(stage, tmp_path, env)
+    metadata = b"Metadata-Version: 2.1\nName: openlbm\nVersion: 0.2.0\nRequires-Python: >=3.10\n\n"
+    restricted = metadata.replace(b">=3.10", b"<3.13,>=3.10")
     root = tmp_path / "pypi-staged"
+    legacy = next(w for w in wheels if "manylinux2014" in w.name)
+
+    def write_distributions(ranges):
+        with tarfile.open(sd, "w:gz") as z:
+            entry = tarfile.TarInfo("openlbm-0.2.0/PKG-INFO")
+            entry.size = len(ranges[sd])
+            z.addfile(entry, io.BytesIO(ranges[sd]))
+        for wheel in wheels:
+            with zipfile.ZipFile(wheel, "w") as z:
+                z.writestr("openlbm-0.2.0.dist-info/METADATA", ranges[wheel])
+        (assets / "SHA256SUMS.txt").write_text(
+            "".join(f"{_sha(p)}  {p.name}\n" for p in (sd, source, *wheels)), encoding="utf-8"
+        )
+
+    correct_metadata = {p: restricted if p == legacy else metadata for p in (sd, *wheels)}
+    # Reject a validly hashed distribution with the wrong Python support range.
+    for package in correct_metadata:
+        wrong = metadata if package == legacy else restricted
+        write_distributions({**correct_metadata, package: wrong})
+        _run(stage, tmp_path, env, accepted=False)
+        shutil.rmtree(root)
+    write_distributions(correct_metadata)
+    _run(stage, tmp_path, env)
     expected = {sd.name, *(p.name for p in wheels)}
     assert {p.name for p in (root / "dist").iterdir()} == expected
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
@@ -185,9 +198,23 @@ def test_stage_and_protected_publish_identity(workflow, tmp_path):
     }
     mock = Path(env["FAKE_GH"])
     mock.write_text(json.dumps(api), encoding="utf-8")
-    _run(verify, tmp_path, env)
+
+    def verify_uploads(run_env):
+        _run(verify, tmp_path, run_env)
+        first = root / "dist"
+        second = root / "manylinux2014"
+        assert {p.name for p in first.iterdir()} == expected - {legacy.name}
+        assert list(second.iterdir()) == [second / legacy.name]
+        for folder in (first, second):
+            for path in folder.iterdir():
+                assert _sha(path) == manifest["files"][path.name]["sha256"]
+        # A rerun downloads a fresh copy of the unchanged staging artifact.
+        (second / legacy.name).rename(first / legacy.name)
+        second.rmdir()
+
+    verify_uploads(env)
     for attempt in ("2", "3"):
-        _run(verify, tmp_path, {**env, "GITHUB_RUN_ATTEMPT": attempt})
+        verify_uploads({**env, "GITHUB_RUN_ATTEMPT": attempt})
     _run(release, tmp_path, env)
     for key, wrong in (
         ("GITHUB_EVENT_NAME", "workflow_dispatch"),
@@ -226,8 +253,8 @@ def test_stage_and_protected_publish_identity(workflow, tmp_path):
     env_attempt2 = {**env, "GITHUB_RUN_ATTEMPT": "2"}
     _run(stage, tmp_path, env_attempt2)
     env_attempt2["MANIFEST_SHA256"] = _sha(root / "manifest.json")
-    _run(verify, tmp_path, env_attempt2)
-    _run(verify, tmp_path, {**env_attempt2, "GITHUB_RUN_ATTEMPT": "3"})
+    verify_uploads(env_attempt2)
+    verify_uploads({**env_attempt2, "GITHUB_RUN_ATTEMPT": "3"})
     _run(verify, tmp_path, {**env_attempt2, "GITHUB_RUN_ATTEMPT": "1"}, accepted=False)
 
 

@@ -959,6 +959,10 @@ jobs:
               info = BytesParser().parsebytes(metadata)
               assert info.get_all("Name") == ["openlbm"]
               assert info.get_all("Version") == [version]
+              # PyPI advertises one Requires-Python value for the entire release.
+              # Any of the first upload's three files may create the release.
+              python_range = "<3.13,>=3.10" if "manylinux2014" in name else ">=3.10"
+              assert info.get_all("Requires-Python") == [python_range], name
               shutil.copyfile(source, dist / name)
               files[name] = {"sha256": hashes[name], "size": source.stat().st_size}
           manifest = {
@@ -1536,12 +1540,28 @@ jobs:
           assert rpm["state"] == "uploaded"
           assert rpm["digest"] == "sha256:0911864c260a75ae030f3144616e7e5e1359e04ce1c9730ab83906486e3bc79f"
           assert assets["GNU-RUNTIME-SHA256SUMS.txt"]["state"] == "uploaded"
+
+          # PyPI uses the first file to set release metadata. Keep the narrower
+          # CentOS 7 range out of that upload, regardless of glob or wheel order.
+          legacy = root / "manylinux2014"
+          legacy.mkdir()
+          name = f"openlbm-{version}-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+          (dist / name).rename(legacy / name)
           PY
 
-      - name: Publish with PyPI Trusted Publishing (OIDC)
+      - name: Publish the standard wheels and sdist first (OIDC)
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: pypi-staged/dist/
+          verify-metadata: true
+          skip-existing: false
+          attestations: true
+          print-hash: true
+
+      - name: Publish the CentOS 7 wheel after the standard distributions (OIDC)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: pypi-staged/manylinux2014/
           verify-metadata: true
           skip-existing: false
           attestations: true
