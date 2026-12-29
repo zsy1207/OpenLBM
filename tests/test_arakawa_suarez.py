@@ -376,9 +376,8 @@ def test_as_pressure_coefficient_and_unphysical_mean_forcing(orientation):
             assert info.pinned_rel_residual < 1e-10
 
 
-def test_as_netcdf_and_grib_scheme_contract(tmp_path):
+def test_as_netcdf_scheme_contract(tmp_path):
     pytest.importorskip("netCDF4")
-    pytest.importorskip("eccodes")
     s = np.array([0.8, 0.35, 0.1])
     h = np.array([1.0, 0.55, 0.2, 0.0])
     sph = _basis(3)
@@ -397,19 +396,3 @@ def test_as_netcdf_and_grib_scheme_contract(tmp_path):
             np.testing.assert_array_equal(back.sigma_half, m.sigma_half)
             np.testing.assert_array_equal(back.hydro_G, m.hydro_G)
             np.testing.assert_allclose(back.apply_operator(h0), expected, rtol=1e-12, atol=1e-15)
-        grib = tmp_path / "as.grib2"
-        with pytest.warns(UserWarning, match="vertical_scheme='arakawa_suarez'"):
-            m.to_grib(grib)
-        with DryLBM.from_grib(grib, truncation=3) as back:
-            assert back.vertical_scheme == VerticalScheme.LEGACY_MIDPOINT
-        with DryLBM.from_grib(
-            grib,
-            truncation=3,
-            vertical_scheme="arakawa_suarez",
-            sigma_half=h,
-            hdiff_momentum_mode="shifted",
-        ) as back:
-            assert back.vertical_scheme == VerticalScheme.ARAKAWA_SUAREZ
-            np.testing.assert_allclose(back.sigma_half, m.sigma_half, rtol=0.0, atol=1e-15)
-            np.testing.assert_allclose(back.hydro_G, m.hydro_G, rtol=1e-13, atol=1e-13)
-            np.testing.assert_allclose(back.apply_operator(h0), expected, rtol=1e-5, atol=1e-10)

@@ -37,6 +37,7 @@ from .io import (
     _grid_relative_wind_reason,
     _has_numeric_dtype,
     _import_xarray,
+    _netcdf_path,
     _parse_unit,
     _validate_max_bytes,
     _validate_numeric_dtype,
@@ -2950,9 +2951,9 @@ def _open_sources(
             elif isinstance(src, xr_mod.Dataset):
                 resolved[key] = src
             else:
-                p = Path(src).resolve()
+                p = _netcdf_path(src).resolve()
                 if p not in opened_by_path:
-                    ds = xr_mod.open_dataset(p)
+                    ds = xr_mod.open_dataset(p, engine="netcdf4")
                     opened_by_path[p] = ds
                     stack.callback(ds.close)
                 resolved[key] = opened_by_path[p]

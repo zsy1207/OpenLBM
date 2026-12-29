@@ -612,18 +612,21 @@ def test_cli_solve_tty_heartbeat_quiet_and_nonconverged_prefix(
     assert "Warning:" not in cap.err
 
 
-@pytest.mark.grib
-def test_cli_warnings_clean_format_and_single_grib2_conversion_warning(tmp_io_dir: Path) -> None:
+def test_cli_warnings_clean_format_and_single_conversion_warning(tmp_io_dir: Path) -> None:
+    import netCDF4
+
     cli = resolve_openlbm_cli()
     nc_in = tmp_io_dir / "model_bs.nc"
-    grib_out = tmp_io_dir / "model_bs.grib2"
-
-    with DryLBM(truncation=4, nlev=2, damping_preset="experimental_weak_ft") as model:
+    nc_out = tmp_io_dir / "converted.nc"
+    with DryLBM(truncation=4, nlev=2) as model:
         model.to_netcdf(nc_in)
+    with netCDF4.Dataset(nc_in, "a") as ds:
+        ds.createDimension("depth", 3)
+        ds.createVariable("soil", "f8", ("depth", "lat", "lon"))[:] = 280.0
 
     # Subprocess run without --debug: single clean 'openlbm: warning:' line, no file paths
     proc = subprocess.run(
-        [*cli, "convert", str(nc_in), str(grib_out)],
+        [*cli, "convert", str(nc_in), str(nc_out)],
         check=False,
         capture_output=True,
         text=True,
@@ -632,14 +635,13 @@ def test_cli_warnings_clean_format_and_single_grib2_conversion_warning(tmp_io_di
     warning_lines = [line for line in proc.stderr.splitlines() if line.strip()]
     assert len(warning_lines) == 1, f"Expected 1 consolidated warning, got:\n{proc.stderr}"
     assert warning_lines[0].startswith("openlbm: warning: ")
-    assert "GRIB2 output does not store" in warning_lines[0]
-    assert "drops custom global attributes" in warning_lines[0]
+    assert "not on the sigma levels" in warning_lines[0] and "soil" in warning_lines[0]
     assert ".py:" not in proc.stderr
     assert "UserWarning:" not in proc.stderr
 
     # With --debug, raw Python warning format (path + UserWarning) is preserved
     proc_dbg = subprocess.run(
-        [*cli, "--debug", "convert", str(nc_in), str(tmp_io_dir / "model_bs_dbg.grib2")],
+        [*cli, "--debug", "convert", str(nc_in), str(tmp_io_dir / "model_bs_dbg.nc")],
         check=False,
         capture_output=True,
         text=True,

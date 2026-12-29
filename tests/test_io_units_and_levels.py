@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from openlbm import DryLBM, read_grib, read_netcdf, write_grib, write_netcdf
+from openlbm import DryLBM, read_netcdf, write_netcdf
 from openlbm.cli import main as cli_main
 from openlbm.io import _parse_unit, convert_fields_to_si
 
@@ -64,23 +64,6 @@ def _write_nc(
             var = ds.createVariable(name, "f8", dims)
             var.setncatts(dict(attrs))
             var[:] = values
-    return path
-
-
-def _write_grib_levels(path: Path, model: DryLBM, state, surface: int, scale: int, values) -> Path:
-    """Write u, v and T on the given GRIB2 fixed-surface type."""
-    ec = pytest.importorskip("eccodes")
-    sigma_path = path.with_name("sigma_" + path.name)
-    fields = {k: state[k] for k in ("u", "v", "T")}
-    write_grib(sigma_path, fields, sigma=model.sigma, lat=model.lat, lon=model.lon)
-    with open(sigma_path, "rb") as fin, open(path, "wb") as fout:
-        for i in range(3 * NLEV):
-            h = ec.codes_grib_new_from_file(fin)
-            ec.codes_set_long(h, "typeOfFirstFixedSurface", surface)
-            ec.codes_set_long(h, "scaleFactorOfFirstFixedSurface", scale)
-            ec.codes_set_long(h, "scaledValueOfFirstFixedSurface", int(values[i % NLEV]))
-            fout.write(ec.codes_get_message(h))
-            ec.codes_release(h)
     return path
 
 
@@ -189,13 +172,9 @@ def test_convert_fields_to_si_keeps_what_it_does_not_know() -> None:
     assert attrs["T"]["units"] == "degC"
 
 
-@pytest.mark.grib
-@pytest.mark.parametrize("suffix", [".nc", ".grib2"])
 def test_convert_changes_values_together_with_units(
-    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray], suffix: str
+    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray]
 ) -> None:
-    if suffix == ".grib2":
-        pytest.importorskip("eccodes")
     heating = state["T"] * 1.0e-7
     src = _write_nc(
         tmp_path / "src.nc",
@@ -208,15 +187,14 @@ def test_convert_changes_values_together_with_units(
             "forcing_T": (heating * 86400.0, {"units": "K day-1"}),
         },
     )
-    dst = tmp_path / f"dst{suffix}"
+    dst = tmp_path / "dst.nc"
     assert cli_main(["convert", str(src), str(dst)]) == 0
-    data = read_netcdf(dst) if suffix == ".nc" else read_grib(dst)
+    data = read_netcdf(dst)
     for name, expected in {**state, "forcing_T": heating}.items():
         scale = max(1.0e-30, float(np.max(np.abs(expected))))
         np.testing.assert_allclose(data["fields"][name] / scale, expected / scale, atol=1e-6)
-    if suffix == ".nc":
-        units = {name: attrs["units"] for name, attrs in data["var_attrs"].items()}
-        assert units == {"u": "m s-1", "v": "m s-1", "T": "K", "ps": "Pa", "forcing_T": "K s-1"}
+    units = {name: attrs["units"] for name, attrs in data["var_attrs"].items()}
+    assert units == {"u": "m s-1", "v": "m s-1", "T": "K", "ps": "Pa", "forcing_T": "K s-1"}
 
 
 def test_convert_to_netcdf_keeps_units_it_cannot_convert(
@@ -243,49 +221,6 @@ def test_convert_to_netcdf_keeps_units_it_cannot_convert(
     np.testing.assert_array_equal(data["fields"]["T"], state["T"])
 
 
-@pytest.mark.grib
-def test_convert_to_grib_rejects_units_it_cannot_convert(
-    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray], capsys: pytest.CaptureFixture[str]
-) -> None:
-    pytest.importorskip("eccodes")
-    for i, attrs in enumerate(
-        (
-            {"units": "degF"},
-            {"units": "K day-1", "standard_name": "tendency_of_air_temperature"},
-            {"units": "K", "standard_name": "air_potential_temperature"},
-            {"standard_name": "tendency_of_air_temperature"},
-        )
-    ):
-        src = _write_nc(tmp_path / f"src{i}.nc", model, {"T": (state["T"], attrs)})
-        dst = tmp_path / f"dst{i}.grib2"
-        assert cli_main(["convert", str(src), str(dst)]) == 1
-        assert "Cannot write 'T'" in capsys.readouterr().err
-        assert not dst.exists()
-
-
-@pytest.mark.grib
-@pytest.mark.parametrize("suffix", [".nc", ".grib2"])
-@pytest.mark.parametrize(
-    ("surface", "scale", "values", "kind"),
-    [
-        (100, 0, (100000, 70000, 50000, 20000), "isobaric"),
-        (105, 0, (1, 2, 3, 4), "hybrid"),
-        (107, 0, (280, 300, 320, 340), "GRIB2 surface type 107"),
-        (111, 2, (95, 70, 50, 20), "GRIB2 surface type 111"),
-    ],
-)
-def test_convert_rejects_grib_that_is_not_on_sigma_levels(
-    tmp_path: Path, model: DryLBM, state, capsys, suffix: str, surface, scale, values, kind: str
-) -> None:
-    src = _write_grib_levels(tmp_path / "src.grib2", model, state, surface, scale, values)
-    dst = tmp_path / f"dst{suffix}"
-    assert cli_main(["convert", str(src), str(dst)]) == 1
-    assert f"Unsupported vertical coordinate type '{kind}'" in capsys.readouterr().err
-    assert not dst.exists()
-
-
-@pytest.mark.grib
-@pytest.mark.parametrize("suffix", [".nc", ".grib2"])
 @pytest.mark.parametrize(
     ("vertical", "message"),
     [
@@ -296,23 +231,21 @@ def test_convert_rejects_grib_that_is_not_on_sigma_levels(
     ],
 )
 def test_convert_rejects_netcdf_that_is_not_on_sigma_levels(
-    tmp_path: Path, model: DryLBM, state, capsys, suffix: str, vertical, message: str
+    tmp_path: Path, model: DryLBM, state, capsys, vertical, message: str
 ) -> None:
     src = _write_nc(
         tmp_path / "src.nc", model, {"T": (state["T"], {"units": "K"})}, vertical=vertical
     )
-    dst = tmp_path / f"dst{suffix}"
+    dst = tmp_path / "dst.nc"
     assert cli_main(["convert", str(src), str(dst)]) == 1
     assert message in capsys.readouterr().err
     assert not dst.exists()
 
 
-@pytest.mark.grib
 def test_convert_of_surface_fields_needs_no_levels(
     tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray]
 ) -> None:
-    pytest.importorskip("eccodes")
-    src, mid, dst = (tmp_path / name for name in ("a.nc", "b.grib2", "c.nc"))
+    src, mid, dst = (tmp_path / name for name in ("a.nc", "b.nc", "c.nc"))
     write_netcdf(src, {"ps": state["ps"]}, lat=model.lat, lon=model.lon)
     assert cli_main(["convert", str(src), str(mid)]) == 0
     assert cli_main(["convert", str(mid), str(dst)]) == 0
@@ -321,7 +254,6 @@ def test_convert_of_surface_fields_needs_no_levels(
     np.testing.assert_allclose(data["fields"]["ps"], state["ps"], rtol=1e-6)
 
 
-@pytest.mark.grib
 def test_writers_require_sigma_for_3d_fields(
     tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray]
 ) -> None:
@@ -333,12 +265,6 @@ def test_writers_require_sigma_for_3d_fields(
     write_netcdf(out, state, sigma=model.sigma, lat=model.lat, lon=model.lon)
     with DryLBM.from_netcdf(out, truncation=5) as loaded:
         np.testing.assert_array_equal(loaded.get_basic_state()["T"], state["T"])
-
-    pytest.importorskip("eccodes")
-    out = tmp_path / "state.grib2"
-    with pytest.raises(ValueError, match="need their sigma levels"):
-        write_grib(out, state, lat=model.lat, lon=model.lon)
-    assert not out.exists()
 
 
 def test_reading_3d_fields_without_sigma_warns(
@@ -525,36 +451,14 @@ def test_convert_keeps_sigma_levels_the_model_does_not_accept(
     np.testing.assert_array_equal(data["fields"]["T"], state["T"])
 
 
-@pytest.mark.grib
-@pytest.mark.parametrize("surface", [7, 104])  # tropopause, sigma level
-def test_read_grib_takes_ps_from_the_ground_surface(
-    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray], surface: int
-) -> None:
-    ec = pytest.importorskip("eccodes")
-    ground, path = tmp_path / "ps.grib2", tmp_path / "both.grib2"
-    write_grib(ground, {"ps": state["ps"]}, lat=model.lat, lon=model.lon)
-    with open(ground, "rb") as fin, open(path, "wb") as fout:
-        h = ec.codes_grib_new_from_file(fin)
-        fout.write(ec.codes_get_message(h))
-        ec.codes_set_long(h, "typeOfFirstFixedSurface", surface)
-        ec.codes_set_long(h, "scaleFactorOfFirstFixedSurface", 1)
-        ec.codes_set_long(h, "scaledValueOfFirstFixedSurface", 5)
-        ec.codes_set_values(h, state["ps"].ravel() * 0.2)
-        fout.write(ec.codes_get_message(h))
-        ec.codes_release(h)
-    np.testing.assert_allclose(read_grib(path)["fields"]["ps"], state["ps"], rtol=1e-6)
-
-
-@pytest.mark.grib
 def test_convert_accepts_current_cf_name_of_vorticity(
     tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray]
 ) -> None:
-    pytest.importorskip("eccodes")
     attrs = {"units": "s-1", "standard_name": "atmosphere_upward_relative_vorticity"}
     src = _write_nc(tmp_path / "a.nc", model, {"vor": (state["u"] * 1e-6, attrs)})
-    assert cli_main(["convert", str(src), str(tmp_path / "b.grib2")]) == 0
+    assert cli_main(["convert", str(src), str(tmp_path / "b.nc")]) == 0
     np.testing.assert_allclose(
-        read_grib(tmp_path / "b.grib2")["fields"]["vor"], state["u"] * 1e-6, atol=1e-11
+        read_netcdf(tmp_path / "b.nc")["fields"]["vor"], state["u"] * 1e-6, atol=1e-11
     )
 
 
@@ -585,78 +489,6 @@ def test_convert_adds_missing_metadata_of_known_fields(
     attrs = read_netcdf(dst)["var_attrs"]
     assert attrs["u"]["units"] == "m s-1" and attrs["u"]["standard_name"] == "eastward_wind"
     assert attrs["T"]["units"] == "K" and attrs["T"]["standard_name"] == "air_temperature"
-
-
-def _write_with_extra_levels(
-    path: Path, model: DryLBM, fields: Mapping[str, np.ndarray], triplet, surface: int, levels
-) -> Path:
-    """Write ``fields`` on sigma levels plus one more variable on the given levels."""
-    ec = pytest.importorskip("eccodes")
-    first = path.with_name("first_" + path.name)
-    write_grib(first, fields, sigma=model.sigma, lat=model.lat, lon=model.lon)
-    with open(first, "rb") as fin, open(path, "wb") as fout:
-        while (h := ec.codes_grib_new_from_file(fin)) is not None:
-            fout.write(ec.codes_get_message(h))
-            extra = ec.codes_clone(h)
-            ec.codes_release(h)
-        for key, value in zip(
-            ("discipline", "parameterCategory", "parameterNumber"), triplet, strict=False
-        ):
-            ec.codes_set_long(extra, key, value)
-        for scale, level in levels:
-            ec.codes_set_long(extra, "typeOfFirstFixedSurface", surface)
-            ec.codes_set_long(extra, "scaleFactorOfFirstFixedSurface", scale)
-            ec.codes_set_long(extra, "scaledValueOfFirstFixedSurface", level)
-            fout.write(ec.codes_get_message(extra))
-        ec.codes_release(extra)
-    return path
-
-
-@pytest.mark.grib
-@pytest.mark.parametrize("only_ps", [False, True])
-@pytest.mark.parametrize(
-    ("triplet", "surface", "levels"),
-    [
-        ((2, 0, 2), 106, [(1, 0), (1, 1)]),  # soil temperature
-        ((0, 3, 5), 100, [(0, 50000)]),  # one pressure level
-        ((0, 3, 5), 100, [(0, 85000), (0, 70000), (0, 50000), (0, 20000)]),
-        ((0, 2, 8), 104, [(2, 100), (2, 75), (2, 50), (2, 25)]),  # sigma half levels
-    ],
-)
-def test_convert_leaves_out_variables_on_other_levels(
-    tmp_path: Path, model: DryLBM, state, only_ps: bool, triplet, surface: int, levels
-) -> None:
-    fields = {"ps": state["ps"]} if only_ps else state
-    path = _write_with_extra_levels(tmp_path / "a.grib2", model, fields, triplet, surface, levels)
-    dst = tmp_path / "out.nc"
-    if only_ps and surface == 104:
-        assert cli_main(["convert", str(path), str(dst)]) == 0
-        np.testing.assert_allclose(read_netcdf(dst)["sigma"], [1.0, 0.75, 0.5, 0.25])
-        return
-    with pytest.warns(UserWarning, match="not on the sigma levels of the output"):
-        assert cli_main(["convert", str(path), str(dst)]) == 0
-    assert set(read_netcdf(dst)["fields"]) == set(fields)
-    with DryLBM.from_netcdf(dst, truncation=5) as loaded:
-        for name, expected in fields.items():
-            np.testing.assert_allclose(
-                loaded.get_basic_state()[name], expected, rtol=1e-6, atol=1e-5
-            )
-
-
-@pytest.mark.grib
-def test_read_grib_keeps_pressure_levels_next_to_soil_levels(
-    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray]
-) -> None:
-    pressures = (100000, 70000, 50000, 20000)
-    path = _write_grib_levels(tmp_path / "p.grib2", model, state, 100, 0, pressures)
-    soil = _write_with_extra_levels(
-        tmp_path / "s.grib2", model, {"ps": state["ps"]}, (2, 0, 2), 106, [(1, 0), (1, 1)]
-    )
-    both = tmp_path / "both.grib2"
-    both.write_bytes(path.read_bytes() + soil.read_bytes())
-    data = read_grib(both)
-    assert data["levels"].shape == (NLEV,)
-    assert data["attrs"]["vertical_coord_type"] == "isobaric"
 
 
 def test_convert_leaves_out_netcdf_soil_levels(
@@ -726,24 +558,18 @@ def test_xarray_pressure_levels_are_refused_without_an_index(
         DryLBM.from_xarray(ds, truncation=5)
 
 
-@pytest.mark.parametrize("fmt", ["nc", "xarray", pytest.param("grib2", marks=pytest.mark.grib)])
+@pytest.mark.parametrize("fmt", ["nc", "xarray"])
 def test_allow_empty_ignores_unrelated_variables_on_other_levels(
     tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray], fmt: str
 ) -> None:
     """Soil levels of an unused variable say nothing about the file as a whole."""
-    if fmt == "grib2":
-        path = _write_with_extra_levels(
-            tmp_path / "a.grib2", model, {"ps": state["ps"]}, (2, 0, 2), 106, [(1, 0), (1, 1)]
-        )
-        data = read_grib(path)
-    else:
-        import netCDF4
+    import netCDF4
 
-        path = _write_nc(tmp_path / "a.nc", model, {"ps": (state["ps"], {"units": "Pa"})})
-        with netCDF4.Dataset(str(path), "a") as ds:
-            ds.createDimension("z", 3)
-            ds.createVariable("soil", "f8", ("z", "lat", "lon"))[:] = 280.0
-        data = read_netcdf(path)
+    path = _write_nc(tmp_path / "a.nc", model, {"ps": (state["ps"], {"units": "Pa"})})
+    with netCDF4.Dataset(str(path), "a") as ds:
+        ds.createDimension("z", 3)
+        ds.createVariable("soil", "f8", ("z", "lat", "lon"))[:] = 280.0
+    data = read_netcdf(path)
     assert "vertical_coord_type" not in data["attrs"]
     assert len(data["var_vertical_coord_types"]) == 1
     if fmt == "xarray":
@@ -753,88 +579,6 @@ def test_allow_empty_ignores_unrelated_variables_on_other_levels(
         return
     forcing = model.read_forcing(path, allow_empty=True)
     assert all(value is None for value in forcing.values())
-
-
-@pytest.mark.grib
-def test_local_grib_parameters_of_other_centres_are_not_forcing(
-    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray]
-) -> None:
-    """NCEP uses 0/3/192, the number of forcing_ps in OpenLBM files, for sea-level pressure."""
-    ec = pytest.importorskip("eccodes")
-    own = tmp_path / "own.grib2"
-    fields = {"forcing_ps": 1e-3 * state["ps"] / 1e5, "forcing_T": 1e-5 * state["T"] / 300.0}
-    write_grib(own, fields, sigma=model.sigma, lat=model.lat, lon=model.lon)
-    assert set(read_grib(own)["fields"]) == set(fields)
-
-    other = tmp_path / "ncep.grib2"
-    with open(own, "rb") as fin, open(other, "wb") as fout:
-        while (h := ec.codes_grib_new_from_file(fin)) is not None:
-            ec.codes_set_long(h, "centre", 7)
-            fout.write(ec.codes_get_message(h))
-            ec.codes_release(h)
-    assert set(read_grib(other)["fields"]) == {"var_0_3_192", "var_0_0_192"}
-    with pytest.raises(ValueError, match="No recognized forcing"):
-        model.read_forcing(other)
-
-
-@pytest.mark.grib
-@pytest.mark.parametrize("key", ["dataDate", "step"])
-def test_grib_with_several_times_is_refused(
-    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray], key: str
-) -> None:
-    """Messages of a second time used to replace those of the first one silently."""
-    ec = pytest.importorskip("eccodes")
-    value = {"dataDate": 20200102, "step": 6}[key]
-
-    def add(path: Path, source: dict[str, np.ndarray]) -> None:
-        extra = tmp_path / "extra.grib2"
-        write_grib(extra, source, sigma=model.sigma, lat=model.lat, lon=model.lon)
-        with open(extra, "rb") as fin, open(path, "ab") as fout:
-            while (h := ec.codes_grib_new_from_file(fin)) is not None:
-                ec.codes_set_long(h, key, value)
-                fout.write(ec.codes_get_message(h))
-                ec.codes_release(h)
-
-    path = tmp_path / "a.grib2"
-    for fields, name in (
-        (state, "u"),
-        (state, "ps"),
-        ({"forcing_T": 1e-7 * state["T"]}, "forcing_T"),
-    ):
-        write_grib(path, fields, sigma=model.sigma, lat=model.lat, lon=model.lon)
-        add(path, {name: fields[name]})  # an exact copy does no harm
-        assert set(read_grib(path)["fields"]) == set(fields)
-        add(path, {name: 1.01 * fields[name]})
-        with pytest.raises(ValueError, match=f"several different messages for field '{name}'"):
-            read_grib(path)
-
-
-@pytest.mark.grib
-def test_repeated_auxiliary_grib_field_does_not_block_loading(
-    tmp_path: Path, model: DryLBM, state: dict[str, np.ndarray]
-) -> None:
-    """Two different 2 m temperatures next to T on sigma levels are not used and do not matter."""
-    paths = [
-        _write_with_extra_levels(
-            tmp_path / f"{i}.grib2",
-            model,
-            {**state, "ps": state["ps"] + i},
-            (0, 0, 0),
-            103,
-            [(0, 2)],
-        )
-        for i in range(2)
-    ]
-    ec = pytest.importorskip("eccodes")
-    path = tmp_path / "both.grib2"
-    with open(paths[1], "rb") as fin:
-        messages = []
-        while (h := ec.codes_grib_new_from_file(fin)) is not None:
-            messages.append(ec.codes_get_message(h))
-            ec.codes_release(h)
-    assert messages[-1] not in paths[0].read_bytes()
-    path.write_bytes(paths[0].read_bytes() + messages[-1])
-    np.testing.assert_allclose(read_grib(path)["fields"]["T"], state["T"], rtol=1e-6)
 
 
 def test_time_dimension_is_not_called_a_vertical_coordinate(
@@ -1201,51 +945,3 @@ def test_singleton_valid_time_without_coord_retained_netcdf_and_xarray(
     forcing_xr = model.read_forcing_xarray(ds_f)
     np.testing.assert_allclose(forcing_xr["forcing_T"], q_ref)
     np.testing.assert_allclose(forcing_xr["forcing_ps"], fps_ref)
-
-
-@pytest.mark.grib
-@pytest.mark.parametrize("same_levels", [False, True])
-@pytest.mark.parametrize("conflict", ["duplicate", "snapshot"])
-def test_optional_historical_grib_diagnostic_conflicts_are_selection_scoped(
-    tmp_path: Path, model: DryLBM, state, same_levels, conflict
-):
-    """Ignore off-grid optional diagnostics but refuse ambiguous selected W."""
-    ec = pytest.importorskip("eccodes")
-    sigma = model.sigma if same_levels else np.array([1.0, 0.75, 0.5, 0.25])
-    core = tmp_path / "core.grib2"
-    extra = tmp_path / "extra.grib2"
-    write_grib(core, state, sigma=model.sigma, lat=model.lat, lon=model.lon)
-    write_grib(
-        extra,
-        {"W": np.full_like(state["T"], 1e-3)},
-        sigma=sigma,
-        lat=model.lat,
-        lon=model.lon,
-    )
-    with extra.open("rb") as fin, core.open("ab") as fout:
-        i = 0
-        while (h := ec.codes_grib_new_from_file(fin)) is not None:
-            if conflict == "snapshot" and i:
-                ec.codes_set_long(h, "dataDate", 20200102)
-            fout.write(ec.codes_get_message(h))
-            if conflict == "duplicate":
-                ec.codes_set_values(h, np.full(model.nlat * model.nlon, 2e-3))
-                fout.write(ec.codes_get_message(h))
-            ec.codes_release(h)
-            i += 1
-    key = (
-        "var_diagnostic_duplicate_conflicts"
-        if conflict == "duplicate"
-        else "var_snapshot_conflicts"
-    )
-    with pytest.warns(UserWarning, match="Optional GRIB diagnostic fields"):
-        assert "W" in read_grib(core)[key]
-    dst = tmp_path / "converted.nc"
-    with pytest.warns(UserWarning) as rec:
-        status = cli_main(["convert", str(core), str(dst)])
-    if same_levels:
-        assert status != 0 and not dst.exists()
-    else:
-        assert status == 0
-        assert "W" not in read_netcdf(dst)["fields"]
-        assert any("not on the sigma levels of the output" in str(w.message) for w in rec)

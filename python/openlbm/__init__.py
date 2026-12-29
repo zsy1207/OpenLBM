@@ -20,10 +20,8 @@ if TYPE_CHECKING:
     from .io import (
         convert_fields_to_si,
         from_xarray,
-        read_grib,
         read_netcdf,
         to_xarray,
-        write_grib,
         write_netcdf,
     )
     from .model import DryLBM, SolveInfo
@@ -34,15 +32,13 @@ if TYPE_CHECKING:
         regrid_horizontal_to_gaussian,
     )
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "DryLBM": (".model", "DryLBM"),
     "SolveInfo": (".model", "SolveInfo"),
     "read_netcdf": (".io", "read_netcdf"),
     "write_netcdf": (".io", "write_netcdf"),
-    "read_grib": (".io", "read_grib"),
-    "write_grib": (".io", "write_grib"),
     "to_xarray": (".io", "to_xarray"),
     "from_xarray": (".io", "from_xarray"),
     "convert_fields_to_si": (".io", "convert_fields_to_si"),
@@ -85,8 +81,6 @@ __all__ = [
     "find_library",
     "read_netcdf",
     "write_netcdf",
-    "read_grib",
-    "write_grib",
     "to_xarray",
     "from_xarray",
     "convert_fields_to_si",

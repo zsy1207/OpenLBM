@@ -201,27 +201,6 @@ def test_full_benchmark_rejects_invalid_cases_before_writing(
     assert output.read_text(encoding="utf-8") == "previous measured report"
 
 
-def _strip_grib_blocks(code: str) -> str:
-    """Remove GRIB2-specific calls/blocks from a README Python snippet."""
-    lines = code.splitlines()
-    out: list[str] = []
-    skip_indent: int | None = None
-    for line in lines:
-        stripped = line.lstrip()
-        indent = len(line) - len(stripped)
-        if skip_indent is not None:
-            if stripped == "" or indent > skip_indent:
-                continue
-            skip_indent = None
-        if stripped.startswith("with ") and "from_grib(" in stripped:
-            skip_indent = indent
-            continue
-        if any(tok in stripped for tok in (".to_grib(", "write_grib(", "read_grib(")):
-            continue
-        out.append(line)
-    return "\n".join(out) + "\n"
-
-
 _ADDITIONAL_CLI_FLAGS = frozenset({"--vertical-scheme", "--precond-max-bytes", "--pi-damping"})
 
 
@@ -278,34 +257,17 @@ def _extract_readme_additional_cli_commands(readme_text: str) -> list[list[str]]
     return commands
 
 
-def _is_grib_cli_command(tokens: list[str]) -> bool:
-    """Return True if a parsed README CLI command writes or reads a GRIB2 file."""
-    return (
-        len(tokens) >= 2
-        and tokens[0] == "openlbm"
-        and tokens[1] == "convert"
-        and any(arg.lower().endswith((".grib", ".grib2", ".grb")) for arg in tokens[2:])
-    )
-
-
 def _run_readme_cli_commands(
     commands: list[list[str]],
     *,
     cli: list[str],
     cwd: str | Path,
     env: dict[str, str],
-    include_grib: bool,
     additional_commands: list[list[str]] | None = None,
 ) -> None:
     """Execute parsed README CLI commands verbatim in an isolated working directory."""
     ran_basic_state_solve = False
-    ran_grib_convert = False
     for tokens in commands:
-        if _is_grib_cli_command(tokens):
-            if not include_grib:
-                continue
-            ran_grib_convert = True
-
         if tokens[0] == "openlbm":
             cmd = [*cli, *tokens[1:]]
         elif tokens[0] in ("python", "python3"):
@@ -338,12 +300,10 @@ def _run_readme_cli_commands(
     assert (cwd_path / "basic_state.nc").exists()
     assert (cwd_path / "response.nc").exists()
     assert (cwd_path / "transient.nc").exists()
-    if include_grib:
-        assert ran_grib_convert, (
-            "README Command-Line Interface bash block must include a GRIB2 'openlbm convert' command"
-        )
-        resp_grb = cwd_path / "response.grib2"
-        assert resp_grb.exists() and resp_grb.stat().st_size > 0
+    converted = cwd_path / "response_compressed.nc"
+    with xr.open_dataset(cwd_path / "response.nc") as response, xr.open_dataset(converted) as out:
+        np.testing.assert_array_equal(out["T"].values, response["T"].values)
+        assert out["T"].encoding["complevel"] == 6
 
     for tokens in additional_commands or ():
         if tokens[0] == "openlbm":
@@ -386,7 +346,7 @@ def test_readme_python_and_cli_snippets_run() -> None:
                 f"README Python snippet #{idx + 1} must not hardcode POSIX-only '/tmp/' paths"
             )
             proc = subprocess.run(
-                [sys.executable, "-c", _strip_grib_blocks(code)],
+                [sys.executable, "-c", code],
                 check=False,
                 cwd=py_tmpdir,
                 env=env,
@@ -407,7 +367,6 @@ def test_readme_python_and_cli_snippets_run() -> None:
             cli=cli,
             cwd=cli_tmpdir,
             env=env,
-            include_grib=conftest.has_eccodes(),
             additional_commands=additional_cli_commands,
         )
 
@@ -971,50 +930,6 @@ def test_prepare_reanalysis_adversarial_regressions(tmp_path: Path) -> None:
         time_index=1,
     )
     assert matched_out.exists()
-
-
-@pytest.mark.grib
-def test_readme_grib2_snippets_and_cli_convert_run() -> None:
-    """Verify full README Python snippets and CLI bash block (including GRIB2 I/O and `openlbm convert`)."""
-    assert README_MD.exists(), f"Missing README.md: {README_MD}"
-    text = README_MD.read_text(encoding="utf-8")
-
-    py_blocks = re.findall(r"```python\n(.*?)```", text, flags=re.DOTALL)
-    assert len(py_blocks) >= 2, f"Expected >=2 Python snippets in README.md, found {len(py_blocks)}"
-    cli_commands = _extract_readme_cli_commands(text)
-    additional_cli_commands = _extract_readme_additional_cli_commands(text)
-
-    cli = resolve_openlbm_cli()
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    with tempfile.TemporaryDirectory() as py_tmpdir:
-        for idx, code in enumerate(py_blocks):
-            assert "/tmp/" not in code, (
-                f"README Python snippet #{idx + 1} must not hardcode POSIX-only '/tmp/' paths"
-            )
-            proc = subprocess.run(
-                [sys.executable, "-c", code],
-                check=False,
-                cwd=py_tmpdir,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            assert proc.returncode == 0, (
-                f"README Python snippet #{idx + 1} (with GRIB2) failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-            )
-            assert "Input metadata is missing" not in proc.stderr, (
-                f"README Python snippet #{idx + 1} (with GRIB2) emitted unexpected legacy fallback warning:\n{proc.stderr}"
-            )
-
-    with tempfile.TemporaryDirectory() as cli_tmpdir:
-        _run_readme_cli_commands(
-            cli_commands,
-            cli=cli,
-            cwd=cli_tmpdir,
-            env=env,
-            include_grib=True,
-            additional_commands=additional_cli_commands,
-        )
 
 
 def _import_benchmark_modules():

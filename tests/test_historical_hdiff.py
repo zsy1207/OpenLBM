@@ -198,18 +198,6 @@ def test_historical_mode_metadata_roundtrip(tmp_path):
             assert restored.hdiff_momentum_mode == HdiffMomentumMode.SHIFTED
 
 
-def test_historical_mode_grib_requires_explicit_reimport(tmp_path):
-    pytest.importorskip("eccodes")
-    fn = tmp_path / "basic.grib2"
-    with DryLBM(3, 2, hdiff_momentum_mode="historical_shifted") as model:
-        with pytest.warns(UserWarning, match="hdiff_momentum_mode='historical_shifted'"):
-            model.to_grib(fn)
-    with DryLBM.from_grib(fn, truncation=3) as restored:
-        assert restored.hdiff_momentum_mode == HdiffMomentumMode.LEGACY
-    with DryLBM.from_grib(fn, truncation=3, hdiff_momentum_mode="historical_shifted") as restored:
-        assert restored.hdiff_momentum_mode == HdiffMomentumMode.HISTORICAL_SHIFTED
-
-
 def test_cli_historical_shifted_selects_n2_momentum_rate(tmp_path):
     pytest.importorskip("netCDF4")
     from openlbm.cli import main

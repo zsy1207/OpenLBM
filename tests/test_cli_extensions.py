@@ -13,7 +13,7 @@ import pytest
 import xarray as xr
 from conftest import resolve_openlbm_cli
 from openlbm import DryLBM, prepare_basic_state, reanalysis
-from openlbm.io import read_netcdf, write_grib, write_netcdf
+from openlbm.io import read_netcdf, write_netcdf
 
 
 def _clean_env() -> dict[str, str]:
@@ -493,47 +493,6 @@ def test_cli_info_file_netcdf_and_non_si_advisories(tmp_path: Path) -> None:
         )
         assert proc_bad.returncode != 0
         assert "Cannot specify -T/--truncation or -L/--nlev" in proc_bad.stderr
-
-
-@pytest.mark.grib
-def test_cli_info_file_grib2(tmp_path: Path) -> None:
-    """openlbm info <file.grib2> reports GRIB2 metadata and valid JSON."""
-    pytest.importorskip("eccodes")
-    cli = resolve_openlbm_cli()
-    env = _clean_env()
-
-    with DryLBM(truncation=5, nlev=4) as model:
-        bs = model.get_basic_state()
-        grib_path = tmp_path / "basic.grib2"
-        write_grib(grib_path, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
-
-    proc_txt = subprocess.run(
-        [*cli, "info", str(grib_path)],
-        check=False,
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert proc_txt.returncode == 0, f"STDOUT:\n{proc_txt.stdout}\nSTDERR:\n{proc_txt.stderr}"
-    assert "GRIB2" in proc_txt.stdout
-    assert "sigma=" in proc_txt.stdout
-
-    proc_json = subprocess.run(
-        [*cli, "info", str(grib_path), "--json"],
-        check=False,
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert proc_json.returncode == 0, f"STDOUT:\n{proc_json.stdout}\nSTDERR:\n{proc_json.stderr}"
-    payload = json.loads(proc_json.stdout)
-    assert payload["format"] == "GRIB2"
-    assert payload["vertical_coord_type"] == "sigma"
-    assert payload["grid"]["nlev"] == 4
-    assert payload["variables"]["T"]["units"] == "K"
-    assert payload["non_si_advisories"] == []
 
 
 def test_cli_info_synthetic_backward_compat_and_lazy_import(tmp_path: Path) -> None:

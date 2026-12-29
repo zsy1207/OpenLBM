@@ -4,8 +4,8 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "openlbm"
-version = "1.0.1"
-description = "High-performance C++20/Python Dry Linear Baroclinic Model (LBM) with matrix-free Krylov solver and NetCDF/GRIB2 I/O"
+version = "1.1.0"
+description = "High-performance C++20/Python Dry Linear Baroclinic Model (LBM) with matrix-free Krylov solver and NetCDF I/O"
 readme = "README.md"
 license = {file = "LICENSE"}
 authors = [{name = "zsy1207"}]
@@ -17,7 +17,6 @@ keywords = [
     "lbm",
     "spectral-model",
     "netcdf",
-    "grib2",
 ]
 classifiers = [
     "Intended Audience :: Science/Research",
@@ -31,6 +30,8 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Scientific/Engineering :: Atmospheric Science",
     "Topic :: Scientific/Engineering :: Physics",
 ]
@@ -55,13 +56,11 @@ dev = ["pytest>=7.0", "ruff==0.17.6", "clang-format==18.1.8", "mypy==2.4.1", "pr
 [tool.dynamic-metadata.default]
 python = ">=3.10"
 dependencies = ["numpy>=1.24", "netCDF4>=1.6", "xarray>=2023.1"]
-grib = "eccodes>=2.43.0"
 aim = "scipy>=1.10"
 
 [tool.dynamic-metadata.manylinux2014]
-# The last ecCodes wheel bundling a native glibc 2.17 library covers CPython
-# through 3.12. Newer NumPy, pandas and netCDF4 releases require a newer libc.
-python = ">=3.10,<3.13"
+# NumPy, pandas and netCDF4 provide glibc 2.17 wheels through CPython 3.13.
+python = ">=3.10,<3.14"
 dependencies = [
     "numpy>=1.24,<2.3",
     "netCDF4>=1.6,<=1.7.2",
@@ -69,7 +68,6 @@ dependencies = [
     "xarray>=2023.1",
     "pandas>=2.1,<=2.3.2",
 ]
-grib = "eccodes==2.38.3"
 aim = "scipy>=1.10,<1.17"
 
 [tool.scikit-build]
@@ -81,9 +79,6 @@ wheel.license-files = ["LICENSE", "NOTICE", "licenses/GCC-COPYING3", "licenses/G
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = [
-    "grib: tests requiring ecCodes for GRIB2 I/O",
-]
 
 [tool.ruff]
 target-version = "py310"
@@ -108,10 +103,10 @@ select = [
 # Test fixtures embed C/C++ and Python snippets, regexes and diagnostic strings
 # that must not be rewritten merely to fit the formatter's line length.
 "tests/*.py" = ["S101", "S108", "S603", "S607", "E501"]
-"tests/conftest.py" = ["E402", "BLE001"] # path setup and ecCodes probe
+"tests/conftest.py" = ["E402"] # path setup
 "tests/test_benchmarks_and_readme.py" = ["S102"] # embedded test code
 "tests/test_smoke_test_wheel.py" = ["S102", "RUF043"] # embedded code and existing regexes
-"tests/test_io.py" = ["RUF043", "PLW0108"] # existing regexes and callable stubs
+"tests/test_io.py" = ["RUF043"] # existing regexes
 "tests/test_io_units_and_levels.py" = ["RUF043"] # existing regexes
 "tests/test_package.py" = ["BLE001"] # test cleanup fallback
 "benchmarks/benchmark_openlbm.py" = ["S603", "S607", "E501", "E402", "EXE001", "BLE001", "S110", "PLW2901"]
@@ -131,8 +126,6 @@ module = [
     "capstone.*",
     "cftime",
     "cftime.*",
-    "eccodes",
-    "eccodes.*",
     "netCDF4",
     "netCDF4.*",
     "numpy",

@@ -9,11 +9,10 @@ def dynamic_metadata(settings: Mapping[str, Any], project: Mapping[str, Any]) ->
     profile = settings["manylinux2014" if os.getenv("OPENLBM_MANYLINUX2014") == "1" else "default"]
     return {
         "requires-python": profile["python"],
-        "dependencies": [*profile["dependencies"], profile["grib"]],
+        "dependencies": list(profile["dependencies"]),
         "optional-dependencies": {
-            # Keep the existing extra names even though xarray and GRIB are defaults.
+            # Keep the xarray extra for existing install commands.
             "xarray": ["xarray>=2023.1"],
-            "grib": [profile["grib"]],
             "aim": [profile["aim"]],
             "dev": [*settings["dev"], profile["aim"]],
         },

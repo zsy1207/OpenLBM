@@ -144,18 +144,11 @@ def _c_int_range(min_value: int, max_value: int = _INT32_MAX) -> Callable[[str],
     return _parse
 
 
-def _read_any(path: Path):
-    from .io import is_grib_path, read_grib, read_netcdf
-
-    return read_grib(path) if is_grib_path(path) else read_netcdf(path)
-
-
 def _read_netcdf_for_convert(
     path: Path,
     *,
-    to_grib: bool,
     time_index: int | None,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
+) -> dict[str, Any]:
     """Read NetCDF4 input for ``openlbm convert`` using metadata-first filtering and slicing."""
     import numpy as np
 
@@ -168,7 +161,6 @@ def _read_netcdf_for_convert(
         _DatasetByteBudget,
         _detect_cf_vertical_coord_type,
         _discover_alt_vertical_coords,
-        _has_numeric_dtype,
         _inspect_field_vertical_coords,
         _inspect_netcdf_data_vars,
         _io_coordinate_info,
@@ -300,9 +292,7 @@ def _read_netcdf_for_convert(
                     raw_shape = meta_shapes[name]
                     check_shape = (
                         raw_shape[1:]
-                        if has_time[name]
-                        and raw_shape[0] > 0
-                        and (time_index is not None or to_grib)
+                        if has_time[name] and raw_shape[0] > 0 and time_index is not None
                         else raw_shape
                     )
                     bomb_budget.charge(name, ds.variables[name], shape=check_shape)
@@ -357,56 +347,15 @@ def _read_netcdf_for_convert(
                 )
 
         time_slices: dict[str, int] | None = None
-        pre_sliced: dict[str, Any] | None = None
-        if time_bearing and ntime is not None and ntime > 0 and (time_index is not None or to_grib):
-            idx = -1 if time_index is None else time_index
-            resolved_idx = idx + ntime if idx < 0 else idx
+        if ntime is not None and time_index is not None:
+            resolved_idx = time_index + ntime if time_index < 0 else time_index
             time_slices = {name: resolved_idx for name in time_bearing}
-            pre_sliced = {
-                "time_bearing": time_bearing,
-                "ntime": ntime,
-                "resolved_idx": resolved_idx,
-            }
 
         data = _read_netcdf_dataset(
             ds,
             variables=kept_names,
             time_slices=time_slices,
         )
-        if to_grib and pre_sliced is not None and not data.get("time_coords"):
-            var_time_dims = data.get("var_time_dims") or {}
-            var_time_coord_keys = data.get("var_time_coord_keys") or {}
-            grib_time_coords: dict[str, dict[str, Any]] = {}
-            for name in sorted(time_bearing):
-                tinfo = var_time_dims.get(name)
-                if tinfo is None:
-                    continue
-                tdim, _tlen = tinfo
-                for tkey in var_time_coord_keys.get(name, (tdim,)):
-                    if tkey in grib_time_coords:
-                        continue
-                    tvar = ds.variables.get(tkey)
-                    if tvar is None or tuple(getattr(tvar, "dimensions", ())) != (tdim,):
-                        continue
-                    tattrs = _nc_attrs(tvar)
-                    tdims = tuple(getattr(tvar, "dimensions", ()))
-                    if _has_numeric_dtype(tvar):
-                        budget.charge(tkey, tvar)
-                        grib_time_coords[tkey] = {
-                            "values": _unmask_float64(tvar[:]),
-                            "attrs": tattrs,
-                            "kind": "numeric",
-                            "dims": tdims,
-                        }
-                    else:
-                        grib_time_coords[tkey] = {
-                            "values": None,
-                            "attrs": tattrs,
-                            "kind": "non_numeric",
-                            "dims": tdims,
-                        }
-            if grib_time_coords:
-                data["time_coords"] = grib_time_coords
 
     if (
         meta_vtype_derived
@@ -426,7 +375,7 @@ def _read_netcdf_for_convert(
             UserWarning,
             stacklevel=2,
         )
-    return data, pre_sliced
+    return data
 
 
 def _has_leading_time_axis(name: str, arr: np.ndarray, data: Mapping[str, Any]) -> bool:
@@ -459,10 +408,9 @@ def _select_sigma_fields(
     import numpy as np
 
     from .io import _DRY_DIAGNOSTIC_FIELDS, _known_role
-    from .model import _resolve_selected_sigma, _validate_vertical_coord_types
+    from .model import _validate_vertical_coord_types
 
     level_types = data.get("var_vertical_coord_types") or {}
-    var_sigma = data.get("var_sigma") or {}
 
     def validate_level_types(names: list[str]) -> None:
         _validate_vertical_coord_types(
@@ -484,17 +432,6 @@ def _select_sigma_fields(
     sigma = data.get("sigma")
     if model_3d:
         validate_level_types(model_3d)
-        selected_3d = {
-            n: (
-                fields[n][0]
-                if fields[n].shape[0] > 0
-                else np.empty(fields[n].shape[1:], dtype=fields[n].dtype)
-            )
-            if has_time[n]
-            else fields[n]
-            for n in model_3d
-        }
-        sigma = _resolve_selected_sigma(sigma, selected_3d, var_sigma)
         if sigma is None:
             raise ValueError(f"Cannot convert 3D variable(s) {model_3d}: no sigma levels found")
     if sigma is not None:
@@ -510,13 +447,11 @@ def _select_sigma_fields(
     def fits(name: str) -> bool:
         if spatial_ndim[name] != 3 or name in model_3d:
             return spatial_ndim[name] >= 2
-        own = np.asarray(var_sigma.get(name, sigma), dtype=np.float64)
         vshape = fields[name].shape[1:2] if has_time[name] else fields[name].shape[:1]
         return (
             sigma is not None
             and str(level_types.get(name) or "sigma").strip().lower() == "sigma"
-            and own.shape == sigma.shape == vshape
-            and np.allclose(own, sigma, rtol=0.0, atol=1e-12)
+            and sigma.shape == vshape
         )
 
     kept = {name: arr for name, arr in fields.items() if fits(name)}
@@ -554,35 +489,14 @@ def _select_sigma_fields(
     }
 
 
-def _prepare_conversion(data: Mapping[str, Any], to_grib: bool) -> dict[str, Any]:
-    """Convert known fields to SI units and reject data that does not fit the output."""
-    from .io import (
-        FIELD_META,
-        _contradicts_field,
-        _decode_str_attr,
-        _is_si_unit,
-        convert_fields_to_si,
-    )
+def _prepare_conversion(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Select fields on the output grid and convert known fields to SI units."""
+    from .io import convert_fields_to_si
 
     raw_var_attrs = data.get("var_attrs") or {}
     output = _select_sigma_fields(data, data["fields"], raw_var_attrs)
     fields, var_attrs = convert_fields_to_si(output["fields"], raw_var_attrs)
     output = {**output, "fields": fields}
-    if to_grib:
-        # A GRIB2 parameter implies its quantity and units.
-        for name in fields:
-            if _contradicts_field(name, var_attrs.get(name, {})):
-                raise ValueError(
-                    f"Cannot write '{name}' to GRIB2: its standard_name "
-                    f"{var_attrs[name]['standard_name']!r} is a different quantity"
-                )
-            units = _decode_str_attr(var_attrs.get(name, {}).get("units"))
-            expected = FIELD_META[name]["units"] if name in FIELD_META else None
-            if units is not None and expected is not None and not _is_si_unit(units, expected):
-                raise ValueError(
-                    f"Cannot write '{name}' with units {units!r} to GRIB2, "
-                    f"which stores it in {expected!r}"
-                )
     for name, arr in fields.items():
         if arr is not data["fields"][name]:
             print(
@@ -590,27 +504,6 @@ def _prepare_conversion(data: Mapping[str, Any], to_grib: bool) -> dict[str, Any
                 f"to {var_attrs[name]['units']}"
             )
     return {**data, **output, "var_attrs": var_attrs}
-
-
-def _validate_grib_netcdf_compression_flags(
-    *,
-    zlib: bool,
-    complevel: int,
-    shuffle: bool,
-) -> None:
-    non_default: list[str] = []
-    if zlib is not True:
-        non_default.append("--no-zlib")
-    if complevel != 4:
-        non_default.append(f"--complevel={complevel}")
-    if shuffle is not True:
-        non_default.append("--no-shuffle")
-    if non_default:
-        flags_str = ", ".join(non_default)
-        raise ValueError(
-            f"NetCDF4 compression option(s) ({flags_str}) are only supported for "
-            "NetCDF4 output; GRIB2 output does not support NetCDF4 compression options"
-        )
 
 
 def _add_netcdf_compression_args(subparser: argparse.ArgumentParser) -> None:
@@ -634,29 +527,21 @@ def _add_netcdf_compression_args(subparser: argparse.ArgumentParser) -> None:
     )
 
 
-def _write_any(
+def _write_converted_netcdf(
     path: Path,
-    data,
+    data: Mapping[str, Any],
     *,
-    time_index: int | None = None,
-    dropped_attrs: list[str] | None = None,
-    pre_sliced: Mapping[str, Any] | None = None,
-    zlib: bool = True,
-    complevel: int = 4,
-    shuffle: bool = True,
-) -> bool:
-    import numpy as np
-
+    zlib: bool,
+    complevel: int,
+    shuffle: bool,
+) -> None:
     from .io import (
         _normalize_cf_time_for_write,
         _resolve_selected_time_coord,
         _validate_damping_profile_metadata,
         _validate_io_field_axes,
-        is_grib_path,
-        write_grib,
         write_netcdf,
     )
-    from .model import _check_grib_nonroundtrippable_config
 
     _validate_io_field_axes(data, tuple(data["fields"]), allow_time_axis=True)
     damping_profiles = data.get("damping_profiles") or {}
@@ -665,145 +550,26 @@ def _write_any(
         tuple(pname for pname, val in damping_profiles.items() if val is not None),
     )
     fields: Mapping[str, np.ndarray] = data["fields"]
-    if pre_sliced is not None:
-        time_bearing: set[str] = set()
-        ntime: int | None = None
-    else:
-        time_bearing = {
-            name for name, arr in fields.items() if _has_leading_time_axis(name, arr, data)
-        }
-        if time_index is not None and not time_bearing:
-            raise ValueError(
-                f"--time-index={time_index} cannot be applied to non-trajectory input "
-                "without a time dimension"
-            )
-
-        ntime = None
-        if time_bearing:
-            ntimes = {int(fields[name].shape[0]) for name in time_bearing}
-            if len(ntimes) > 1:
-                raise ValueError(
-                    f"Time-varying fields have inconsistent time lengths: {sorted(ntimes)}"
-                )
-            ntime = next(iter(ntimes))
-            if time_index is not None and (time_index < -ntime or time_index >= ntime):
-                raise ValueError(
-                    f"--time-index={time_index} is out of bounds for trajectory with "
-                    f"{ntime} time step(s) (valid range: {-ntime} to {ntime - 1})"
-                )
-
-    if is_grib_path(path):
-        _validate_grib_netcdf_compression_flags(
-            zlib=zlib,
-            complevel=complevel,
-            shuffle=shuffle,
-        )
-        attrs = data.get("attrs") or {}
-        flags = _check_grib_nonroundtrippable_config(
-            vertical_scheme=attrs.get("vertical_scheme"),
-            hdiff_momentum_mode=attrs.get("hdiff_momentum_mode"),
-            sigma=data.get("sigma"),
-            sigma_half=data.get("sigma_half"),
-            damping_preset=attrs.get("damping_preset"),
-            hdiff_order=attrs.get("hdiff_order"),
-            hdiff_efold_sec=attrs.get("hdiff_efold_sec"),
-            pi_damping=attrs.get("pi_damping"),
-            damping_profiles=damping_profiles,
-        )
-        warned = False
-        if any(flags.values()):
-            msg = (
-                "GRIB2 output does not store vertical_scheme, sigma_half interfaces, "
-                "hdiff_momentum_mode, or damping/hyper-diffusion settings; pass these "
-                "options explicitly in Python (e.g. vertical_scheme / sigma_half / "
-                "hdiff_momentum_mode) or in the CLI (--vertical-scheme / "
-                "--hdiff-momentum-mode / --damping-preset / --hdiff-order / "
-                "--hdiff-efold-sec / --pi-damping) when importing from GRIB2, "
-                "or use NetCDF4 for lossless configuration round-trips."
-            )
-            if dropped_attrs:
-                msg = (
-                    f"{msg} GRIB2 format also drops custom global attributes: "
-                    f"{', '.join(dropped_attrs)}."
-                )
-            warnings.warn(msg, UserWarning, stacklevel=2)
-            warned = True
-        out_fields: Mapping[str, np.ndarray] = fields
-        if pre_sliced is not None:
-            grib_time_bearing = pre_sliced["time_bearing"]
-            grib_ntime = int(pre_sliced["ntime"])
-            resolved_idx = int(pre_sliced["resolved_idx"])
-        elif time_bearing and ntime is not None:
-            grib_time_bearing = time_bearing
-            grib_ntime = ntime
-            idx = -1 if time_index is None else time_index
-            resolved_idx = idx + grib_ntime if idx < 0 else idx
-        else:
-            grib_time_bearing = set()
-            grib_ntime = 0
-            resolved_idx = 0
-
-        if grib_time_bearing and grib_ntime > 0:
-            raw_time, raw_time_attrs = _resolve_selected_time_coord(
-                data, grib_time_bearing, allow_missing=True
-            )
-            time_arr, _, _ = _normalize_cf_time_for_write(raw_time, raw_time_attrs)
-            if time_index is None:
-                snap_desc = (
-                    f"final snapshot (t={float(time_arr[resolved_idx]):g}s)"
-                    if time_arr is not None and len(time_arr) == grib_ntime
-                    else f"final snapshot (index {resolved_idx})"
-                )
-            else:
-                snap_desc = (
-                    f"snapshot {time_index} (t={float(time_arr[resolved_idx]):g}s)"
-                    if time_arr is not None and len(time_arr) == grib_ntime
-                    else f"snapshot {time_index}"
-                )
-            warnings.warn(
-                f"GRIB2 output does not support multi-step trajectories ({grib_ntime} time steps); "
-                f"writing only the {snap_desc}. "
-                "Use NetCDF4 output to preserve the full trajectory and time coordinate.",
-                UserWarning,
-                stacklevel=2,
-            )
-            if pre_sliced is None:
-                out_fields = {
-                    name: np.ascontiguousarray(arr[resolved_idx])
-                    if name in grib_time_bearing
-                    else arr
-                    for name, arr in fields.items()
-                }
-        write_grib(path, out_fields, sigma=data["sigma"], lat=data["lat"], lon=data["lon"])
-        return warned
+    # Snapshot selection has already been applied by the NetCDF reader.
+    time_bearing = {name for name, arr in fields.items() if _has_leading_time_axis(name, arr, data)}
+    nc_time = None
     nc_time_origin: str | None = None
     nc_calendar = "proleptic_gregorian"
     nc_var_dims: dict[str, tuple[str, ...]] | None = None
-    if time_bearing and ntime is not None and time_index is not None:
-        resolved_idx = time_index + ntime if time_index < 0 else time_index
-        nc_fields: Mapping[str, np.ndarray] = {
-            name: np.ascontiguousarray(arr[resolved_idx]) if name in time_bearing else arr
+    if time_bearing:
+        raw_time, raw_time_attrs = _resolve_selected_time_coord(data, time_bearing)
+        nc_time, nc_time_origin, nc_calendar = _normalize_cf_time_for_write(
+            raw_time, raw_time_attrs
+        )
+        nc_var_dims = {
+            name: (("time", "sigma", "lat", "lon") if arr.ndim == 4 else ("time", "lat", "lon"))
+            if name in time_bearing
+            else (("sigma", "lat", "lon") if arr.ndim == 3 else ("lat", "lon"))
             for name, arr in fields.items()
         }
-        nc_time = None
-    else:
-        nc_fields = fields
-        if time_bearing:
-            raw_time, raw_time_attrs = _resolve_selected_time_coord(data, time_bearing)
-            nc_time, nc_time_origin, nc_calendar = _normalize_cf_time_for_write(
-                raw_time, raw_time_attrs
-            )
-            nc_var_dims = {
-                name: (("time", "sigma", "lat", "lon") if arr.ndim == 4 else ("time", "lat", "lon"))
-                if name in time_bearing
-                else (("sigma", "lat", "lon") if arr.ndim == 3 else ("lat", "lon"))
-                for name, arr in nc_fields.items()
-            }
-        else:
-            nc_time = None
     write_netcdf(
         path,
-        nc_fields,
+        fields,
         sigma=data["sigma"],
         sigma_half=data.get("sigma_half"),
         lat=data["lat"],
@@ -819,42 +585,6 @@ def _write_any(
         complevel=complevel,
         shuffle=shuffle,
     )
-    return False
-
-
-def _write_model_output(
-    model: DryLBM,
-    path: Path,
-    result: Mapping[str, Any],
-    *,
-    time_origin: str | None = None,
-    zlib: bool = True,
-    complevel: int = 4,
-    shuffle: bool = True,
-) -> None:
-    from .io import is_grib_path
-
-    if is_grib_path(path):
-        if time_origin is not None:
-            raise ValueError(
-                "--time-origin is only supported for NetCDF4 output; "
-                "GRIB2 output does not support time_origin"
-            )
-        _validate_grib_netcdf_compression_flags(
-            zlib=zlib,
-            complevel=complevel,
-            shuffle=shuffle,
-        )
-        model.to_grib(path, result)
-    else:
-        model.to_netcdf(
-            path,
-            result,
-            time_origin=time_origin,
-            zlib=zlib,
-            complevel=complevel,
-            shuffle=shuffle,
-        )
 
 
 def _add_model_run_args(
@@ -876,17 +606,15 @@ def _add_model_run_args(
         default=None,
         help="Number of vertical sigma levels (taken from --basic-state, else 20)",
     )
-    subparser.add_argument(
-        "--basic-state", type=Path, default=None, help="NetCDF or GRIB2 basic state"
-    )
+    subparser.add_argument("--basic-state", type=Path, default=None, help="NetCDF basic state")
     subparser.add_argument(
         "--forcing",
         type=Path,
         required=forcing_required,
         default=None,
-        help="NetCDF or GRIB2 forcing file",
+        help="NetCDF forcing file",
     )
-    subparser.add_argument("--output", type=Path, required=True, help="Output NetCDF or GRIB2 path")
+    subparser.add_argument("--output", type=Path, required=True, help="Output NetCDF path")
     subparser.add_argument(
         "--spectral-truncate",
         action="store_true",
@@ -1002,7 +730,6 @@ def _open_model(
     transient_only: bool = False,
     convert_units: bool = False,
 ) -> DryLBM:
-    from .io import is_grib_path
     from .model import DryLBM
 
     extra_kwargs: dict[str, Any] = {}
@@ -1028,16 +755,6 @@ def _open_model(
             raise ValueError(
                 "Cannot specify -L/--nlev together with --basic-state; "
                 "vertical levels are taken from the basic state file"
-            )
-        if is_grib_path(basic_state):
-            return DryLBM.from_grib(
-                basic_state,
-                truncation=truncation,
-                num_threads=num_threads,
-                spectral_truncate=spectral_truncate,
-                warn_subtruncation=False,
-                convert_units=convert_units,
-                **extra_kwargs,
             )
         return DryLBM.from_netcdf(
             basic_state,
@@ -1096,17 +813,14 @@ def _inspect_file_metadata(path: Path) -> dict[str, Any]:
     from .io import (
         FIELD_META,
         _decode_str_attr,
-        _inspect_grib_metadata,
         _inspect_netcdf_metadata,
         _is_si_unit,
         _known_role,
         _parse_unit,
-        is_grib_path,
     )
     from .model import _resolve_io_truncation
 
-    grib = is_grib_path(path)
-    meta = _inspect_grib_metadata(path) if grib else _inspect_netcdf_metadata(path)
+    meta = _inspect_netcdf_metadata(path)
     attrs: Mapping[str, Any] = meta["attrs"]
     nlat: int | None = meta["nlat"]
     nlon: int | None = meta["nlon"]
@@ -1139,10 +853,7 @@ def _inspect_file_metadata(path: Path) -> dict[str, Any]:
     for name, vmeta in raw_vars.items():
         vattrs: Mapping[str, Any] = vmeta.get("attrs") or {}
         role = _known_role(name, vattrs)
-        raw_units = _decode_str_attr(vattrs.get("units"))
-        units = raw_units
-        if grib and units is None and role is not None and role in FIELD_META:
-            units = FIELD_META[role]["units"]
+        units = _decode_str_attr(vattrs.get("units"))
         standard_name = _decode_str_attr(vattrs.get("standard_name"))
         expected_si = FIELD_META[role]["units"] if role is not None and role in FIELD_META else None
         requires_convert = False
@@ -1602,73 +1313,35 @@ def _run_command(args: argparse.Namespace) -> int:
                 )
         return 0
 
+    if args.output is not None:
+        from .io import _netcdf_path
+
+        _netcdf_path(args.output)
+
     if args.cmd == "prepare":
         return _run_prepare_command(args)
 
     if args.cmd == "convert":
-        from .io import is_grib_path
-
-        to_grib = is_grib_path(args.output)
-        if to_grib:
-            _validate_grib_netcdf_compression_flags(
-                zlib=args.zlib,
-                complevel=args.complevel,
-                shuffle=args.shuffle,
-            )
-        pre_sliced: dict[str, Any] | None = None
-        if is_grib_path(args.input):
-            raw_data = _read_any(args.input)
-        else:
-            raw_data, pre_sliced = _read_netcdf_for_convert(
-                args.input,
-                to_grib=to_grib,
-                time_index=args.time_index,
-            )
-        data = _prepare_conversion(raw_data, to_grib)
-        dropped_attrs = (
-            sorted(k for k in (data.get("attrs") or {}) if k not in {"Conventions", "source"})
-            if not is_grib_path(args.input) and to_grib
-            else None
-        )
-        warned = _write_any(
+        raw_data = _read_netcdf_for_convert(args.input, time_index=args.time_index)
+        _write_converted_netcdf(
             args.output,
-            data,
-            time_index=args.time_index,
-            dropped_attrs=dropped_attrs,
-            pre_sliced=pre_sliced,
+            _prepare_conversion(raw_data),
             zlib=args.zlib,
             complevel=args.complevel,
             shuffle=args.shuffle,
         )
-        if not warned and dropped_attrs:
-            print(
-                f"openlbm: warning: GRIB2 format drops custom global attributes: "
-                f"{', '.join(dropped_attrs)}",
-                file=sys.stderr,
-            )
         print(f"Converted {args.input} -> {args.output}")
         return 0
 
     if args.cmd in ("solve", "integrate"):
         import numpy as np
 
-        from .io import DEFAULT_MAX_IO_BYTES, is_grib_path
+        from .io import DEFAULT_MAX_IO_BYTES
         from .model import _format_sim_time, _supports_transient_only_native
 
         if args.cmd == "integrate" and args.forcing is None and args.initial_state is None:
             raise ValueError(
                 "openlbm integrate requires at least one of --forcing or --initial-state"
-            )
-        if args.cmd == "integrate" and args.time_origin is not None and is_grib_path(args.output):
-            raise ValueError(
-                "--time-origin is only supported for NetCDF4 output; "
-                "GRIB2 output does not support time_origin"
-            )
-        if is_grib_path(args.output):
-            _validate_grib_netcdf_compression_flags(
-                zlib=args.zlib,
-                complevel=args.complevel,
-                shuffle=args.shuffle,
             )
         with _open_model(
             args.basic_state,
@@ -1818,8 +1491,7 @@ def _run_command(args: argparse.Namespace) -> int:
                     f"hdiff_momentum_mode={model.hdiff_momentum_mode.name.lower()}, "
                     f"elapsed={info.elapsed_sec:.3f}s -> {args.output}"
                 )
-            _write_model_output(
-                model,
+            model.to_netcdf(
                 args.output,
                 res,
                 time_origin=args.time_origin if args.cmd == "integrate" else None,
@@ -1861,14 +1533,14 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_info = sub.add_parser(
-        "info", help="Display model configuration/memory footprint or inspect a NetCDF4/GRIB2 file"
+        "info", help="Display model configuration/memory footprint or inspect a NetCDF4 file"
     )
     p_info.add_argument(
         "file",
         nargs="?",
         type=Path,
         default=None,
-        help="Optional NetCDF4 or GRIB2 file to inspect",
+        help="Optional NetCDF4 file to inspect",
     )
     p_info.add_argument(
         "-T", "--truncation", type=int, default=None, help="Spectral truncation (default: 21)"
@@ -1925,7 +1597,7 @@ def main(argv: list[str] | None = None) -> int:
         "--initial-state",
         type=Path,
         default=None,
-        help="NetCDF or GRIB2 initial perturbation state",
+        help="NetCDF initial perturbation state",
     )
     p_int.add_argument(
         "--time-index",
@@ -1964,17 +1636,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Maximum byte budget for multi-step trajectory arrays (default: 512 MiB)",
     )
 
-    p_conv = sub.add_parser("convert", help="Convert between NetCDF4 and GRIB2")
+    p_conv = sub.add_parser(
+        "convert", help="Convert NetCDF fields to SI units or extract a time step"
+    )
     p_conv.add_argument("input", type=Path)
     p_conv.add_argument("output", type=Path)
     p_conv.add_argument(
         "--time-index",
         type=int,
         default=None,
-        help=(
-            "Time index to extract from a multi-step trajectory "
-            "(default: preserve all steps for NetCDF4, final snapshot for GRIB2)"
-        ),
+        help="Time index to extract from a multi-step trajectory (default: preserve all steps)",
     )
     _add_netcdf_compression_args(p_conv)
 

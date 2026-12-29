@@ -223,16 +223,14 @@ def test_transient_only_requires_native_symbol(monkeypatch: pytest.MonkeyPatch) 
         assert not regular.transient_only
 
 
-@pytest.mark.parametrize("fmt", ["xarray", "netcdf", "grib"])
+@pytest.mark.parametrize("fmt", ["xarray", "netcdf"])
 def test_transient_only_reload_requires_explicit_runtime_option(tmp_path: Path, fmt: str) -> None:
     from openlbm import HdiffMomentumMode
 
     if fmt == "xarray":
         pytest.importorskip("xarray")
-    elif fmt == "netcdf":
-        pytest.importorskip("netCDF4")
     else:
-        pytest.importorskip("eccodes")
+        pytest.importorskip("netCDF4")
 
     with DryLBM(
         truncation=7,
@@ -246,16 +244,13 @@ def test_transient_only_reload_requires_explicit_runtime_option(tmp_path: Path, 
             saved = source.to_xarray()
             assert "transient_only" not in saved.attrs
             constructor = DryLBM.from_xarray
-        elif fmt == "netcdf":
+        else:
             saved = source.to_netcdf(tmp_path / "state.nc")
             import netCDF4
 
             with netCDF4.Dataset(saved) as ds:
                 assert "transient_only" not in ds.ncattrs()
             constructor = DryLBM.from_netcdf
-        else:
-            saved = source.to_grib(tmp_path / "state.grib2")
-            constructor = DryLBM.from_grib
         kwargs = dict(
             truncation=source.truncation,
             num_threads=1,
@@ -292,8 +287,6 @@ def test_transient_only_flag_is_strict_and_io_preflights_native(
     monkeypatch.setattr(get_lib(), "has_create_v2_transient", False)
     with pytest.raises(NotImplementedError, match="openlbm_create_v2_transient"):
         DryLBM.from_netcdf(tmp_path / "not-opened.nc", transient_only=True)
-    with pytest.raises(NotImplementedError, match="openlbm_create_v2_transient"):
-        DryLBM.from_grib(tmp_path / "not-opened.grib2", transient_only=True)
     with pytest.raises(NotImplementedError, match="openlbm_create_v2_transient"):
         DryLBM.from_xarray(None, transient_only=True)
 

@@ -731,8 +731,6 @@ def test_clean_env_strips_external_runtime_and_io_overrides():
             "PATH": "safe",
             "LD_PRELOAD": "wrong",
             "LD_LIBRARY_PATH": "wrong",
-            "ECCODES_DEFINITION_PATH": "wrong",
-            "GRIB_SAMPLES_PATH": "wrong",
             "CONDA_PREFIX": "wrong",
             "KMP_DUPLICATE_LIB_OK": "TRUE",
         }

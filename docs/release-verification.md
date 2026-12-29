@@ -4,24 +4,24 @@ Starting with 1.0.1, [the release workflow](../.github/workflows/release.yml) pu
 
 | Platform | Python | Wheel platform tag |
 | --- | --- | --- |
-| CentOS 7 and Linux x86-64 with glibc 2.17–2.27 | CPython 3.10–3.12 | `manylinux_2_17_x86_64.manylinux2014_x86_64` |
+| CentOS 7 and Linux x86-64 with glibc 2.17–2.27 | CPython 3.10–3.13 in 1.1.0, 3.10–3.12 in 1.0.1 | `manylinux_2_17_x86_64.manylinux2014_x86_64` |
 | Linux x86-64 with glibc 2.28+ | 3.10+ | `manylinux_2_28_x86_64` |
 | Windows x86-64 | 3.10+ | `win_amd64` |
 
 GitHub Releases also include clean source archives (`openlbm-<version>.tar.gz` and `openlbm-<version>-src.tar.gz`), a unified `SHA256SUMS.txt` checksum manifest, and SLSA build provenance attestations for every tarball, wheel, and `SHA256SUMS.txt`. Earlier releases created before this workflow was enabled (including `v0.1.0`) do not include these binary wheel, checksum, or provenance assets.
 
-For **1.0.1**, PyPI applies the CentOS 7 wheel's Python 3.10–3.12 range to the entire release. On Python 3.13 or newer, use the verified Windows or glibc 2.28+ wheel directly as shown below. The table lists the ranges supported by the wheels themselves.
+For **1.0.1**, PyPI applies the CentOS 7 wheel's Python 3.10–3.12 range to the entire release. For that release on Python 3.13 or newer, use the verified Windows or glibc 2.28+ wheel directly. Starting with **1.1.0**, the modern wheels and sdist are published first so the CentOS 7 limit stays specific to its wheel.
 
 ## Linux (bash)
 
 Verify both file integrity and SLSA provenance before installing the binary wheel or building from a source archive:
 
 ```bash
-# Set the target release tag and version (for workflow-generated releases, e.g. v1.0.1 / 1.0.1)
+# Set the target release tag and version (for workflow-generated releases, e.g. v1.1.0 / 1.1.0)
 TAG="vX.Y.Z"
 VERSION="${TAG#v}"
 WHEEL="openlbm-${VERSION}-py3-none-manylinux_2_28_x86_64.whl"
-# For CentOS 7 with CPython 3.10–3.12, select this wheel instead.
+# For CentOS 7, check the version table above and select this wheel.
 # WHEEL="openlbm-${VERSION}-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
 
 # Download all release assets (including the GNU runtime corresponding source)
@@ -104,7 +104,7 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 Download the Windows binary wheel and `SHA256SUMS.txt`, verify the SHA-256 checksum and SLSA build provenance, and install with no MSVC installation required:
 
 ```powershell
-# Set the target release tag and version (for workflow-generated releases, e.g. v1.0.1 / 1.0.1)
+# Set the target release tag and version (for workflow-generated releases, e.g. v1.1.0 / 1.1.0)
 $Tag = "vX.Y.Z"
 $Version = $Tag.TrimStart("v")
 $Wheel = "openlbm-$Version-py3-none-win_amd64.whl"

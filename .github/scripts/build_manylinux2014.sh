@@ -23,7 +23,7 @@ test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
 cd /src
 # Copy only the interpreters and their private runtime dependencies for testing.
 # The test image supplies its own system glibc and libstdc++.
-for py in cp310 cp311 cp312; do
+for py in cp310 cp311 cp312 cp313; do
     cp -a "$(readlink -f "/opt/python/$py-$py")" "/interpreters/$py"
 done
 mkdir /interpreters/dso
@@ -46,7 +46,7 @@ REPAIR
 wheel="openlbm-$version-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
 # Resolve the exact wheel's complete dependency graph on the networked host.
 # No constraints file, preinstalled Python packages or compiler on the target.
-for py in 310 311 312; do
+for py in 310 311 312 313; do
     python -m pip download --only-binary=:all: --implementation cp --python-version "$py" \
         --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 \
         --platform manylinux_2_12_x86_64 --platform manylinux2010_x86_64 \
@@ -61,14 +61,13 @@ cat /etc/centos-release
 test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
 cd /tmp
 export PIP_NO_INDEX=1 PIP_FIND_LINKS=/wheels PIP_ONLY_BINARY=:all: PYTHONNOUSERSITE=1
-for py in cp310 cp311 cp312; do
+for py in cp310 cp311 cp312 cp313; do
     "/python/$py/bin/python" -m venv "/tmp/$py"
     (
         export PATH="/tmp/$py/bin:$PATH"
         python -V
         python -m pip install "openlbm==$VERSION"
         python -m pip check
-        python -m eccodes selfcheck
         openlbm info -T 7 -L 5
         args=(--wheel "/wheels/$WHEEL" --expected-version "$VERSION")
         python -I /checks/verify_installed_wheel_io.py "${args[@]}"

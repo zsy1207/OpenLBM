@@ -18,7 +18,7 @@ from openlbm import (
     reanalysis,
     regrid_horizontal_to_gaussian,
 )
-from openlbm.io import write_grib, write_netcdf
+from openlbm.io import write_netcdf
 
 
 def _make_si_basic_state_dataset(model: DryLBM) -> tuple[xr.Dataset, dict[str, np.ndarray]]:
@@ -129,36 +129,6 @@ def test_from_xarray_and_from_netcdf_convert_units(tmp_path: Path) -> None:
         bs_nc = m_nc.get_basic_state()
     for name in ("u", "v", "T", "ps"):
         np.testing.assert_allclose(bs_nc[name], bs_si[name], rtol=1e-13, atol=1e-12)
-
-
-@pytest.mark.grib
-def test_from_grib_accepts_convert_units_flag(tmp_path: Path) -> None:
-    """DryLBM.from_grib accepts convert_units=True and matches default loading."""
-    pytest.importorskip("eccodes")
-    with DryLBM(truncation=5, nlev=4) as ref:
-        _, si_fields = _make_si_basic_state_dataset(ref)
-        grib_path = tmp_path / "basic.grib2"
-        write_grib(grib_path, si_fields, sigma=ref.sigma, lat=ref.lat, lon=ref.lon)
-
-    with (
-        DryLBM.from_grib(
-            grib_path,
-            truncation=5,
-            vertical_scheme="simmons_burridge",
-            hdiff_momentum_mode="shifted",
-        ) as m_default,
-        DryLBM.from_grib(
-            grib_path,
-            truncation=5,
-            vertical_scheme="simmons_burridge",
-            hdiff_momentum_mode="shifted",
-            convert_units=True,
-        ) as m_conv,
-    ):
-        for name in ("u", "v", "T", "ps"):
-            np.testing.assert_array_equal(
-                m_conv.get_basic_state()[name], m_default.get_basic_state()[name]
-            )
 
 
 def test_read_forcing_and_read_state_convert_units(tmp_path: Path) -> None:

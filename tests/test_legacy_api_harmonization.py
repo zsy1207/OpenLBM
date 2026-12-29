@@ -11,7 +11,7 @@ import warnings
 import netCDF4
 import numpy as np
 import pytest
-from openlbm import DryLBM, read_grib, read_netcdf, to_xarray, write_grib, write_netcdf
+from openlbm import DryLBM, read_netcdf, to_xarray, write_netcdf
 from openlbm.core import HdiffMomentumMode, VerticalScheme
 from openlbm.legacy_aim import LegacyAIMDry
 from openlbm.legacy_aim_steady import LegacyAIMSteadyDry, scalar_zonal_basic_state
@@ -219,14 +219,6 @@ def test_legacy_aim_grid_response_io_and_ps_alias(tmp_path) -> None:
         assert ds["ps"].attrs["units"] == "Pa"
         np.testing.assert_array_equal(ds["ps"].values, out["ps"])
 
-        # Direct GRIB2 export (previously raised ValueError on ps_Pa)
-        grib_path = tmp_path / "aim_response.grib2"
-        write_grib(grib_path, out, sigma=model.sigma, lat=model.lat, lon=model.lon)
-        loaded_grib = read_grib(grib_path)
-        for key in ("u", "v", "T", "ps"):
-            assert key in loaded_grib["fields"]
-            np.testing.assert_allclose(loaded_grib["fields"][key], out[key], rtol=1e-4, atol=1e-5)
-
 
 def test_legacy_aim_grid_response_dict_union_alias_consistency() -> None:
     with _make_legacy_model() as model:
@@ -389,14 +381,6 @@ def test_legacy_dry_day_ps_to_grid_dict_and_io(tmp_path) -> None:
         ds = to_xarray(grid, sigma=model.sigma, lat=model.lat, lon=model.lon)
         assert ds["ps"].attrs["standard_name"] == "surface_air_pressure"
         assert ds["ps"].attrs["units"] == "Pa"
-
-        # Direct GRIB2 export
-        grib_path = tmp_path / "tintgr_day.grib2"
-        write_grib(grib_path, grid, sigma=model.sigma, lat=model.lat, lon=model.lon)
-        loaded_grib = read_grib(grib_path)
-        for key in ("u", "v", "T", "ps"):
-            assert key in loaded_grib["fields"]
-            np.testing.assert_allclose(loaded_grib["fields"][key], grid[key], rtol=1e-4, atol=1e-5)
 
 
 def test_legacy_vertical_diffusion_aliases_and_conflicts() -> None:

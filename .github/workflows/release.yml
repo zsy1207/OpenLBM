@@ -121,9 +121,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake \
             g++ \
-            make \
-            libeccodes-dev \
-            libeccodes-tools
+            make
 
       - name: Install Python packaging tools
         run: python -m pip install --upgrade pip build
@@ -184,7 +182,7 @@ jobs:
               make
               test -f build/libopenlbm.so
 
-              python3 -m pip install -e '.[dev,xarray,grib]'
+              python3 -m pip install -e '.[dev,xarray]'
               openlbm info -T 7 -L 5
 
               python3 - <<'PY'
@@ -226,7 +224,7 @@ jobs:
           print(f"Verified runtime version parity: {versions}")
           PY
 
-              OPENLBM_REQUIRE_ECCODES=1 python3 -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
+              python3 -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
             )
 
             rm -rf "${tmpdir}"
@@ -328,12 +326,11 @@ jobs:
               env = {k: v for k, v in os.environ.items() if k.upper() not in {"PYTHONPATH", "OPENLBM_LIB"}}
               env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
               env["VENV_ROOT"] = str(venv_dir)
-              env["OPENLBM_REQUIRE_ECCODES"] = "1"
 
               # Resolve extras from the wheel metadata built from this sdist.
               subprocess.run([str(venv_python), "-m", "pip", "install", "--upgrade", "pip"], cwd=tmp_dir, check=True, env=env)
               subprocess.run(
-                  [str(venv_python), "-m", "pip", "install", str(expected_wheel) + "[dev,xarray,grib]"],
+                  [str(venv_python), "-m", "pip", "install", str(expected_wheel) + "[dev,xarray]"],
                   cwd=tmp_dir,
                   check=True,
                   env=env,
@@ -398,7 +395,7 @@ jobs:
           PY
 
   manylinux2014:
-    name: Build and pip-test glibc 2.17 wheel (CPython 3.10–3.12)
+    name: Build and pip-test glibc 2.17 wheel (CPython 3.10–3.13)
     needs: verify-and-build
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -961,7 +958,7 @@ jobs:
               assert info.get_all("Version") == [version]
               # PyPI advertises one Requires-Python value for the entire release.
               # Any of the first upload's three files may create the release.
-              python_range = "<3.13,>=3.10" if "manylinux2014" in name else ">=3.10"
+              python_range = "<3.14,>=3.10" if "manylinux2014" in name else ">=3.10"
               assert info.get_all("Requires-Python") == [python_range], name
               shutil.copyfile(source, dist / name)
               files[name] = {"sha256": hashes[name], "size": source.stat().st_size}

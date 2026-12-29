@@ -11,7 +11,7 @@ workers so Python/NumPy OpenBLAS scratch buffers do not inflate OpenLBM RSS):
      converge to an unscaled physical relative residual < 1e-8.
   4. OpenLBM semi-implicit time integration throughput.
   5. OpenMP thread scaling (1 vs 2 vs 4 threads).
-  6. NetCDF4 and GRIB2 I/O throughput at T42L20.
+  6. NetCDF4 I/O throughput at T42L20.
 
 Usage:
     python3 benchmarks/benchmark_openlbm.py [--json-out benchmarks/results.json]
@@ -286,9 +286,9 @@ def _worker_head_to_head(truncation: int, nlev: int, basic_state_mode: str) -> d
 
 
 def _worker_io_benchmark(truncation: int, nlev: int) -> dict[str, Any]:
-    """Benchmark NetCDF4 and GRIB2 write/read throughput."""
+    """Benchmark NetCDF4 write/read throughput."""
     from openlbm import DryLBM
-    from openlbm.io import read_grib, read_netcdf, write_grib, write_netcdf
+    from openlbm.io import read_netcdf, write_netcdf
 
     model = DryLBM(truncation=truncation, nlev=nlev)
     bs = make_zonal_basic_state(model.lat, model.lon, model.sigma, u_jet_ms=20.0)
@@ -320,22 +320,6 @@ def _worker_io_benchmark(truncation: int, nlev: int) -> dict[str, Any]:
             "read_ms": nc_read_s * 1000.0,
             "write_mib_per_sec": raw_mib / max(nc_write_s, 1e-9),
             "read_mib_per_sec": raw_mib / max(nc_read_s, 1e-9),
-        }
-
-        grib_path = Path(tmpdir) / "bench.grib2"
-        t0 = time.perf_counter()
-        write_grib(grib_path, fields, sigma=model.sigma, lat=model.lat, lon=model.lon)
-        grib_write_s = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        _ = read_grib(grib_path)
-        grib_read_s = time.perf_counter() - t0
-        grib_size_mib = grib_path.stat().st_size / (1024.0 * 1024.0)
-        out["grib2"] = {
-            "file_size_mib": grib_size_mib,
-            "write_ms": grib_write_s * 1000.0,
-            "read_ms": grib_read_s * 1000.0,
-            "write_mib_per_sec": raw_mib / max(grib_write_s, 1e-9),
-            "read_mib_per_sec": raw_mib / max(grib_read_s, 1e-9),
         }
 
     model.close()
@@ -587,7 +571,7 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
             row["matvec_speedup"] = base_mv / max(row["matvec_ms"], 1e-9)
             row["steady_speedup"] = base_st / max(row["steady_wall_sec"], 1e-9)
 
-    # 5. NetCDF4 & GRIB2 I/O throughput at T42L20
+    # 5. NetCDF4 I/O throughput at T42L20
     io_bench = _run_subprocess_json(
         [
             sys.executable,
@@ -719,9 +703,7 @@ def run_full_benchmark(json_out: Path | None = None) -> dict[str, Any]:
     print(
         f"I/O ({io_bench['resolution']}, {io_bench['raw_payload_mib']:.2f} MiB raw): "
         f"NetCDF4 write={io_bench['netcdf4']['write_ms']:.1f} ms / "
-        f"read={io_bench['netcdf4']['read_ms']:.1f} ms | "
-        f"GRIB2 write={io_bench['grib2']['write_ms']:.1f} ms / "
-        f"read={io_bench['grib2']['read_ms']:.1f} ms"
+        f"read={io_bench['netcdf4']['read_ms']:.1f} ms"
     )
     print("=" * 98)
 
