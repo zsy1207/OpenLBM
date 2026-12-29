@@ -380,13 +380,16 @@ def test_verify_wheel_windows_repaired_and_sdist_paths(
     mod.verify_wheel(
         repaired_wheel_dir, label="Wheel", check_delvewheel=True, windows_repair_proof=proof
     )
-    assert len(recorded) == 19
-    assert "--archive-only" in recorded[0][0]
-    assert recorded[4][0][3] == "Wheel"
-    assert recorded[10][0][1] == "-I" and "--proof" in recorded[10][0]
-    assert "--openlbm-first" in recorded[11][0]
-    default_gate, default_kw = recorded[8]
-    aim_gate, aim_kw = recorded[18]
+    default_checks, aim_checks = recorded[:-5], recorded[-5:]
+    assert len(default_checks) == 13
+    assert "--archive-only" in default_checks[0][0]
+    assert default_checks[4][0][3] == "Wheel"
+    assert default_checks[5][0][1:] == ["-m", "pip", "check"]
+    assert Path(default_checks[6][0][2]).name == "verify_installed_wheel_io.py"
+    assert default_checks[9][0][1] == "-I" and "--proof" in default_checks[9][0]
+    assert "--openlbm-first" in default_checks[10][0]
+    default_gate, default_kw = default_checks[7]
+    aim_gate, aim_kw = aim_checks[-1]
     assert default_gate[-2:] == ["--mode", "default"]
     assert aim_gate[-2:] == ["--mode", "aim"]
     assert default_gate[1:-2] == aim_gate[1:-2]
@@ -395,17 +398,17 @@ def test_verify_wheel_windows_repaired_and_sdist_paths(
     assert Path(default_gate[0]).parts[-3:] == ("venv", "Scripts", "python.exe")
     assert Path(aim_gate[0]).parts[-3:] == ("venv-aim", "Scripts", "python.exe")
     # New venv is separate; validation-only tooling/default checks stay isolated.
-    assert recorded[14][0][1:3] == ["-m", "venv"]
-    assert Path(recorded[14][0][3]).name == "venv-aim"
-    assert recorded[16][0][1:] == [
+    assert aim_checks[0][0][1:3] == ["-m", "venv"]
+    assert Path(aim_checks[0][0][3]).name == "venv-aim"
+    assert aim_checks[2][0][1:] == [
         "-m",
         "pip",
         "install",
         "--only-binary=:all:",
         str(next(repaired_wheel_dir.glob("*.whl")).resolve()) + "[aim]",
     ]
-    assert recorded[17][0][1:] == ["-m", "pip", "check"]
-    assert all("[aim]" not in arg for cmd, _ in recorded[:14] for arg in cmd)
+    assert aim_checks[3][0][1:] == ["-m", "pip", "check"]
+    assert all("[aim]" not in arg for cmd, _ in default_checks for arg in cmd)
     assert default_kw["check"] is aim_kw["check"] is True
     assert Path(default_kw["env"]["PATH"].split(mod.os.pathsep)[0]).parent.name == "venv"
     assert Path(aim_kw["env"]["PATH"].split(mod.os.pathsep)[0]).parent.name == "venv-aim"
@@ -585,7 +588,8 @@ def test_verify_wheel_expected_version_and_windows_runtime_omp_env(
         expected_version="0.1.0",
         windows_repair_proof=proof,
     )
-    assert len(recorded) == 19
+    assert recorded[6][0][-2:] == ["--expected-version", "0.1.0"]
+    assert recorded[-1][0][-4:] == ["--expected-version", "0.1.0", "--mode", "aim"]
     smoke_env = recorded[4][1]["env"]
     assert isinstance(smoke_env, dict)
     assert smoke_env["OPENLBM_SMOKE_EXPECTED_VERSION"] == "0.1.0"
