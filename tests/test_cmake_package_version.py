@@ -40,6 +40,7 @@ endif()
     cases = {
         "0.2.3": [("0.2.0", True), ("0.1.9", False), ("0.3.0", False)],
         "1.0.0": [("0.3.0", False), ("1.0.0", True), ("1.1.0", False), ("2.0.0", False)],
+        "1.0.1": [("1.0.0", True), ("1.0.1", True), ("1.0.2", False), ("2.0.0", False)],
         "1.2.3": [("1.1.0", True), ("1.2.3", True), ("2.0.0", False)],
     }
     for installed, requests in cases.items():

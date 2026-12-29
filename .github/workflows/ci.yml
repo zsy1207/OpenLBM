@@ -244,6 +244,24 @@ jobs:
       - name: Run CTest and verify the relocated offline package on CentOS 7.9
         run: bash .github/scripts/build_centos7.sh
 
+  manylinux2014:
+    name: Build and pip-test glibc 2.17 wheel (CPython 3.10–3.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Compile on CentOS 7, repair and verify clean pip installs
+        run: bash .github/scripts/build_manylinux2014.sh dist/manylinux2014
+
   build-wheels:
     name: Build and smoke-test wheels and sdist (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -1,12 +1,12 @@
 # OpenLBM
 
-**OpenLBM** is a modern, high-performance **Dry Linear Baroclinic Model (LBM)** built with a **C++20 + OpenMP** spectral dynamical core and a clean **Python** API supporting **NetCDF4**, **xarray**, and **GRIB2** (`ecCodes`) I/O.
+**OpenLBM** is a **dry linear baroclinic model (LBM)** for studying how the atmosphere responds to heating and other forcing. Run experiments on your **personal computer** from Python or the command line.
 
-OpenLBM applies its linear operator without assembling a dense matrix. It provides steady-state GMRES/BiCGSTAB solvers, transient semi-implicit/RK4 integration, a C ABI, and a Python command-line interface. The scientific model is a **dry linear baroclinic model**, not a nonlinear general circulation model or an operational forecasting system.
+- **One-command installation.** Run `pip install openlbm` on [supported](#installation) x86-64 Windows and Linux systems, including CentOS 7. pip installs the compiled model and its dependencies automatically. No compiler or manual library setup is needed.
+- **High performance with C++20 and OpenMP.** In our [steady-state benchmark](https://github.com/zsy1207/OpenLBM/blob/v1.0.1/docs/historical-benchmarks.md#2-measured-dense-vs-matrix-free-solves-of-the-same-openlbm-operator-t7l5-zonal-jet), OpenLBM's matrix-free solver was **over 10× faster** than the dense solution method used by the original Fortran LBM.
+- **Python and command-line workflows.** Use the `DryLBM` API or the `openlbm` CLI to prepare, solve, integrate and convert data with NetCDF4, xarray and GRIB2 (ecCodes).
 
-- **Matrix-free steady solves** with spectral preconditioning for resting, zonal, and zonally asymmetric basic states.
-- **C++20 + OpenMP dynamical core** with a Python `DryLBM` API and `openlbm` CLI (`info`, `solve`, `integrate`, `convert`, `prepare`).
-- **NetCDF4, xarray, and GRIB2 I/O** via `netCDF4`, `xarray`, and the official `eccodes` Python package.
+The spectral core provides GMRES and BiCGSTAB steady solvers, semi-implicit and RK4 time integration, and a C ABI. It supports resting, zonal and zonally asymmetric basic states. Nonlinear circulation modeling and operational forecasting are outside its scope.
 
 ## Installation
 
@@ -19,23 +19,35 @@ python -m pip install openlbm
 openlbm info -T 7 -L 5
 ```
 
-Prebuilt `py3-none` binary wheels cover Linux (`manylinux_2_28_x86_64`) and 64-bit Windows (`win_amd64`) with **no C++ compiler required**, and install runtime dependencies (`numpy`, `netCDF4`, `xarray`, and `eccodes`) automatically. On macOS and Linux `aarch64`, `pip` builds from source using a C++20 compiler with **OpenMP** and CMake (macOS Apple Clang requires an OpenMP runtime such as Homebrew `libomp`, or Homebrew GCC).
+Prebuilt wheels cover Linux x86-64 (glibc 2.17+) and 64-bit Windows (`win_amd64`). pip installs NumPy, netCDF4, xarray and ecCodes automatically. On macOS and Linux `aarch64`, `pip` builds from source using a C++20 compiler with **OpenMP** and CMake (macOS Apple Clang requires an OpenMP runtime such as Homebrew `libomp`, or Homebrew GCC).
 
-This guide describes OpenLBM **1.0.0**. Check [PyPI](https://pypi.org/project/openlbm/) or the [GitHub releases](https://github.com/zsy1207/OpenLBM/releases) for the version actually available. Features described here may not be available in older wheels. For a not-yet-published version, install the matching source checkout or a verified candidate wheel instead.
+This guide describes OpenLBM **1.0.1**. Check [PyPI](https://pypi.org/project/openlbm/) or the [GitHub releases](https://github.com/zsy1207/OpenLBM/releases) for the version actually available. Features described here may not be available in older wheels. For a not-yet-published version, install the matching source checkout or a verified candidate wheel instead.
 
-The published Linux x86-64 wheel requires glibc 2.28 or newer. For **CentOS 7
-(glibc 2.17)**, [build a local wheel and offline Python environment](docs/building-from-source.md#centos-7-x86-64-glibc-217)
-on a modern Linux machine with Docker. The offline package includes compatible
-ecCodes libraries and runs without upgrading the system glibc.
+On **CentOS 7 x86-64** and other Linux systems with glibc 2.17–2.27, use
+**CPython 3.10–3.12** in a clean virtual environment. Starting with 1.0.1, pip
+selects the `manylinux2014` wheel and compatible dependencies, including
+ecCodes 2.38.3 with its bundled native library. No compiler, conda or glibc
+upgrade is required. For machines without PyPI access, see the
+[offline installation guide](https://github.com/zsy1207/OpenLBM/blob/v1.0.1/docs/building-from-source.md#centos-7-x86-64-glibc-217).
 
-For direct installation, download the wheel for the target version and platform from its GitHub Release, verify it as described below, and install the downloaded file. For example, for 1.0.0 once its release assets are available:
+```bash
+python -m pip install --only-binary=:all: "openlbm==1.0.1"
+python -m pip check
+python -m eccodes selfcheck
+openlbm info -T 7 -L 5
+```
+
+For direct installation, download and [verify the release files](https://github.com/zsy1207/OpenLBM/blob/v1.0.1/docs/release-verification.md) for your platform. Run the matching command in the download directory.
 
 ```bash
 # Linux (x86_64, glibc >= 2.28)
-python3 -m pip install ./openlbm-1.0.0-py3-none-manylinux_2_28_x86_64.whl
+python3 -m pip install ./openlbm-1.0.1-py3-none-manylinux_2_28_x86_64.whl
+
+# CentOS 7 and Linux x86_64 with glibc 2.17–2.27 (CPython 3.10–3.12)
+python3 -m pip install ./openlbm-1.0.1-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 
 # Windows (64-bit)
-python -m pip install ./openlbm-1.0.0-py3-none-win_amd64.whl
+python -m pip install ./openlbm-1.0.1-py3-none-win_amd64.whl
 ```
 
 For editable development from a local checkout (adding test, lint, and formatting tools):

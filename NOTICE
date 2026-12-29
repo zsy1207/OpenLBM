@@ -19,8 +19,8 @@ for the exact original runtime.
 https://gcc.gnu.org/
 https://github.com/gcc-mirror/gcc/tree/7c682eb0562d2a1ac21dc78f4256614826908679
 
-The official manylinux_2_28 x86-64 image's independently identified corresponding
-GNU runtime source package is:
+Both official Linux x86-64 wheels (manylinux_2_17 and manylinux_2_28) bundle
+the GNU runtime from the pinned manylinux_2_28 image. Its source package is
 https://ftp.gwdg.de/pub/linux/almalinux-vault/8/BaseOS/Source/Packages/gcc-8.5.0-26.el8_10.alma.1.src.rpm
 SHA-256: 0911864c260a75ae030f3144616e7e5e1359e04ce1c9730ab83906486e3bc79f
 The release acceptance workflow verifies the exact source archive and signature
@@ -31,9 +31,9 @@ The original upstream source URL and checksum above identify the same source.
 Availability and applicable redistribution obligations remain a release-owner
 responsibility.
 
-The separate local CentOS 7 x86-64 build uses the CentOS libgomp runtime
+The separate local CentOS 7 x86-64 offline bundle uses the CentOS libgomp runtime
 from gcc-4.8.5-44.el7.src.rpm. The AlmaLinux source above applies only to
-the official wheel. Before redistributing a local build, verify the exact
+the official Linux wheels. Before redistributing a local build, verify the exact
 corresponding source and the terms for any additional bundled dependencies.
 
 Windows wheel ABI: the private DLL exports only the opaque C ABI. No C++

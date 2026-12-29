@@ -21,6 +21,7 @@ FILES = (
     f"openlbm-{VERSION}.tar.gz",
     f"openlbm-{VERSION}-src.tar.gz",
     f"openlbm-{VERSION}-py3-none-manylinux_2_28_x86_64.whl",
+    f"openlbm-{VERSION}-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
     f"openlbm-{VERSION}-py3-none-win_amd64.whl",
     "SHA256SUMS.txt",
     "gcc-8.5.0-26.el8_10.alma.1.src.rpm",
@@ -60,7 +61,24 @@ def staged(tmp_path):
         (root / name).write_bytes(("fixture only " + name).encode())
     pypi = tmp_path / "pypi-staged"
     pypi.mkdir()
-    (pypi / "manifest.json").write_bytes(b"fixture from separate staging gate")
+    dist = pypi / "dist"
+    dist.mkdir()
+    files = {}
+    for name in FILES:
+        if name == f"openlbm-{VERSION}.tar.gz" or name.endswith(".whl"):
+            data = (root / name).read_bytes()
+            (dist / name).write_bytes(data)
+            files[name] = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+    manifest = {
+        "repository": REPO,
+        "run_id": "42",
+        "run_attempt": "1",
+        "source_commit": "a" * 40,
+        "version": VERSION,
+        "tag": TAG,
+        "files": files,
+    }
+    (pypi / "manifest.json").write_text(json.dumps(manifest))
     config = {
         "id": 11,
         "name": "github-release",
@@ -144,6 +162,31 @@ def staged(tmp_path):
 def test_stage_seal_and_exact_deployment_approval(tmp_path, staged):
     _, _, verify, env, *_ = staged
     _run(verify, tmp_path, env)
+
+
+def test_exact_staged_wheel_inputs(tmp_path, staged, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / ".github/scripts"))
+    from verify_staged_wheel import verify_staging
+
+    _, _, _, env, assets, *_ = staged
+    pypi = tmp_path / "pypi-staged"
+    args = (assets, pypi, env["APPROVAL_SHA256"], env["PYPI_MANIFEST_SHA256"])
+    verify_staging(*args)
+    wheel = next((pypi / "dist").glob("*manylinux2014*.whl"))
+    for candidate in (
+        assets / "RELEASE-APPROVAL.json",
+        assets / wheel.name,
+        pypi / "manifest.json",
+        wheel,
+    ):
+        original = candidate.read_bytes()
+        candidate.write_bytes(b"!" + original[1:])
+        with pytest.raises(RuntimeError):
+            verify_staging(*args)
+        candidate.write_bytes(original)
+    (pypi / "dist" / "extra.whl").write_bytes(b"unlisted")
+    with pytest.raises(RuntimeError, match="PyPI inventory"):
+        verify_staging(*args)
 
 
 @pytest.mark.parametrize(

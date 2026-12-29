@@ -33,7 +33,7 @@ def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _archive(path, *, notice=True, extra=False):
+def _archive(path, *, notice=True, extra=False, metadata=None, tags=None):
     files = {NATIVE: b"core", RUNTIME: b"runtime"}
     prefix = "openlbm-0.1.0.dist-info/"
     for name in ("GCC-COPYING3", "GCC-COPYING.RUNTIME"):
@@ -42,6 +42,10 @@ def _archive(path, *, notice=True, extra=False):
         files[prefix + "licenses/NOTICE"] = (ROOT / "NOTICE").read_bytes()
     if extra:
         files["openlbm/surprise.so"] = b"unexpected"
+    if metadata is not None:
+        files[prefix + "METADATA"] = metadata
+    if tags is not None:
+        files[prefix + "WHEEL"] = tags
     rows = io.StringIO()
     writer = csv.writer(rows, lineterminator="\n")
     for name, data in files.items():
@@ -151,6 +155,62 @@ def test_centos7_requires_proven_glibc_compatibility(tmp_path, monkeypatch, fiel
     wheel, _, _ = _centos7_wheel(module, tmp_path)
     with pytest.raises(RuntimeError, match="manylinux_2_17"):
         module.verify_final(wheel, centos7=True)
+
+
+@pytest.mark.parametrize(
+    "fault,message",
+    [
+        (None, None),
+        ("compiler", "compiler image or libgomp"),
+        ("runtime", "compiler image or libgomp"),
+        ("source", "corresponding source identity"),
+        ("core_glibc", "glibc baseline"),
+        ("omp_glibc", "glibc baseline"),
+        ("python", "pip requirements"),
+        ("eccodes", "pip requirements"),
+        ("tags", "internal manylinux2014 wheel tags"),
+    ],
+)
+def test_manylinux2014_pypi_proof(tmp_path, monkeypatch, fault, message):
+    module = _load(monkeypatch)
+    versions = {fault: (2, 18)} if fault in ("core_glibc", "omp_glibc") else {}
+    _mock_elf(module, monkeypatch, **versions)
+    raw = tmp_path / "auditwheel.whl"
+    metadata = b"Requires-Python: <3.13,>=3.10\nRequires-Dist: eccodes==2.38.3\n"
+    if fault == "python":
+        metadata = metadata.replace(b"<3.13,", b"")
+    if fault == "eccodes":
+        metadata = metadata.replace(b"==2.38.3", b">=2.43.0")
+    tags = b"Tag: py3-none-manylinux2014_x86_64\nTag: py3-none-manylinux_2_17_x86_64\n"
+    if fault == "tags":
+        tags = tags.replace(b"2_17", b"2_28")
+    _archive(raw, metadata=metadata, tags=tags)
+    member, elf = module.inspected_archive(raw, "x86_64")
+    proof = {
+        "schema_version": 1,
+        "architecture": "x86_64",
+        "image_ref": module.IMAGE_X86_64,
+        "build_image_ref": module.IMAGE_X86_64 if fault == "compiler" else module.CENTOS7_IMAGE,
+        "original_libgomp": {
+            "sha256": "0" * 64 if fault == "runtime" else module.ALMA_LIBGOMP_SHA256,
+            "rpm": {"source_rpm": module.SOURCE_X86_64["filename"]},
+        },
+        "runtime_member": member,
+        "elf": elf,
+        "corresponding_source": None if fault == "source" else module.SOURCE_X86_64,
+    }
+    wheel = tmp_path / "openlbm-0.1.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+    module.rewrite_with_proof(raw, wheel, proof)
+    if message:
+        with pytest.raises(RuntimeError, match=message):
+            module.verify_final(wheel, manylinux2014=True)
+        return
+    module.verify_final(wheel, manylinux2014=True)
+    for policy in ({}, {"centos7": True}):
+        with pytest.raises(RuntimeError, match="unexpected final manylinux wheel tag"):
+            module.verify_final(wheel, **policy)
+    with pytest.raises(RuntimeError, match="conflicting Linux build policies"):
+        module.verify_final(wheel, centos7=True, manylinux2014=True)
 
 
 @pytest.mark.parametrize(

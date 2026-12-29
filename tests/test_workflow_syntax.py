@@ -31,9 +31,27 @@ def test_all_workflows_yaml_and_release_gate():
             step for step in steps if step.get("name") == "Install Windows PE proof validator"
         ]
         assert validators and all(step.get("run") == proof_install for step in validators)
+        compat = doc["jobs"]["manylinux2014"]
+        assert any(
+            step.get("run") == "bash .github/scripts/build_manylinux2014.sh dist/manylinux2014"
+            for step in compat["steps"]
+        )
     release = docs["release.yml"]
     assert "workflow_dispatch" in release["on"] and release["on"]["push"]["tags"] == ["v*.*.*"]
     jobs = release["jobs"]
+    upload = next(
+        step["with"]
+        for step in jobs["manylinux2014"]["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    )
+    assert upload["path"] == "dist/manylinux2014/*.whl"
+    stage = jobs["stage-release"]["steps"]
+    assert any(
+        step.get("uses", "").startswith("actions/download-artifact@")
+        and step["with"] == {"name": upload["name"], "path": "release-assets"}
+        for step in stage
+    )
+    assert any("--manylinux2014 --verify-only" in step.get("run", "") for step in stage)
     # pip and the native build tool both need to emit output for the audited release build.
     linux_wheel = next(
         step
@@ -60,6 +78,26 @@ def test_all_workflows_yaml_and_release_gate():
         "actions": "read",
     }
     assert "stage-release" in github_release["needs"]
+    assert "verify-staged-wheels" in github_release["needs"]
+    staged = jobs["verify-staged-wheels"]
+    assert staged["needs"] == ["verify-and-build", "stage-release"]
+    assert staged["permissions"] == {"contents": "read"}
+    assert {m["platform"] for m in staged["strategy"]["matrix"]["include"]} == {
+        "manylinux_2_17_x86_64.manylinux2014_x86_64",
+        "manylinux_2_28_x86_64",
+        "win_amd64",
+    }
+    acceptance = staged["steps"][-1]
+    assert acceptance["run"] == "python .github/scripts/verify_staged_wheel.py"
+    assert acceptance["env"]["APPROVAL_SHA256"] in staged["name"]
+    assert (
+        acceptance["env"]["APPROVAL_SHA256"]
+        == "${{ needs.stage-release.outputs.release_approval_sha256 }}"
+    )
+    assert (
+        acceptance["env"]["MANIFEST_SHA256"]
+        == "${{ needs.stage-release.outputs.pypi_manifest_sha256 }}"
+    )
     names = [step["name"] for step in github_release["steps"]]
     assert (
         names.index("Verify exact staged bytes and independent deployment approval")
@@ -101,6 +139,8 @@ def test_all_workflows_yaml_and_release_gate():
         if s.get("name") == "Upload exact PyPI subset (no publication)"
     )
     assert download["with"]["name"] == subset_upload["with"]["name"]
+    assert staged["steps"][-2]["with"] == download["with"]
+    assert staged["steps"][-3]["with"] == github_release["steps"][0]["with"]
     assert download["with"]["path"] == "pypi-staged"
     assert (
         verify["env"]["MANIFEST_SHA256"]
@@ -232,7 +272,7 @@ def _assert_workflow_upload_artifacts(
 
 
 def test_release_upload_artifacts_enable_overwrite_and_distinct_names():
-    _assert_workflow_upload_artifacts("release.yml", expected_upload_steps=6)
+    _assert_workflow_upload_artifacts("release.yml", expected_upload_steps=7)
 
 
 def test_ci_upload_artifacts_enable_overwrite_and_distinct_names():
@@ -1003,6 +1043,7 @@ def test_release_workflow_lint_and_cpp_tests_gates():
         "verify-and-build",
         "verify-source-windows",
         "build-wheels",
+        "manylinux2014",
         "verify-wheel-runtimes",
     }
 

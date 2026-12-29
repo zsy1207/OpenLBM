@@ -39,6 +39,46 @@ def _pyproject_version() -> str:
     return version
 
 
+def test_wheel_dependency_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
+    import openlbm_build_metadata as provider
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+
+    path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    config = tomllib.loads(path.read_text(encoding="utf-8"))
+    settings = config["tool"]["dynamic-metadata"][0]
+    monkeypatch.delenv("OPENLBM_MANYLINUX2014", raising=False)
+    modern = provider.dynamic_metadata(settings, config["project"])
+    monkeypatch.setenv("OPENLBM_MANYLINUX2014", "1")
+    legacy = provider.dynamic_metadata(settings, config["project"])
+    assert modern["requires-python"] == ">=3.10"
+    assert set(modern["dependencies"]) == {
+        "numpy>=1.24",
+        "netCDF4>=1.6",
+        "xarray>=2023.1",
+        "eccodes>=2.43.0",
+    }
+    assert legacy["requires-python"] == ">=3.10,<3.13"
+    assert set(legacy["dependencies"]) == {
+        "numpy>=1.24,<2.3",
+        "netCDF4>=1.6,<=1.7.2",
+        "cftime>=1.6.2,<=1.6.5",
+        "xarray>=2023.1",
+        "pandas>=2.1,<=2.3.2",
+        "eccodes==2.38.3",
+    }
+    for profile, scipy in ((modern, "scipy>=1.10"), (legacy, "scipy>=1.10,<1.17")):
+        extras = profile["optional-dependencies"]
+        assert set(extras) == {"aim", "dev", "grib", "xarray"}
+        assert extras["aim"] == [scipy] and scipy in extras["dev"]
+        for name in ("grib", "xarray"):
+            assert len(extras[name]) == 1 and extras[name][0] in profile["dependencies"]
+    assert provider.dynamic_wheel(settings) == {"requires-python": True, "dependencies": True}
+
+
 def test_package_exports() -> None:
     expected_version = _pyproject_version()
     assert hasattr(openlbm, "__version__")
