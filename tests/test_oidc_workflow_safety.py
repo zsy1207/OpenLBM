@@ -133,7 +133,11 @@ def test_stage_and_protected_publish_identity(workflow, tmp_path):
     source.write_bytes(b"git source archive fixture")
     wheels = [
         assets / f"openlbm-0.2.0-py3-none-{tag}.whl"
-        for tag in ("manylinux_2_28_x86_64", "win_amd64")
+        for tag in (
+            "manylinux_2_28_x86_64",
+            "manylinux_2_17_x86_64.manylinux2014_x86_64",
+            "win_amd64",
+        )
     ]
     metadata = b"Metadata-Version: 2.1\nName: openlbm\nVersion: 0.2.0\n\n"
     with tarfile.open(sd, "w:gz") as z:

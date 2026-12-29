@@ -21,6 +21,7 @@ FILES = (
     f"openlbm-{VERSION}.tar.gz",
     f"openlbm-{VERSION}-src.tar.gz",
     f"openlbm-{VERSION}-py3-none-manylinux_2_28_x86_64.whl",
+    f"openlbm-{VERSION}-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
     f"openlbm-{VERSION}-py3-none-win_amd64.whl",
     "SHA256SUMS.txt",
     "gcc-8.5.0-26.el8_10.alma.1.src.rpm",

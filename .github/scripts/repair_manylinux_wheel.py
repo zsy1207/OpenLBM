@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
+from email.parser import BytesParser
 from pathlib import Path
 
 from verify_windows_wheel_runtime import require, sha, verify_record
@@ -37,12 +38,13 @@ IMAGE_X86_64 = (
     "quay.io/pypa/manylinux_2_28_x86_64@sha256:"
     "7d89e036b9493f94a0bb252c1db4ab3f71f5b83874cb274f85b3c40be712f513"
 )
-# Local compatibility builds have a different compiler runtime from release wheels.
+# Both glibc 2.17 builds compile here. Only the local conda bundle uses its libgomp.
 CENTOS7_IMAGE = (
     "quay.io/pypa/manylinux2014_x86_64@sha256:"
     "f81113e126974508e12937930bb5a5bcee46584068c63bad39b0c2f55b9ed302"
 )
 CENTOS7_SOURCE_RPM = "gcc-4.8.5-44.el7.src.rpm"
+ALMA_LIBGOMP_SHA256 = "870cb1d0abc78ec5a19afbc4d5f30c00c164c17556da0ed44f3af8c927fe5647"
 SOURCE_X86_64 = {
     "filename": "gcc-8.5.0-26.el8_10.alma.1.src.rpm",
     "url": "https://ftp.gwdg.de/pub/linux/almalinux-vault/8/BaseOS/Source/Packages/"
@@ -398,14 +400,35 @@ def rewrite_with_proof(repaired: Path, final: Path, proof):
         out.writestr(rec, buffer.getvalue().encode())
 
 
-def wheel_suffix(architecture: str, *, centos7: bool) -> str:
-    if centos7:
+def wheel_suffix(architecture: str, *, centos7: bool, manylinux2014: bool = False) -> str:
+    require(not (centos7 and manylinux2014), "conflicting Linux build policies")
+    if centos7 or manylinux2014:
         require(architecture == "x86_64", "CentOS 7 builds require x86_64")
+        if manylinux2014:
+            return "-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
         return "-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
     return f"-py3-none-manylinux_2_28_{architecture}.whl"
 
 
-def verify_final(wheel: Path, *, centos7: bool = False):
+def verify_manylinux2014_metadata(z: zipfile.ZipFile):
+    """Reject an offline-only build or incorrect pip target under the release filename."""
+    members = [name for name in z.namelist() if name.endswith(".dist-info/METADATA")]
+    require(len(members) == 1, "missing unique manylinux2014 package metadata")
+    metadata = BytesParser().parsebytes(z.read(members[0]))
+    require(
+        metadata.get_all("Requires-Python") == ["<3.13,>=3.10"]
+        and "eccodes==2.38.3" in metadata.get_all("Requires-Dist", []),
+        "unexpected manylinux2014 pip requirements",
+    )
+    tags = BytesParser().parsebytes(z.read(members[0].removesuffix("METADATA") + "WHEEL"))
+    require(
+        sorted(tags.get_all("Tag", []))
+        == ["py3-none-manylinux2014_x86_64", "py3-none-manylinux_2_17_x86_64"],
+        "unexpected internal manylinux2014 wheel tags",
+    )
+
+
+def verify_final(wheel: Path, *, centos7: bool = False, manylinux2014: bool = False):
     with zipfile.ZipFile(wheel) as z:
         verify_record(z)
         members = [
@@ -417,7 +440,9 @@ def verify_final(wheel: Path, *, centos7: bool = False):
         architecture = proof.get("architecture")
         require(architecture in ("x86_64", "aarch64"), "unexpected Linux wheel architecture")
         require(
-            wheel.name.endswith(wheel_suffix(architecture, centos7=centos7)),
+            wheel.name.endswith(
+                wheel_suffix(architecture, centos7=centos7, manylinux2014=manylinux2014)
+            ),
             "unexpected final manylinux wheel tag",
         )
         origin = proof["original_libgomp"]
@@ -440,8 +465,15 @@ def verify_final(wheel: Path, *, centos7: bool = False):
                 and proof.get("corresponding_source") == SOURCE_X86_64,
                 "unexpected exact libgomp corresponding source identity",
             )
+            if manylinux2014:
+                require(
+                    proof.get("build_image_ref") == CENTOS7_IMAGE
+                    and origin["sha256"] == ALMA_LIBGOMP_SHA256,
+                    "unexpected manylinux2014 compiler image or libgomp",
+                )
+                verify_manylinux2014_metadata(z)
     runtime, elf = inspected_archive(wheel, architecture)
-    if centos7:
+    if centos7 or manylinux2014:
         for member, info in elf.items():
             require(
                 (0, 0) < tuple(info["glibc_max"]) <= (2, 17),
@@ -459,12 +491,12 @@ def verify_final(wheel: Path, *, centos7: bool = False):
     )
 
 
-def repair(wheel: Path, dest: Path, *, centos7: bool = False):
+def repair(wheel: Path, dest: Path, *, centos7: bool = False, manylinux2014: bool = False):
     architecture = platform.machine()
     require(
         architecture in ("x86_64", "aarch64"), "unsupported Linux architecture for verified repair"
     )
-    suffix = wheel_suffix(architecture, centos7=centos7)
+    suffix = wheel_suffix(architecture, centos7=centos7, manylinux2014=manylinux2014)
     origin = original_runtime(wheel)
     if architecture == "x86_64":
         expected_source = CENTOS7_SOURCE_RPM if centos7 else SOURCE_X86_64["filename"]
@@ -475,7 +507,7 @@ def repair(wheel: Path, dest: Path, *, centos7: bool = False):
     run("auditwheel", "show", str(wheel))
     version = run("auditwheel", "--version").strip()
     with tempfile.TemporaryDirectory(prefix="openlbm-auditwheel-") as temp:
-        plat = ("--plat", "manylinux_2_17_x86_64") if centos7 else ()
+        plat = ("--plat", "manylinux_2_17_x86_64") if centos7 or manylinux2014 else ()
         run("auditwheel", "repair", *plat, "-w", temp, str(wheel))
         outputs = list(Path(temp).glob("openlbm-*.whl"))
         require(len(outputs) == 1, "expected one repaired manylinux wheel")
@@ -503,11 +535,13 @@ def repair(wheel: Path, dest: Path, *, centos7: bool = False):
             proof["image_ref"] = CENTOS7_IMAGE
         elif architecture == "x86_64":
             proof["corresponding_source"] = SOURCE_X86_64
+            if manylinux2014:
+                proof["build_image_ref"] = CENTOS7_IMAGE
         dest.mkdir(parents=True, exist_ok=True)
         final = dest / repaired.name
         rewrite_with_proof(repaired, final, proof)
         run("auditwheel", "show", str(final))
-        verify_final(final, centos7=centos7)
+        verify_final(final, centos7=centos7, manylinux2014=manylinux2014)
 
 
 def main():
@@ -515,15 +549,24 @@ def main():
     parser.add_argument("--wheel", required=True, type=Path)
     parser.add_argument("--dest-dir", type=Path)
     parser.add_argument("--verify-only", action="store_true")
-    parser.add_argument(
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument(
         "--centos7", action="store_true", help="Use the local x86-64 glibc 2.17 build policy"
+    )
+    policy.add_argument(
+        "--manylinux2014", action="store_true", help="Verify the glibc 2.17 PyPI release build"
     )
     args = parser.parse_args()
     if args.verify_only:
-        verify_final(args.wheel.resolve(), centos7=args.centos7)
+        verify_final(args.wheel.resolve(), centos7=args.centos7, manylinux2014=args.manylinux2014)
     else:
         require(args.dest_dir is not None, "repair requires destination")
-        repair(args.wheel.resolve(), args.dest_dir.resolve(), centos7=args.centos7)
+        repair(
+            args.wheel.resolve(),
+            args.dest_dir.resolve(),
+            centos7=args.centos7,
+            manylinux2014=args.manylinux2014,
+        )
 
 
 if __name__ == "__main__":

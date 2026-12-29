@@ -1,10 +1,10 @@
 [build-system]
-requires = ["scikit-build-core>=0.10"]
+requires = ["scikit-build-core>=1.2.1"]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "openlbm"
-version = "1.0.0"
+version = "1.0.1"
 description = "High-performance C++20/Python Dry Linear Baroclinic Model (LBM) with matrix-free Krylov solver and NetCDF/GRIB2 I/O"
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -34,13 +34,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Atmospheric Science",
     "Topic :: Scientific/Engineering :: Physics",
 ]
-requires-python = ">=3.10"
-dependencies = [
-    "numpy>=1.24",
-    "netCDF4>=1.6",
-    "xarray>=2023.1",
-    "eccodes>=2.43.0",
-]
+dynamic = ["requires-python", "dependencies", "optional-dependencies"]
 
 [project.urls]
 Homepage = "https://github.com/zsy1207/OpenLBM"
@@ -48,16 +42,35 @@ Repository = "https://github.com/zsy1207/OpenLBM"
 Documentation = "https://github.com/zsy1207/OpenLBM#documentation-index"
 Issues = "https://github.com/zsy1207/OpenLBM/issues"
 
-[project.optional-dependencies]
-# Preserve extra names for compatibility; these dependencies are now defaults.
-# ecCodes 2.43+ supplies a native binary on supported pip platforms.
-xarray = ["xarray>=2023.1"]
-grib = ["eccodes>=2.43.0"]
-aim = ["scipy>=1.10"]
-dev = ["pytest>=7.0", "scipy>=1.10", "ruff==0.17.6", "clang-format==18.1.8", "mypy==2.4.1", "pre-commit>=3.7"]
-
 [project.scripts]
 openlbm = "openlbm.cli:main"
+
+# libc is a wheel tag, not a Python environment marker. Only the manylinux2014
+# build needs older binary dependencies. Keep modern wheels and source builds
+# independent of those upper bounds.
+[[tool.dynamic-metadata]]
+provider = { path = "python", module = "openlbm_build_metadata" }
+dev = ["pytest>=7.0", "ruff==0.17.6", "clang-format==18.1.8", "mypy==2.4.1", "pre-commit>=3.7"]
+
+[tool.dynamic-metadata.default]
+python = ">=3.10"
+dependencies = ["numpy>=1.24", "netCDF4>=1.6", "xarray>=2023.1"]
+grib = "eccodes>=2.43.0"
+aim = "scipy>=1.10"
+
+[tool.dynamic-metadata.manylinux2014]
+# The last ecCodes wheel bundling a native glibc 2.17 library covers CPython
+# through 3.12. Newer NumPy, pandas and netCDF4 releases require a newer libc.
+python = ">=3.10,<3.13"
+dependencies = [
+    "numpy>=1.24,<2.3",
+    "netCDF4>=1.6,<=1.7.2",
+    "cftime>=1.6.2,<=1.6.5",
+    "xarray>=2023.1",
+    "pandas>=2.1,<=2.3.2",
+]
+grib = "eccodes==2.38.3"
+aim = "scipy>=1.10,<1.17"
 
 [tool.scikit-build]
 cmake.build-type = "Release"
@@ -135,7 +148,8 @@ ignore_missing_imports = true
 
 [tool.cibuildwheel]
 # openlbm loads the native shared library via ctypes (py3-none-<platform> wheel),
-# so building once per OS produces a Python-ABI-independent wheel for Python 3.10+.
+# so one build covers all supported interpreters for each wheel platform.
+# The additional glibc 2.17 wheel is built by build_manylinux2014.sh.
 build = "cp312-*"
 skip = "*-musllinux_* *-win32 pp*"
 archs = ["auto64"]

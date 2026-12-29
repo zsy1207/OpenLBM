@@ -30,9 +30,37 @@ You can also invoke CMake directly (`cmake -S . -B build && cmake --build build 
 
 ### CentOS 7 x86-64 (glibc 2.17)
 
-Use this local build for a legacy machine that cannot install the published
-`manylinux_2_28_x86_64` wheel. CentOS 7 is end-of-life. Run the build from the
-repository root on a modern x86-64 Linux host with Docker, Bash, curl, GNU tar,
+#### Install from PyPI
+
+For OpenLBM 1.0.1, use a glibc 2.17-compatible **CPython 3.10, 3.11 or 3.12**.
+For example, with Python 3.12 installed on the target machine, run
+
+```bash
+python3.12 -m venv "$HOME/openlbm-venv"
+. "$HOME/openlbm-venv/bin/activate"
+python -m pip install --only-binary=:all: "openlbm==1.0.1"
+python -m pip check
+python -m eccodes selfcheck
+openlbm info -T 7 -L 5
+```
+
+pip selects a `manylinux_2_17_x86_64.manylinux2014_x86_64` wheel for glibc
+2.17–2.27. Its dependency metadata selects binary-compatible NumPy, netCDF4,
+cftime, pandas and ecCodes. The ecCodes 2.38.3 wheels bundle the native library
+for these three CPython versions. Use `openlbm[aim]==1.0.1` for the optional
+SciPy solver. Linux x86-64 systems with glibc 2.28+ prefer the modern wheel.
+
+To reproduce the PyPI wheel from a checkout, run
+`bash .github/scripts/build_manylinux2014.sh dist/manylinux2014` on a modern
+Linux x86-64 host with Docker, Bash, Python 3.12 and pip. The script compiles on
+glibc 2.17, bundles the same GNU OpenMP runtime as the modern Linux wheel,
+and tests fresh installs with all three interpreters in CentOS 7.9. The host
+downloads the dependencies from PyPI. Containers run without network access.
+
+#### Build a complete offline environment
+
+CentOS 7 is end-of-life. For targets without Python or PyPI access, run the
+following from the repository root on a modern x86-64 Linux host with Docker, Bash, curl, GNU tar,
 bzip2 and sha256sum. The host downloads two images pinned by digest and checks
 the package hashes. Both containers run with networking disabled.
 
@@ -68,8 +96,8 @@ the printed path and repeat the `export` line. Unset any `OPENLBM_LIB` or
 `PYTHONPATH` pointing to a different installation. To relocate the environment
 again, unpack the original archive into a fresh directory.
 
-The archive supplies the full dependency stack. Installing just the wheel with
-pip can select native ecCodes dependencies that require a newer glibc.
+The archive supplies the full dependency stack. Keep the local wheel inside
+this environment because it uses the conda-provided ecCodes runtime.
 The [explicit conda-forge lock](../.github/scripts/centos7/runtime-linux-64.lock)
 uses `CONDA_OVERRIDE_GLIBC=2.17` with Python 3.12, pip, NumPy, netCDF4, xarray,
 SciPy, pthreads OpenBLAS, conda-pack 0.9.2, python-eccodes and ecCodes 2.50.0.
