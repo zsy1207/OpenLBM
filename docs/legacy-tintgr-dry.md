@@ -43,22 +43,15 @@ custom `physical_constants` (`physical_constants_*`) metadata so
 `DryLBM.from_netcdf()` and `DryLBM.from_xarray()` restore them automatically
 (explicit keyword arguments still override persisted attributes), while runtime
 policies such as `transient_only` and TINTGR history are not persisted and must
-still be supplied explicitly. By contrast, GRIB2 exports (`to_grib()`) store
-only full-level `sigma` values and omit vertical-grid, damping/hyper-diffusion,
-and custom `physical_constants` metadata (emitting a `UserWarning` when
-non-default settings or custom constants are exported). When reopening a
-GRIB2 basic state—or overriding persisted NetCDF4/xarray metadata—retain the
-six constants separately from other configuration keys and pass them explicitly:
+still be supplied explicitly. To override physical constants on reload, pass
+the six constants separately from other configuration keys.
 
 ```python
 config = model.get_physical_config()
 constants = {name: config[name] for name in ("radius", "omega", "gravity", "r_gas", "cp", "p_ref")}
-# NetCDF4/xarray exports persist custom physical_constants automatically:
-#   model.to_netcdf("basic_state.nc")
-#   DryLBM.from_netcdf("basic_state.nc", transient_only=True)
-# GRIB2 omits vertical-grid, damping, and custom physical_constants metadata;
-# supply physical_constants=constants (plus vertical/damping and transient policy)
-# explicitly when loading with DryLBM.from_grib(...).
+model.to_netcdf("basic_state.nc")
+with DryLBM.from_netcdf("basic_state.nc", transient_only=True, physical_constants=constants) as restored:
+    assert restored.transient_only
 ```
 
 Retain the full run configuration and two-level checkpoint separately.
@@ -189,15 +182,10 @@ hydrostatic matrix $Z'=GT'/g$; a constant lower-surface height is zero
 in this perturbation diagnostic, and no surface-pressure correction is
 added.
 
-Use `model.to_netcdf`, `model.to_xarray`, or `model.to_grib` with this
-mapping. Retain the day index, nominal midpoint, both sample counts
-and both normalization durations separately: the plain grid dictionary
-contains arrays, not the observation clock. GRIB2 writes the standard streamfunction, velocity-potential,
-pressure-velocity and geopotential-height-anomaly parameters. The height
-values retain the configured model gravity (no silent conversion to
-standard gravity); GRIB geopotential metre (gpm) labels and missing
-configuration metadata must not be mistaken for a different numerical
-convention. Prefer NetCDF/xarray for preserving the actual model constants.
+Use `model.to_netcdf` or `model.to_xarray` with this mapping. Retain the
+day index, nominal midpoint, both sample counts and both normalization
+durations separately. The plain grid dictionary contains only arrays.
+Height values retain the configured model gravity.
 The optional disk-backed `write_daily_npz(..., diagnostics=True)` collector and the June 2022 recipe
 use unit-explicit archive member names `psi_m2_s`, `chi_m2_s`,
 `w_Pa_s`, and `z_m`. Publication claims require separate actual old

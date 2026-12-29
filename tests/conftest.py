@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -179,52 +178,6 @@ def run_rlimit_as_subprocess(
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
     return proc
-
-
-def _smoke_official_eccodes(eccodes_mod: object) -> bool:
-    """Verify the official ``eccodes`` Python package can create and release a GRIB2 sample."""
-    h = None
-    try:
-        h = eccodes_mod.codes_grib_new_from_samples("GRIB2")
-        return h is not None
-    finally:
-        if h is not None:
-            eccodes_mod.codes_release(h)
-
-
-def has_eccodes() -> bool:
-    """Return True if OpenLBM's ecCodes GRIB2 backend can create a GRIB2 sample handle."""
-    try:
-        from openlbm.io import _import_eccodes
-
-        return _smoke_official_eccodes(_import_eccodes())
-    except Exception:
-        return False
-
-
-def _is_truthy_env(name: str) -> bool:
-    val = os.environ.get(name, "").strip().lower()
-    return bool(val) and val not in {"0", "false", "no", "off"}
-
-
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Skip @pytest.mark.grib tests when ecCodes is absent, unless strictly required."""
-    if _is_truthy_env("OPENLBM_REQUIRE_ECCODES"):
-        return
-
-    markexpr = (config.getoption("-m", default="") or "").strip()
-    if re.search(r"(?<!not\s)\bgrib\b", markexpr):
-        return
-
-    if has_eccodes():
-        return
-
-    skip_grib = pytest.mark.skip(
-        reason="ecCodes not available (set OPENLBM_REQUIRE_ECCODES=1 or pass -m grib to require)"
-    )
-    for item in items:
-        if item.get_closest_marker("grib") is not None:
-            item.add_marker(skip_grib)
 
 
 @pytest.fixture

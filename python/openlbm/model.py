@@ -60,10 +60,7 @@ from .io import (
     _validate_io_field_axes,
     _validate_max_bytes,
     _validate_selected_time_axes,
-    is_grib_path,
-    read_grib,
     resolve_fields,
-    write_grib,
     write_netcdf,
 )
 from .io import (
@@ -96,33 +93,19 @@ MAX_NLAT = 1024
 MAX_NLON = 2048
 
 # Maximum angular discrepancy (degrees) allowed when matching input longitudes
-# to the model's [0, 360) grid. Large enough for GRIB2 microdegree quantization
-# (< 1e-3 deg) while tight enough to reject half-grid offsets (0.5 * 360 / nlon).
+# to the model's [0, 360) grid. Allow coordinate rounding while
+# rejecting half-grid offsets (0.5 * 360 / nlon).
 _LON_MATCH_TOL_DEG = 1e-3
 
 # Maximum angular discrepancy (degrees) allowed when matching input latitudes
-# to the model's Gauss-Legendre grid (matches _is_gaussian_latitudes and GRIB2).
+# to the model's Gauss-Legendre grid.
 _LAT_MATCH_TOL_DEG = 1e-3
 
 # Maximum discrepancy allowed when matching input sigma levels to model.sigma
 # (capped by 0.25 * min_dsigma when nlev >= 2).
 _SIGMA_MATCH_TOL = 1e-4
 
-_DEFAULT_HDIFF_ORDER = 2
-_DEFAULT_HDIFF_EFOLD_SEC = 86400.0
-_DEFAULT_PI_DAMPING = 0.0
 _VALID_DAMPING_PRESETS = ("default", "experimental_weak_ft")
-
-
-def _default_damping_profiles(sigma: np.ndarray) -> dict[str, np.ndarray]:
-    """Compute default OpenLBM 1D damping profiles [s^-1] matching C++ defaults."""
-    day = 86400.0
-    s = np.asarray(sigma, dtype=np.float64)
-    pbl = np.where(s > 0.70, ((s - 0.70) / 0.30) ** 2, 0.0)
-    top = np.where(s < 0.06, ((0.06 - s) / 0.06) ** 2, 0.0)
-    rate_mom = (1.0 / (20.0 * day)) + pbl * (1.0 / day) + top * (1.0 / (2.0 * day))
-    rate_T = (1.0 / (15.0 * day)) + pbl * (1.0 / day) + top * (1.0 / (2.0 * day))
-    return {"rayleigh_vor": rate_mom, "rayleigh_div": rate_mom.copy(), "newtonian_T": rate_T}
 
 
 def _parse_damping_preset(value: Any) -> str:
@@ -222,53 +205,6 @@ def _validate_vertical_coord_types(
     _validate_vertical_coord_type(attrs)
 
 
-def _resolve_selected_sigma(
-    sigma: np.ndarray | None,
-    selected_fields: Mapping[str, np.ndarray],
-    var_sigma: Mapping[str, np.ndarray] | None,
-    source_key_by_target: Mapping[str, str] | None = None,
-) -> np.ndarray | None:
-    """Resolve the vertical sigma axis for selected 3D fields.
-
-    When per-variable sigma axes are available (e.g. from ``read_grib``), uses
-    the selected 3D fields' own sigma axis and raises ``ValueError`` if selected
-    3D fields have inconsistent or missing sigma axes instead of silently
-    falling back to ``None`` (model-default levels).
-    """
-    if not var_sigma:
-        return sigma
-
-    selected_3d_sigmas: list[tuple[str, np.ndarray]] = []
-    for target_name, arr in selected_fields.items():
-        if arr.ndim != 3:
-            continue
-        src_key = (
-            source_key_by_target[target_name] if source_key_by_target is not None else target_name
-        )
-        if src_key in var_sigma:
-            selected_3d_sigmas.append((src_key, _io_validate_1d_coord(var_sigma[src_key], "sigma")))
-        elif sigma is None:
-            raise ValueError(
-                f"Selected 3D field '{src_key}' has no sigma coordinate axis; "
-                f"cannot silently substitute model-default sigma levels"
-            )
-
-    if not selected_3d_sigmas:
-        return sigma
-
-    ref_name, ref_sigma = selected_3d_sigmas[0]
-    for other_name, other_sigma in selected_3d_sigmas[1:]:
-        if other_sigma.shape != ref_sigma.shape or not np.allclose(
-            other_sigma, ref_sigma, rtol=0.0, atol=1e-12
-        ):
-            raise ValueError(
-                f"Selected 3D fields have inconsistent sigma levels: "
-                f"'{ref_name}' has {ref_sigma.tolist()} whereas "
-                f"'{other_name}' has {other_sigma.tolist()}"
-            )
-    return ref_sigma
-
-
 def _warn_if_sigma_missing(
     sigma: np.ndarray | None, selected: Mapping[str, np.ndarray], *, stacklevel: int
 ) -> None:
@@ -309,8 +245,8 @@ def _extract_and_validate_resolved_fields(
     sigma: np.ndarray | None,
     use_source_key_for_shape_errors: bool,
     stacklevel: int = 3,
-) -> tuple[dict[str, np.ndarray], dict[str, str] | None, np.ndarray | None]:
-    """Extract, unmask, and validate resolved fields, axes, and vertical sigma."""
+) -> tuple[dict[str, np.ndarray], dict[str, str] | None]:
+    """Extract, unmask, and validate resolved fields and their axes."""
     fields = data["fields"]
     attrs = data.get("attrs") or {}
     var_vtypes = data.get("var_vertical_coord_types")
@@ -324,7 +260,6 @@ def _extract_and_validate_resolved_fields(
     )
 
     selected: dict[str, np.ndarray] = {}
-    source_key_by_target: dict[str, str] = {}
     selected_var_vtypes: dict[str, str] | None = {} if var_vtypes is not None else None
     var_dims = data.get("var_dims") or {}
     time_dims = data.get("time_dims")
@@ -338,20 +273,12 @@ def _extract_and_validate_resolved_fields(
                 time_dims=time_dims,
             )
             selected[target_name] = arr
-            source_key_by_target[target_name] = key
             if selected_var_vtypes is not None and var_vtypes is not None and key in var_vtypes:
                 selected_var_vtypes[target_name] = var_vtypes[key]
 
     _validate_io_field_axes(data, selected_source_keys)
-
-    resolved_sigma = _resolve_selected_sigma(
-        sigma,
-        selected,
-        data.get("var_sigma"),
-        source_key_by_target,
-    )
-    _warn_if_sigma_missing(resolved_sigma, selected, stacklevel=stacklevel + 1)
-    return selected, selected_var_vtypes, resolved_sigma
+    _warn_if_sigma_missing(sigma, selected, stacklevel=stacklevel + 1)
+    return selected, selected_var_vtypes
 
 
 def _validate_sigma_values(sigma_arr: np.ndarray) -> bool:
@@ -1683,8 +1610,7 @@ class DryLBM:
                 raise RuntimeError(f"openlbm_default_config_v2 failed: {detail}")
         # Compare explicit values with the actual native defaults before
         # overwriting them so NetCDF4/xarray exports persist custom constants
-        # only when non-default and GRIB2 warns only when custom constants
-        # would be dropped.
+        # only when non-default.
         self._has_custom_physical_constants = physical is not None and any(
             value != float(getattr(cfg, key)) for key, value in physical.items()
         )
@@ -1727,7 +1653,6 @@ class DryLBM:
                 cfg.sigma_half = p
             cfg.vertical_scheme = int(vscheme_enum)
 
-        preset_profiles: dict[str, np.ndarray] | None = None
         if preset == "experimental_weak_ft":
             preset_fn = self._core.get_experimental_weak_ft_damping_profiles_fn()
             if preset_fn is None:
@@ -1757,11 +1682,6 @@ class DryLBM:
             cfg.rayleigh_div = p_r_div.ctypes.data_as(_DOUBLE_P)
             cfg.newtonian_T = p_n_T.ctypes.data_as(_DOUBLE_P)
             cfg.hdiff_efold_sec = p_hdiff.value
-            preset_profiles = {
-                "rayleigh_vor": p_r_vor.copy(),
-                "rayleigh_div": p_r_div.copy(),
-                "newtonian_T": p_n_T.copy(),
-            }
         if hdiff_order is not None:
             cfg.hdiff_order = int(hdiff_order)
         if hdiff_efold_sec is not None:
@@ -1907,25 +1827,6 @@ class DryLBM:
                 self.sigma.ctypes.data_as(_DOUBLE_P),
             )
         )
-
-        supplied_custom_profiles = any(
-            arr is not None for arr in (rayleigh_vor, rayleigh_div, newtonian_T)
-        )
-        if supplied_custom_profiles:
-            expected_profiles = (
-                preset_profiles
-                if preset_profiles is not None
-                else _default_damping_profiles(self.sigma)
-            )
-            active_profiles = self.get_damping_profiles()
-            self._has_custom_damping_profiles = any(
-                not np.allclose(
-                    active_profiles[name], expected_profiles[name], rtol=1e-12, atol=1e-15
-                )
-                for name in DAMPING_PROFILE_NAMES
-            )
-        else:
-            self._has_custom_damping_profiles = False
 
         if self._core.has_vertical_grid:
             self.sigma_half = np.empty(self.nlev + 1, dtype=np.float64)
@@ -3736,7 +3637,7 @@ class DryLBM:
         }
 
     # ------------------------------------------------------------------
-    # NetCDF4 and GRIB2 I/O helpers
+    # NetCDF4 and xarray I/O helpers
     # ------------------------------------------------------------------
 
     @classmethod
@@ -3779,7 +3680,7 @@ class DryLBM:
                 data = {**data, "fields": conv_fields, "var_attrs": conv_attrs}
                 fields = conv_fields
 
-        selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
+        selected, selected_var_vtypes = _extract_and_validate_resolved_fields(
             data,
             resolved,
             sigma=sigma,
@@ -3833,8 +3734,8 @@ class DryLBM:
             if "vertical_scheme" in attrs:
                 init_kwargs["vertical_scheme"] = _parse_vertical_scheme(attrs["vertical_scheme"])
             else:
-                # Legacy v0.1 NetCDF files, external datasets without vertical_scheme
-                # metadata, and GRIB2 files default to LEGACY_MIDPOINT so existing
+                # Legacy v0.1 NetCDF files and external datasets without vertical_scheme
+                # metadata default to LEGACY_MIDPOINT so existing
                 # artifacts are never silently reinterpreted under Simmons-Burridge.
                 init_kwargs["vertical_scheme"] = VerticalScheme.LEGACY_MIDPOINT
                 missing_attrs.append("vertical_scheme")
@@ -3848,7 +3749,7 @@ class DryLBM:
                 )
             else:
                 # Older NetCDF/xarray files lacking hdiff_momentum_mode metadata
-                # and GRIB2 files default to LEGACY so existing artifacts are never
+                # default to LEGACY so existing artifacts are never
                 # silently reinterpreted under shifted momentum hyper-diffusion.
                 init_kwargs["hdiff_momentum_mode"] = HdiffMomentumMode.LEGACY
                 missing_attrs.append("hdiff_momentum_mode")
@@ -4040,49 +3941,6 @@ class DryLBM:
             allow_empty=allow_empty,
             resolved=resolved_meta,
             fallback_shapes=fallback_shapes,
-            **kwargs,
-        )
-
-    @classmethod
-    def from_grib(
-        cls,
-        path: str | Path,
-        *,
-        truncation: int | None = None,
-        max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
-        max_truncation: int | None = DEFAULT_MAX_TRUNCATION,
-        max_nlev: int | None = DEFAULT_MAX_NLEV,
-        allow_empty: bool = False,
-        convert_units: bool = False,
-        **kwargs: Any,
-    ) -> DryLBM:
-        """Construct a :class:`DryLBM` and load its basic state from a GRIB2 file.
-
-        If ``truncation`` is omitted, infers the largest quadratic truncation
-        supported by both ``nlat`` and ``nlon``. Basic-state arrays are loaded
-        raw by default (``spectral_truncate=False``); pass
-        ``spectral_truncate=True`` to project onto truncation ``T``.
-        Pass ``convert_units=True`` to convert recognized CF units to SI in
-        memory; defaults to ``False``.
-
-        GRIB2 stores only full-level ``sigma`` values (not ``vertical_scheme``,
-        ``sigma_half``, ``hdiff_momentum_mode``, or damping/hyper-diffusion
-        settings), so imports default to :attr:`VerticalScheme.LEGACY_MIDPOINT`
-        with arithmetic-midpoint interfaces and :attr:`HdiffMomentumMode.LEGACY`
-        (emitting a :class:`UserWarning`), and default damping/hyper-diffusion
-        settings. Pass ``vertical_scheme=...``, ``sigma_half=...``,
-        ``hdiff_momentum_mode=...``, and damping options explicitly when
-        importing non-legacy or custom-configured models. Non-default
-        ``physical_constants`` must also be provided explicitly.
-        """
-        _preflight_transient_only_io(kwargs)
-        return cls._from_io_dict(
-            read_grib(path, max_bytes=max_bytes),
-            truncation=truncation,
-            max_truncation=max_truncation,
-            max_nlev=max_nlev,
-            allow_empty=allow_empty,
-            convert_units=convert_units,
             **kwargs,
         )
 
@@ -4364,7 +4222,7 @@ class DryLBM:
         return oriented
 
     def orient_fields(self, data: Mapping[str, Any]) -> dict[str, np.ndarray]:
-        """Orient fields from an I/O dict (NetCDF4/GRIB2/xarray) to match this model's axes."""
+        """Orient fields from an I/O dict (NetCDF4/xarray) to match this model's axes."""
         fields = data["fields"]
         attrs = data.get("attrs")
         var_vtypes = data.get("var_vertical_coord_types")
@@ -4377,14 +4235,9 @@ class DryLBM:
             attrs_vertical_coord_type_derived=attrs_vtype_derived,
         )
         _validate_io_field_axes(data, selected_keys)
-        sigma = _resolve_selected_sigma(
-            data.get("sigma"),
-            {k: _unmask_float64(v) for k, v in fields.items()},
-            data.get("var_sigma"),
-        )
         return self._orient_field_mapping(
             fields,
-            sigma=sigma,
+            sigma=data.get("sigma"),
             lat=data.get("lat"),
             lon=data.get("lon"),
             attrs=attrs,
@@ -4397,29 +4250,11 @@ class DryLBM:
         self,
         data: Mapping[str, Any],
         *,
-        allow_empty: bool = False,
-        convert_units: bool = False,
-        resolved: Mapping[str, str | None] | None = None,
+        resolved: Mapping[str, str | None],
     ) -> dict[str, np.ndarray | None]:
-        if resolved is None:
-            resolved = resolve_fields(
-                data["fields"],
-                FORCING_ALIASES,
-                var_attrs=data.get("var_attrs"),
-                metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
-                kind="forcing",
-                allow_empty=allow_empty,
-                convert_units=convert_units,
-                stacklevel=4,
-            )
-            if convert_units:
-                conv_fields, conv_attrs = _convert_resolved_fields_to_si(
-                    data["fields"], data.get("var_attrs"), resolved
-                )
-                data = {**data, "fields": conv_fields, "var_attrs": conv_attrs}
         attrs = data.get("attrs") or {}
         attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
-        selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
+        selected, selected_var_vtypes = _extract_and_validate_resolved_fields(
             data,
             resolved,
             sigma=data.get("sigma"),
@@ -4428,7 +4263,7 @@ class DryLBM:
         )
         oriented = self._orient_field_mapping(
             selected,
-            sigma=sigma,
+            sigma=data.get("sigma"),
             lat=data.get("lat"),
             lon=data.get("lon"),
             attrs=attrs,
@@ -4451,7 +4286,7 @@ class DryLBM:
         max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
         convert_units: bool = False,
     ) -> dict[str, np.ndarray | None]:
-        """Read and orient forcing fields from a NetCDF4 or GRIB2 file.
+        """Read and orient forcing fields from a NetCDF4 file.
 
         Resolves variables to ``forcing_vor``, ``forcing_div``, ``forcing_T``,
         and ``forcing_ps`` using :data:`~openlbm.io.FORCING_ALIASES` and CF-1.8
@@ -4469,15 +4304,8 @@ class DryLBM:
             ``forcing_div``, and ``forcing_ps`` (or attach explicit CF-1.8
             tendency ``standard_name`` and SI tendency ``units``).
         """
-        p = Path(path)
-        if is_grib_path(p):
-            data = read_grib(p, max_bytes=max_bytes)
-            return self._read_forcing_from_io_dict(
-                data, allow_empty=allow_empty, convert_units=convert_units
-            )
-
         data, resolved_meta, _fallback_shapes = _load_metadata_first(
-            p,
+            Path(path),
             backend="netcdf",
             alias_table=FORCING_ALIASES,
             metadata_required_aliases=METADATA_REQUIRED_FORCING_ALIASES,
@@ -4486,9 +4314,7 @@ class DryLBM:
             max_bytes=max_bytes,
             convert_units=convert_units,
         )
-        return self._read_forcing_from_io_dict(
-            data, allow_empty=allow_empty, resolved=resolved_meta
-        )
+        return self._read_forcing_from_io_dict(data, resolved=resolved_meta)
 
     def read_forcing_xarray(
         self,
@@ -4517,9 +4343,7 @@ class DryLBM:
             max_bytes=max_bytes,
             convert_units=convert_units,
         )
-        return self._read_forcing_from_io_dict(
-            data, allow_empty=allow_empty, resolved=resolved_meta
-        )
+        return self._read_forcing_from_io_dict(data, resolved=resolved_meta)
 
     def _read_state_metadata_first(
         self,
@@ -4641,7 +4465,7 @@ class DryLBM:
                 scale_only=True,
             )
             data = {**data, "fields": conv_fields, "var_attrs": conv_attrs}
-        selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
+        selected, selected_var_vtypes = _extract_and_validate_resolved_fields(
             data,
             resolved,
             sigma=data.get("sigma"),
@@ -4650,7 +4474,7 @@ class DryLBM:
         )
         oriented = self._orient_field_mapping(
             selected,
-            sigma=sigma,
+            sigma=data.get("sigma"),
             lat=data.get("lat"),
             lon=data.get("lon"),
             attrs=attrs,
@@ -4708,7 +4532,7 @@ class DryLBM:
         max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
         convert_units: bool = False,
     ) -> dict[str, np.ndarray | None]:
-        """Read and orient a grid-space perturbation state from NetCDF4 or GRIB2.
+        """Read and orient a grid-space perturbation state from NetCDF4.
 
         Resolves variables to ``u``, ``v``, ``vor``, ``div``, ``T``, and ``ps``
         using :data:`~openlbm.io.STATE_ALIASES`. When loading a multi-step
@@ -4721,97 +4545,15 @@ class DryLBM:
         """
         idx = _require_int(time_index, "time_index")
 
-        p = Path(path)
-        if not is_grib_path(p):
-            return self._read_state_metadata_first(
-                p,
-                backend="netcdf",
-                idx=idx,
-                allow_empty=allow_empty,
-                max_bytes=max_bytes,
-                convert_units=convert_units,
-                stacklevel=4,
-            )
-
-        data = read_grib(p, max_bytes=max_bytes)
-        resolved = resolve_fields(
-            data["fields"],
-            STATE_ALIASES,
-            var_attrs=data.get("var_attrs"),
-            kind="state",
+        return self._read_state_metadata_first(
+            Path(path),
+            backend="netcdf",
+            idx=idx,
             allow_empty=allow_empty,
+            max_bytes=max_bytes,
             convert_units=convert_units,
-            stacklevel=3,
+            stacklevel=4,
         )
-        attrs = data.get("attrs") or {}
-        var_vtypes = data.get("var_vertical_coord_types")
-        attrs_vtype_derived = bool(data.get("vertical_coord_type_derived", False))
-
-        sliced_fields: dict[str, np.ndarray] = dict(data["fields"])
-        sliced_2d_keys: set[str] = set()
-
-        for target_name, key in resolved.items():
-            if key is None:
-                continue
-            arr = _unmask_float64(data["fields"][key])
-            expected_ndim = 2 if target_name == "ps" else 3
-            if idx not in (0, -1):
-                raise ValueError(
-                    f"time_index={idx} cannot be applied to single-snapshot field "
-                    f"'{target_name}' without a time dimension"
-                )
-            if arr.ndim != expected_ndim:
-                raise ValueError(
-                    f"State field '{target_name}' must be {expected_ndim}D after time "
-                    f"selection, got shape {arr.shape}"
-                )
-            sliced_fields[key] = arr
-            if arr.ndim == 2:
-                sliced_2d_keys.add(key)
-
-        sliced_var_vtypes = (
-            {k: v for k, v in var_vtypes.items() if k not in sliced_2d_keys}
-            if var_vtypes is not None
-            else None
-        )
-        sliced_data = {
-            **data,
-            "fields": sliced_fields,
-            "var_vertical_coord_types": sliced_var_vtypes,
-        }
-        if convert_units:
-            conv_fields, conv_attrs = _convert_resolved_fields_to_si(
-                sliced_data["fields"],
-                sliced_data.get("var_attrs"),
-                resolved,
-                scale_only=True,
-            )
-            sliced_data = {**sliced_data, "fields": conv_fields, "var_attrs": conv_attrs}
-        selected, selected_var_vtypes, sigma = _extract_and_validate_resolved_fields(
-            sliced_data,
-            resolved,
-            sigma=data.get("sigma"),
-            use_source_key_for_shape_errors=False,
-            stacklevel=2,
-        )
-        oriented = self._orient_field_mapping(
-            selected,
-            sigma=sigma,
-            lat=data.get("lat"),
-            lon=data.get("lon"),
-            attrs=attrs,
-            var_vertical_coord_types=selected_var_vtypes,
-            selected_keys=tuple(k for k, a in selected.items() if a.ndim == 3),
-            attrs_vertical_coord_type_derived=attrs_vtype_derived,
-        )
-        return {
-            "u": oriented.get("u"),
-            "v": oriented.get("v"),
-            "vor": oriented.get("vor"),
-            "div": oriented.get("div"),
-            "T": oriented.get("T"),
-            "ps": oriented.get("ps"),
-        }
 
     def _extract_array_fields(self, result: Mapping[str, Any] | None) -> dict[str, np.ndarray]:
         src = result if result is not None else self.get_basic_state()
@@ -4950,117 +4692,6 @@ class DryLBM:
             chunksizes=chunksizes,
         )
 
-    def _warn_if_grib_nonroundtrippable(self) -> None:
-        flags = _check_grib_nonroundtrippable_config(
-            vertical_scheme=self.vertical_scheme,
-            hdiff_momentum_mode=self.hdiff_momentum_mode,
-            sigma=self.sigma,
-            sigma_half=self.sigma_half,
-            damping_preset=self.damping_preset,
-            hdiff_order=self.hdiff_order,
-            hdiff_efold_sec=self.hdiff_efold_sec,
-            pi_damping=self.pi_damping,
-            has_custom_damping_profiles=bool(self._has_custom_damping_profiles),
-        )
-        has_custom_physical_constants = self._has_custom_physical_constants
-
-        if any(flags.values()) or has_custom_physical_constants:
-            lost: list[str] = []
-            reimport_args: list[str] = []
-            if flags["is_non_legacy_scheme"]:
-                lost.append(f"vertical_scheme={self.vertical_scheme.name.lower()!r}")
-                reimport_args.append(f"vertical_scheme=VerticalScheme.{self.vertical_scheme.name}")
-            if flags["has_non_midpoint_interfaces"]:
-                lost.append("non-midpoint sigma_half interfaces")
-                reimport_args.append("sigma_half=...")
-            if flags["is_non_legacy_hdiff"]:
-                lost.append(f"hdiff_momentum_mode={self.hdiff_momentum_mode.name.lower()!r}")
-                reimport_args.append(
-                    f"hdiff_momentum_mode=HdiffMomentumMode.{self.hdiff_momentum_mode.name}"
-                )
-            if flags["is_non_default_preset"]:
-                lost.append(f"damping_preset={self.damping_preset!r}")
-                reimport_args.append(f"damping_preset={self.damping_preset!r}")
-            if flags["is_non_default_hdiff_order"]:
-                lost.append(f"hdiff_order={self.hdiff_order}")
-                reimport_args.append(f"hdiff_order={self.hdiff_order}")
-            if flags["is_non_default_hdiff_efold"]:
-                lost.append(f"hdiff_efold_sec={self.hdiff_efold_sec:g}")
-                reimport_args.append(f"hdiff_efold_sec={self.hdiff_efold_sec:g}")
-            if flags["is_non_default_pi_damping"]:
-                lost.append(f"pi_damping={self.pi_damping:g}")
-                reimport_args.append(f"pi_damping={self.pi_damping:g}")
-            if flags["has_custom_damping_profiles"]:
-                lost.append("custom 1D damping profiles")
-                reimport_args.append("rayleigh_vor=.../rayleigh_div=.../newtonian_T=...")
-            if has_custom_physical_constants:
-                lost.append("custom physical_constants")
-                reimport_args.append("physical_constants=...")
-            warnings.warn(
-                f"GRIB2 output does not store {', '.join(lost)}; reloading via "
-                f"DryLBM.from_grib() defaults to VerticalScheme.LEGACY_MIDPOINT with "
-                f"arithmetic-midpoint interfaces, HdiffMomentumMode.LEGACY, default "
-                f"damping/hyper-diffusion settings, and default Earth physical_constants. Pass "
-                f"{', '.join(reimport_args)} explicitly on import, or use "
-                f"to_netcdf()/to_xarray() to retain supported vertical-grid, "
-                f"damping/hyper-diffusion, and custom physical_constants metadata.",
-                UserWarning,
-                stacklevel=3,
-            )
-
-    def to_grib(
-        self,
-        path: str | Path,
-        result: Mapping[str, Any] | None = None,
-        *,
-        bits_per_value: int = 24,
-    ) -> Path:
-        """Write model output (or current basic state) to a GRIB2 file.
-
-        Emits a :class:`UserWarning` when the model uses a non-legacy
-        ``vertical_scheme``, non-midpoint ``sigma_half`` interfaces, a
-        non-legacy ``hdiff_momentum_mode``, non-default damping or
-        hyper-diffusion settings, or custom ``physical_constants``, since GRIB2
-        stores only full-level ``sigma`` values. Also warns when exporting
-        transient results (which drop custom transient metadata and, for
-        multi-step trajectories, write only the final snapshot). Pass those
-        options explicitly to :meth:`from_grib`, or use :meth:`to_netcdf` /
-        :meth:`to_xarray` to retain supported vertical-grid, damping,
-        physical-constant, and transient metadata.
-        """
-        self._warn_if_grib_nonroundtrippable()
-        fields = self._extract_array_fields(result)
-        time = self._extract_time_coord(result)
-        info = result.get("info") if result is not None else None
-        is_transient = isinstance(info, SolveInfo) and info.mode == "transient"
-        if time is not None:
-            warnings.warn(
-                f"GRIB2 output does not support multi-step trajectories ({len(time)} time steps) "
-                "or custom transient run metadata; writing only the final snapshot "
-                f"(t={float(time[-1]):g}s) and dropping transient metadata. "
-                "Use to_netcdf()/to_xarray() to preserve the full CF-1.8 trajectory and metadata.",
-                UserWarning,
-                stacklevel=2,
-            )
-            fields = {
-                k: np.ascontiguousarray(v[-1]) if v.ndim in (3, 4) else v for k, v in fields.items()
-            }
-        elif is_transient:
-            warnings.warn(
-                "GRIB2 output drops custom transient run metadata (mode, dt, nsteps, scheme, "
-                "total_time_sec). Use to_netcdf()/to_xarray() for lossless transient metadata.",
-                UserWarning,
-                stacklevel=2,
-            )
-        return write_grib(
-            path,
-            fields,
-            sigma=self.sigma,
-            lat=self.lat,
-            lon=self.lon,
-            bits_per_value=bits_per_value,
-        )
-
     def to_xarray(
         self,
         result: Mapping[str, Any] | None = None,
@@ -5098,123 +4729,3 @@ class DryLBM:
             attrs=meta,
             damping_profiles=self.get_damping_profiles(),
         )
-
-
-def _check_grib_nonroundtrippable_config(
-    *,
-    vertical_scheme: Any = None,
-    hdiff_momentum_mode: Any = None,
-    sigma: np.ndarray | Sequence[float] | None = None,
-    sigma_half: np.ndarray | Sequence[float] | None = None,
-    damping_preset: Any = None,
-    hdiff_order: Any = None,
-    hdiff_efold_sec: Any = None,
-    pi_damping: Any = None,
-    damping_profiles: Mapping[str, Any] | None = None,
-    has_custom_damping_profiles: bool | None = None,
-) -> dict[str, bool]:
-    """Evaluate which GRIB2-non-roundtrippable settings deviate from defaults.
-
-    Accepts either typed :class:`DryLBM` attributes or raw metadata values read
-    from NetCDF4/xarray files. Malformed or non-finite numeric values and
-    mismatched array shapes are conservatively flagged as non-default.
-    """
-    if vertical_scheme is None:
-        is_non_legacy_scheme = False
-    elif isinstance(vertical_scheme, VerticalScheme):
-        is_non_legacy_scheme = vertical_scheme != VerticalScheme.LEGACY_MIDPOINT
-    else:
-        is_non_legacy_scheme = str(vertical_scheme).strip().lower() != "legacy_midpoint"
-
-    has_non_midpoint_interfaces = False
-    if sigma_half is not None and sigma is not None:
-        try:
-            sh_arr = np.asarray(sigma_half, dtype=np.float64)
-            sh_tb = sh_arr[::-1] if (sh_arr.size >= 2 and sh_arr[0] > sh_arr[-1]) else sh_arr
-            midpoint_tb = _midpoint_sigma_half_tb(np.asarray(sigma, dtype=np.float64))
-            has_non_midpoint_interfaces = sh_tb.shape != midpoint_tb.shape or not np.allclose(
-                sh_tb, midpoint_tb, atol=1e-12, rtol=0.0
-            )
-        except (TypeError, ValueError):
-            has_non_midpoint_interfaces = True
-
-    if hdiff_momentum_mode is None:
-        is_non_legacy_hdiff = False
-    elif isinstance(hdiff_momentum_mode, HdiffMomentumMode):
-        is_non_legacy_hdiff = hdiff_momentum_mode != HdiffMomentumMode.LEGACY
-    else:
-        is_non_legacy_hdiff = str(hdiff_momentum_mode).strip().lower() != "legacy"
-
-    is_non_default_preset = (
-        damping_preset is not None and str(damping_preset).strip().lower() != "default"
-    )
-
-    is_non_default_hdiff_order = False
-    if hdiff_order is not None:
-        if isinstance(hdiff_order, bool):
-            is_non_default_hdiff_order = True
-        elif isinstance(hdiff_order, (float, np.floating)):
-            order_f = float(hdiff_order)
-            is_non_default_hdiff_order = not math.isfinite(order_f) or order_f != float(
-                _DEFAULT_HDIFF_ORDER
-            )
-        else:
-            try:
-                is_non_default_hdiff_order = int(hdiff_order) != _DEFAULT_HDIFF_ORDER
-            except (TypeError, ValueError):
-                is_non_default_hdiff_order = True
-
-    is_non_default_hdiff_efold = False
-    if hdiff_efold_sec is not None:
-        try:
-            efold = float(hdiff_efold_sec)
-            is_non_default_hdiff_efold = not math.isfinite(efold) or not math.isclose(
-                efold, _DEFAULT_HDIFF_EFOLD_SEC, rel_tol=1e-12, abs_tol=0.0
-            )
-        except (TypeError, ValueError):
-            is_non_default_hdiff_efold = True
-
-    is_non_default_pi_damping = False
-    if pi_damping is not None:
-        try:
-            pi_val = float(pi_damping)
-            is_non_default_pi_damping = not math.isfinite(pi_val) or not math.isclose(
-                pi_val, _DEFAULT_PI_DAMPING, rel_tol=0.0, abs_tol=0.0
-            )
-        except (TypeError, ValueError):
-            is_non_default_pi_damping = True
-
-    if has_custom_damping_profiles is not None:
-        custom_profiles = bool(has_custom_damping_profiles)
-    else:
-        custom_profiles = False
-        if damping_profiles and sigma is not None:
-            try:
-                sig_arr = np.asarray(sigma, dtype=np.float64)
-                default_profiles = _default_damping_profiles(sig_arr)
-            except (TypeError, ValueError):
-                custom_profiles = True
-            else:
-                for pname in DAMPING_PROFILE_NAMES:
-                    if pname in damping_profiles and damping_profiles[pname] is not None:
-                        try:
-                            arr = np.asarray(damping_profiles[pname], dtype=np.float64)
-                        except (TypeError, ValueError):
-                            custom_profiles = True
-                            break
-                        if arr.shape != default_profiles[pname].shape or not np.allclose(
-                            arr, default_profiles[pname], rtol=1e-12, atol=1e-15
-                        ):
-                            custom_profiles = True
-                            break
-
-    return {
-        "is_non_legacy_scheme": is_non_legacy_scheme,
-        "has_non_midpoint_interfaces": has_non_midpoint_interfaces,
-        "is_non_legacy_hdiff": is_non_legacy_hdiff,
-        "is_non_default_preset": is_non_default_preset,
-        "is_non_default_hdiff_order": is_non_default_hdiff_order,
-        "is_non_default_hdiff_efold": is_non_default_hdiff_efold,
-        "is_non_default_pi_damping": is_non_default_pi_damping,
-        "has_custom_damping_profiles": custom_profiles,
-    }

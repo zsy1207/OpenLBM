@@ -1,6 +1,6 @@
 # Building from source
 
-OpenLBM builds on **Linux** (GCC or Clang with C++20 and OpenMP), **Windows** (MSVC with C++20 and OpenMP), and **macOS** (C++20 compiler with OpenMP—Apple Clang does not ship OpenMP by default, so install an OpenMP runtime such as Homebrew `libomp`, or use Homebrew GCC) using **CMake** and `scikit-build-core` with Python 3.10+. Running `pip install` automatically compiles the C++20 shared library (`libopenlbm.so` on Linux, `openlbm.dll` on Windows, `libopenlbm.dylib` on macOS) and bundles it inside the `openlbm` package. The source release contains no precompiled library. Runtime Python dependencies (`numpy`, `netCDF4`, `xarray`, and `eccodes`, where `eccodes>=2.43.0` supplies a native binary on supported pip platforms) install by default; the full test suite and linters require the `dev` extra.
+OpenLBM builds on **Linux** (GCC or Clang with C++20 and OpenMP), **Windows** (MSVC with C++20 and OpenMP), and **macOS** (C++20 compiler with OpenMP—Apple Clang does not ship OpenMP by default, so install an OpenMP runtime such as Homebrew `libomp`, or use Homebrew GCC) using **CMake** and `scikit-build-core` with Python 3.10+. Running `pip install` automatically compiles the C++20 shared library (`libopenlbm.so` on Linux, `openlbm.dll` on Windows, `libopenlbm.dylib` on macOS) and bundles it inside the `openlbm` package. The source release contains no precompiled library. Runtime Python dependencies (`numpy`, `netCDF4` and `xarray`) install by default. The full test suite and linters require the `dev` extra.
 
 ## Linux (GCC or Clang)
 
@@ -20,7 +20,7 @@ python -m pip install .
 openlbm info -T 7 -L 5
 ```
 
-For editable development with test, lint, and formatting tools (`numpy`, `netCDF4`, `xarray`, and `eccodes` are already installed by default):
+For editable development with test, lint, and formatting tools (`numpy`, `netCDF4` and `xarray` are already installed by default):
 
 ```bash
 python -m pip install -e '.[dev]'
@@ -32,30 +32,43 @@ You can also invoke CMake directly (`cmake -S . -B build && cmake --build build 
 
 #### Install from PyPI
 
-For OpenLBM 1.0.1, use a glibc 2.17-compatible **CPython 3.10, 3.11 or 3.12**.
+For OpenLBM 1.1.0, use a glibc 2.17-compatible **CPython 3.10–3.13**.
 For example, with Python 3.12 installed on the target machine, run
 
 ```bash
 python3.12 -m venv "$HOME/openlbm-venv"
 . "$HOME/openlbm-venv/bin/activate"
-python -m pip install --only-binary=:all: "openlbm==1.0.1"
+python -m pip install --only-binary=:all: "openlbm==1.1.0"
 python -m pip check
-python -m eccodes selfcheck
 openlbm info -T 7 -L 5
 ```
 
 pip selects a `manylinux_2_17_x86_64.manylinux2014_x86_64` wheel for glibc
-2.17–2.27. Its dependency metadata selects binary-compatible NumPy, netCDF4,
-cftime, pandas and ecCodes. The ecCodes 2.38.3 wheels bundle the native library
-for these three CPython versions. Use `openlbm[aim]==1.0.1` for the optional
-SciPy solver. Linux x86-64 systems with glibc 2.28+ prefer the modern wheel.
+2.17–2.27. Use `openlbm[aim]==1.1.0` for the optional SciPy solver.
+Linux x86-64 systems with glibc 2.28+ prefer the modern wheel.
 
-To reproduce the PyPI wheel from a checkout, run
+#### Build the manylinux2014 wheel
+
+The `manylinux2014` wheel selects compatible NumPy, pandas, netCDF4 and cftime
+versions. NumPy, pandas and netCDF4 lack glibc 2.17 wheels for CPython 3.14. The modern
+Linux and Windows builds have a Python 3.10 minimum and no upper bound.
+
+Run
 `bash .github/scripts/build_manylinux2014.sh dist/manylinux2014` on a modern
 Linux x86-64 host with Docker, Bash, Python 3.12 and pip. The script compiles on
 glibc 2.17, bundles the same GNU OpenMP runtime as the modern Linux wheel,
-and tests fresh installs with all three interpreters in CentOS 7.9. The host
+and tests fresh installs with all four interpreters in CentOS 7.9. The host
 downloads the dependencies from PyPI. Containers run without network access.
+
+Copy the newly built wheel from `dist/manylinux2014/` to an empty directory
+on the target host. Activate a clean virtual environment and run these
+commands from that directory.
+
+```bash
+python -m pip install --only-binary=:all: ./openlbm-*-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+python -m pip check
+openlbm info -T 7 -L 5
+```
 
 #### Build a complete offline environment
 
@@ -72,7 +85,7 @@ The script runs CTest with the manylinux2014 toolchain and builds a local
 `manylinux_2_17_x86_64` wheel. It checks the glibc requirements of the model and
 its bundled OpenMP runtime, then tests the unpacked Python 3.12 environment
 in a clean CentOS 7.9 container. Checks include a nonzero steady solve,
-NetCDF, xarray and GRIB2 round trips, SSE2 dispatch and the SciPy AIM solver.
+NetCDF and xarray round trips, SSE2 dispatch and the SciPy AIM solver.
 This exercises CentOS user space on the host kernel.
 
 Copy the contents of the printed `dist/centos7.*` directory to the target.
@@ -96,12 +109,10 @@ the printed path and repeat the `export` line. Unset any `OPENLBM_LIB` or
 `PYTHONPATH` pointing to a different installation. To relocate the environment
 again, unpack the original archive into a fresh directory.
 
-The archive supplies the full dependency stack. Keep the local wheel inside
-this environment because it uses the conda-provided ecCodes runtime.
+The archive supplies the full dependency stack.
 The [explicit conda-forge lock](../.github/scripts/centos7/runtime-linux-64.lock)
 uses `CONDA_OVERRIDE_GLIBC=2.17` with Python 3.12, pip, NumPy, netCDF4, xarray,
-SciPy, pthreads OpenBLAS, conda-pack 0.9.2, python-eccodes and ecCodes 2.50.0.
-JasPer 4.2.9 provides the required `libjasper.so.7`. Keep the SHA-256 pins
+SciPy, pthreads OpenBLAS and conda-pack 0.9.2. Keep the SHA-256 pins
 and repeat the full build when updating the lock. These local artifacts are
 separate from the official GitHub Release and PyPI builds. Review [NOTICE](../NOTICE)
 and the bundled dependencies' terms before redistribution.
@@ -117,7 +128,7 @@ python -m pip install .
 openlbm info -T 7 -L 5
 ```
 
-For editable development on Windows (`numpy`, `netCDF4`, `xarray`, and `eccodes` are installed by default):
+For editable development on Windows (`numpy`, `netCDF4` and `xarray` are installed by default):
 
 ```powershell
 python -m pip install -e ".[dev]"
@@ -182,7 +193,7 @@ with DryLBM(truncation=42, nlev=20, transient_only=True) as model:
     result = model.integrate(forcing_T=heating, dt=60.0, nsteps=20)
 ```
 
-Here `transient_only=True` explicitly prohibits all steady solves (GMRES, BiCGSTAB, low-memory GMRES, GCRO-DR, including zero forcing) and steady preconditioner use. It retains the same dry operator, RK4/IMEX integration, basic-state transforms and diagnostics. Rebinding or changing the preconditioner budget never constructs steady tables. Ordinary models already build those tables lazily, so no cold-start saving is promised compared with an ordinary handle that has never used the steady solver. This is a runtime policy, not a hard total-memory cap or a persisted model state variable. To use it with saved basic states, pass the option explicitly to `from_netcdf`, `from_xarray`, or `from_grib` each time. Older native libraries raise `NotImplementedError`; rebuild or upgrade the native library. C callers can use the additive `openlbm_create_v2_transient` constructor with the unchanged ConfigV2 layout. The library-level `openlbm_supports_solver_type` continues to describe native solver support, independently of the individual handle policy.
+Here `transient_only=True` explicitly prohibits all steady solves (GMRES, BiCGSTAB, low-memory GMRES, GCRO-DR, including zero forcing) and steady preconditioner use. It retains the same dry operator, RK4/IMEX integration, basic-state transforms and diagnostics. Rebinding or changing the preconditioner budget never constructs steady tables. Ordinary models already build those tables lazily, so no cold-start saving is promised compared with an ordinary handle that has never used the steady solver. This is a runtime policy, not a hard total-memory cap or a persisted model state variable. To use it with saved basic states, pass the option explicitly to `from_netcdf` or `from_xarray` each time. Older native libraries raise `NotImplementedError`; rebuild or upgrade the native library. C callers can use the additive `openlbm_create_v2_transient` constructor with the unchanged ConfigV2 layout. The library-level `openlbm_supports_solver_type` continues to describe native solver support, independently of the individual handle policy.
 
 
 ## C ABI, C++ API & Versioning Policy

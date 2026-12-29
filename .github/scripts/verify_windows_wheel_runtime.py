@@ -929,7 +929,6 @@ def verify_installed(proof, *, openlbm_first=False):
         # Keep the native handle alive across the other default dependencies'
         # imports; this tests actual native-first, not just __init__ order.
         early_model = first.DryLBM(truncation=3, nlev=2, num_threads=2)
-    import eccodes
     import netCDF4
     import numpy as np
     import xarray
@@ -1020,7 +1019,6 @@ def verify_installed(proof, *, openlbm_first=False):
             np.__version__,
             netCDF4.__version__,
             xarray.__version__,
-            eccodes.codes_get_api_version(),
             flush=True,
         )
         data = native.read_bytes()

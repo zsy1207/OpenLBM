@@ -15,7 +15,7 @@ prefix="$work/runtime"
 python="$prefix/bin/python"
 archive=openlbm-centos7-x86_64.tar.gz
 
-# Download the locked Python, ecCodes and build tools on the modern host.
+# Download the locked Python runtime and build tools on the modern host.
 # Neither the compiler container nor the legacy OS needs network access.
 (
     cd "$work"
@@ -64,7 +64,6 @@ tar -xzf "/out/$ARCHIVE" -C "$dest"
 export PATH="$dest/bin:$PATH" PYTHONNOUSERSITE=1
 python "$dest/bin/conda-unpack"
 python -m pip check
-grib_ls -V
 openlbm info -T 7 -L 5
 args=(--wheel /out/openlbm-*.whl --expected-version "$VERSION")
 python -I /checks/verify_installed_wheel_io.py "${args[@]}"

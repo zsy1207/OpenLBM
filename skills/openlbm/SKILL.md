@@ -9,7 +9,8 @@ Use [zsy1207/OpenLBM](https://github.com/zsy1207/OpenLBM). Choose the actual tas
 
 ## Start
 - Use a verified published version or an exact reviewed source/native build. Check the registry and documentation for the selected version.
-- For v1.0.1 from PyPI, use isolated CPython 3.10–3.12 on Windows x86-64 or Linux x86-64 with glibc 2.17+, including CentOS 7. Run `python -m pip install --only-binary=:all: openlbm==1.0.1`. On Python 3.13+ with Windows x86-64 or Linux x86-64 (glibc 2.28+), install the matching [verified GitHub wheel](https://github.com/zsy1207/OpenLBM/blob/v1.0.1/docs/release-verification.md) directly. PyPI applies the CentOS 7 Python range to all 1.0.1 files.
+- For 1.1.0, run `python -m pip install --only-binary=:all: openlbm==1.1.0` in an isolated environment. Use CPython 3.10–3.13 on CentOS 7 and Linux x86-64 with glibc 2.17–2.27. Windows x86-64 and Linux x86-64 with glibc 2.28+ are tested on CPython 3.10–3.15. See the [installation guide](https://github.com/zsy1207/OpenLBM/blob/v1.1.0/docs/building-from-source.md) for offline use.
+- Use NetCDF files for basic states, forcing fields, output and restarts. In-memory xarray datasets are also supported. Convert any GRIB data to NetCDF before using OpenLBM 1.1.0.
 - Run `python -m pip check`. Check `openlbm.__version__`, `openlbm.core.find_library()` and `m.version` inside a managed `with DryLBM(...) as m:` session. Verify conda availability before claiming publication.
 - `openlbm info -T 7 -L 5 -j 1` checks loading. Then run a nonzero calculation. Example:
 

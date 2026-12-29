@@ -1,11 +1,11 @@
-"""Small real NetCDF/xarray/GRIB scientific data-preservation regressions."""
+"""Small real NetCDF/xarray scientific data-preservation regressions."""
 
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from openlbm import DryLBM
-from openlbm.io import from_xarray, read_grib, read_netcdf, to_xarray, write_grib, write_netcdf
+from openlbm.io import from_xarray, read_netcdf, to_xarray, write_netcdf
 
 SIG = np.array([0.9, 0.7, 0.4, 0.1])
 T = (
@@ -84,8 +84,6 @@ def test_masked_payload_not_used_as_finite_temperature(grid, tmp_path):
     p = tmp_path / "masked.nc"
     write_netcdf(p, {"T": data}, sigma=SIG, lat=lat, lon=lon)
     assert np.isnan(read_netcdf(p)["fields"]["T"][0, 1, 0])
-    with pytest.raises(ValueError, match="NaN or Inf"):
-        write_grib(tmp_path / "masked.grib2", {"T": data}, sigma=SIG, lat=lat, lon=lon)
 
 
 @pytest.mark.parametrize("encoding", ["scaled", "unsigned"])
@@ -167,112 +165,3 @@ def test_alternate_sigma_units_not_silently_ignored(grid, tmp_path, backend):
             DryLBM.from_netcdf(p, truncation=1, num_threads=1)
         else:
             DryLBM.from_xarray(ds, truncation=1, num_threads=1)
-
-
-def _grib(path, grid, fields, sigma=SIG):
-    pytest.importorskip("eccodes")
-    lat, lon = grid
-    write_grib(path, fields, sigma=sigma, lat=lat, lon=lon)
-
-
-def _edit_grib(src, dst, edit):
-    ec = pytest.importorskip("eccodes")
-    with src.open("rb") as fi, dst.open("wb") as fo:
-        i = 0
-        while (h := ec.codes_grib_new_from_file(fi)) is not None:
-            try:
-                edit(ec, h, i)
-                fo.write(ec.codes_get_message(h))
-                i += 1
-            finally:
-                ec.codes_release(h)
-
-
-def test_grib_per_message_coordinates(grid, tmp_path):
-    lat, lon = grid
-    a, b, p = tmp_path / "a.grib2", tmp_path / "b.grib2", tmp_path / "joined.grib2"
-    _grib(a, grid, {"T": T})
-    _grib(b, (lat, lon + 22.5), {"u": np.zeros_like(T)})
-    p.write_bytes(a.read_bytes() + b.read_bytes())
-    with pytest.raises(ValueError, match="grid coordinates differ"):
-        read_grib(p)
-
-
-@pytest.mark.parametrize("variant", ["reverse_i", "bitmap", "mixed_time", "sigma_layer"])
-def test_grib_invalid_scan_missing_times_and_layer(grid, tmp_path, variant):
-    src, dst = tmp_path / "a.grib2", tmp_path / "b.grib2"
-    _grib(src, grid, {"T": T})
-
-    def edit(ec, h, i):
-        if variant == "reverse_i":
-            ec.codes_set_long(h, "iScansNegatively", 1)
-            ec.codes_set_double(h, "longitudeOfFirstGridPointInDegrees", 315.0)
-            ec.codes_set_double(h, "longitudeOfLastGridPointInDegrees", 0.0)
-        elif variant == "bitmap" and i == 0:
-            a = ec.codes_get_values(h).copy()
-            ec.codes_set_long(h, "bitmapPresent", 1)
-            a[0] = ec.codes_get_double(h, "missingValue")
-            ec.codes_set_values(h, a)
-            assert ec.codes_get_long(h, "numberOfMissing") == 1
-        elif variant == "mixed_time":
-            ec.codes_set_long(h, "dataDate", 20240101 if i == 0 else 20240102)
-        elif variant == "sigma_layer":
-            ec.codes_set_long(h, "typeOfSecondFixedSurface", 104)
-            ec.codes_set_long(h, "scaleFactorOfSecondFixedSurface", 8)
-            ec.codes_set_long(h, "scaledValueOfSecondFixedSurface", 95000000)
-
-    _edit_grib(src, dst, edit)
-    if variant == "sigma_layer":
-        with pytest.raises(ValueError, match="sigma_layer"):
-            DryLBM.from_grib(dst, truncation=1, num_threads=1)
-    else:
-        expected = {"reverse_i": "scan order", "bitmap": "missing", "mixed_time": "snapshot times"}[
-            variant
-        ]
-        with pytest.raises(ValueError, match=expected):
-            read_grib(dst)
-
-
-def test_grib_selected_fields_same_grid_different_times(grid, tmp_path):
-    a, b, _p = tmp_path / "a.grib2", tmp_path / "b.grib2", tmp_path / "joined.grib2"
-    _grib(a, grid, {"T": T, "u": np.zeros_like(T)})
-
-    def edit(ec, h, i):
-        ec.codes_set_long(h, "dataDate", 20240101 if i < 4 else 20240102)
-
-    _edit_grib(a, b, edit)
-    with pytest.raises(ValueError, match="snapshot times"):
-        DryLBM.from_grib(b, truncation=1, num_threads=1)
-
-
-@pytest.mark.parametrize("surface", [101, 103])
-def test_non_ground_pressure_not_used_as_surface_pressure(grid, tmp_path, surface):
-    a, b = tmp_path / "a.grib2", tmp_path / "b.grib2"
-    _grib(a, grid, {"ps": np.full((4, 8), 100000.0)})
-
-    def edit(ec, h, i):
-        ec.codes_set_long(h, "typeOfFirstFixedSurface", surface)
-
-    _edit_grib(a, b, edit)
-    assert "ps" not in read_grib(b)["fields"]
-    with pytest.raises(ValueError, match="No recognized"):
-        DryLBM.from_grib(b, truncation=1, num_threads=1)
-
-
-@pytest.mark.parametrize("bad", ["lat", "lon", "reverse_lon", "thin_sigma"])
-def test_grib_writer_rejects_unrepresentable_coordinates(grid, tmp_path, bad):
-    lat, lon = grid
-    sig = SIG
-    if bad == "lat":
-        lat = np.array([60.0, 25.0, -20.0, -60.0])
-    elif bad == "lon":
-        lon = lon.copy()
-        lon[2] += 5.0
-    elif bad == "reverse_lon":
-        lon = lon[::-1]
-    else:
-        sig = np.array([0.700000000001, 0.7, 0.2, 0.05])
-    p = tmp_path / "bad.grib2"
-    with pytest.raises(ValueError, match=r"latitude|longitude|sigma"):
-        write_grib(p, {"T": T}, sigma=sig, lat=lat, lon=lon)
-    assert not p.exists()

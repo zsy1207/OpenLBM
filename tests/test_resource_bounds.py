@@ -14,9 +14,9 @@ import netCDF4
 import numpy as np
 import pytest
 from conftest import resolve_openlbm_cli, run_rlimit_as_subprocess
-from openlbm import DryLBM, read_grib, read_netcdf, write_grib, write_netcdf
+from openlbm import DryLBM, read_netcdf, write_netcdf
 from openlbm.core import _SIZE_T_MAX, OpenLBMConfig, OpenLBMLib, get_lib
-from openlbm.io import _eccodes_checked_array, from_xarray
+from openlbm.io import from_xarray
 from openlbm.model import MAX_NLEV, MAX_TRUNCATION
 
 
@@ -216,296 +216,6 @@ def test_cli_convert_rejects_netcdf_bomb(tmp_path: Path) -> None:
     assert "max_bytes" in proc.stderr
     assert "MemoryError" not in proc.stderr
     assert not out.exists()
-
-
-def test_eccodes_checked_array_rejects_oversized_before_decode() -> None:
-    class _FakeEccodesSizeOnly:
-        def __init__(self, reported_size: int) -> None:
-            self.reported_size = reported_size
-            self.get_values_called = False
-            self.get_double_array_called = False
-
-        def codes_get_size(self, _h, _key) -> int:
-            return self.reported_size
-
-        def codes_get_values(self, _h) -> np.ndarray:
-            self.get_values_called = True
-            return np.zeros(0, dtype=np.float64)
-
-        def codes_get_double_array(self, _h, _key) -> np.ndarray:
-            self.get_double_array_called = True
-            return np.zeros(0, dtype=np.float64)
-
-    # 100M doubles = 800 MB > 512 MiB default
-    fake_ec = _FakeEccodesSizeOnly(100_000_000)
-    with pytest.raises(ValueError, match="exceeding max_bytes"):
-        _eccodes_checked_array(fake_ec, 1, "values")
-    assert not fake_ec.get_values_called
-
-    # Respects custom max_bytes for coordinate double arrays
-    fake_ec_small = _FakeEccodesSizeOnly(1000)  # 8,000 bytes
-    with pytest.raises(ValueError, match="exceeding max_bytes"):
-        _eccodes_checked_array(fake_ec_small, 1, "distinctLatitudes", max_bytes=4096)
-    assert not fake_ec_small.get_double_array_called
-
-    # Negative reported size rejected before decode
-    fake_ec_neg = _FakeEccodesSizeOnly(-4)
-    with pytest.raises(ValueError, match="negative size"):
-        _eccodes_checked_array(fake_ec_neg, 1, "values")
-    assert not fake_ec_neg.get_values_called
-
-
-def test_read_grib_rejects_invalid_dims_oversized_and_cumulative(tmp_path: Path) -> None:
-    dummy_grib = tmp_path / "dummy.grib2"
-    dummy_grib.write_bytes(b"GRIB")
-
-    class _FakeEccodes:
-        CodesInternalError = RuntimeError
-
-        def __init__(self, messages: list[dict]) -> None:
-            self._messages = list(messages)
-            self._idx = 0
-            self.alloc_calls = 0
-            self.released: list[int] = []
-
-        def codes_grib_new_from_file(self, _fin) -> int | None:
-            if self._idx >= len(self._messages):
-                return None
-            self._idx += 1
-            return self._idx
-
-        def codes_release(self, h: int) -> None:
-            self.released.append(h)
-
-        def _msg(self, h: int) -> dict:
-            return self._messages[h - 1]
-
-        def codes_is_missing(self, h: int, key: str) -> bool:
-            return key not in self._msg(h)
-
-        def codes_get_long(self, h: int, key: str) -> int:
-            m = self._msg(h)
-            if key not in m:
-                raise RuntimeError(f"missing {key}")
-            return m[key]
-
-        def codes_get_double(self, h: int, key: str) -> float:
-            return float(self._msg(h)[key])
-
-        def codes_get_string(self, h: int, key: str) -> str:
-            return str(self._msg(h).get(key, "regular_ll" if key == "gridType" else "u"))
-
-        def codes_get_size(self, h: int, key: str) -> int:
-            m = self._msg(h)
-            if key == "values":
-                return int(m.get("_values_size", m["Ni"] * m["Nj"]))
-            raise RuntimeError("no distinct coords")
-
-        def codes_get_values(self, h: int) -> np.ndarray:
-            m = self._msg(h)
-            self.alloc_calls += 1
-            return np.zeros(m["Ni"] * m["Nj"], dtype=np.float64)
-
-        def codes_get_double_array(self, h: int, key: str) -> np.ndarray:
-            raise RuntimeError("no distinct coords")
-
-    # 1. Negative Ni rejected before codes_get_values
-    ec_neg = _FakeEccodes(
-        [
-            {
-                "edition": 2,
-                "discipline": 0,
-                "parameterCategory": 2,
-                "parameterNumber": 2,
-                "Ni": -10,
-                "Nj": 16,
-            }
-        ]
-    )
-    with mock.patch("openlbm.io._import_eccodes", return_value=ec_neg):
-        with pytest.raises(ValueError, match="invalid grid dimensions"):
-            read_grib(dummy_grib)
-    assert ec_neg.alloc_calls == 0
-    assert ec_neg.released == [1]
-
-    # 2. Single oversized Ni*Nj rejected before codes_get_values
-    ec_big = _FakeEccodes(
-        [
-            {
-                "edition": 2,
-                "discipline": 0,
-                "parameterCategory": 2,
-                "parameterNumber": 2,
-                "Ni": 32768,
-                "Nj": 32768,
-            }
-        ]
-    )
-    with mock.patch("openlbm.io._import_eccodes", return_value=ec_big):
-        with pytest.raises(ValueError, match="exceeding max_bytes"):
-            read_grib(dummy_grib)
-    assert ec_big.alloc_calls == 0
-    assert ec_big.released == [1]
-
-    # 3. Mismatched oversized codes_get_size("values") rejected before codes_get_values
-    ec_sz = _FakeEccodes(
-        [
-            {
-                "edition": 2,
-                "discipline": 0,
-                "parameterCategory": 2,
-                "parameterNumber": 2,
-                "Ni": 4,
-                "Nj": 4,
-                "_values_size": 100_000_000,
-            }
-        ]
-    )
-    with mock.patch("openlbm.io._import_eccodes", return_value=ec_sz):
-        with pytest.raises(ValueError, match="exceeding max_bytes"):
-            read_grib(dummy_grib)
-    assert ec_sz.alloc_calls == 0
-    assert ec_sz.released == [1]
-
-    # 4. Cumulative bytes across messages (including 384 B of lat/lon coordinates)
-    #    rejected before allocating the overflowing message
-    msg_ok = {
-        "edition": 2,
-        "discipline": 0,
-        "parameterCategory": 2,
-        "parameterNumber": 2,
-        "Ni": 32,
-        "Nj": 16,  # 512 * 8 = 4096 bytes; coords = (16 + 32) * 8 = 384 bytes
-        "jScansPositively": 0,
-        "latitudeOfFirstGridPointInDegrees": 80.0,
-        "latitudeOfLastGridPointInDegrees": -80.0,
-        "longitudeOfFirstGridPointInDegrees": 0.0,
-        "longitudeOfLastGridPointInDegrees": 350.0,
-        "typeOfFirstFixedSurface": 1,
-    }
-    ec_cum = _FakeEccodes([msg_ok, msg_ok, msg_ok])
-    with mock.patch("openlbm.io._import_eccodes", return_value=ec_cum):
-        with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
-            read_grib(dummy_grib, max_bytes=8192 + 384)
-    assert ec_cum.alloc_calls == 2  # 3rd message rejected before allocation
-    assert ec_cum.released == [1, 2, 3]
-
-    # 5. max_messages cap enforced
-    ec_cnt = _FakeEccodes([msg_ok, msg_ok, msg_ok])
-    with mock.patch("openlbm.io._import_eccodes", return_value=ec_cnt):
-        with pytest.raises(ValueError, match="max_messages"):
-            read_grib(dummy_grib, max_messages=2)
-    assert ec_cnt.released == [1, 2, 3]
-
-
-def test_read_grib_real_roundtrip_coordinate_byte_boundaries(tmp_path: Path) -> None:
-    """Verify real GRIB2 round-trip enforces max_bytes consistently across values + coordinates."""
-    # 8x16 surface field: 8*16*8 = 1,024 B of values + (8 + 16)*8 = 192 B of lat/lon = 1,216 B
-    nlat, nlon = 8, 16
-    lat = np.linspace(78.75, -78.75, nlat, dtype=np.float64)
-    lon = np.linspace(0.0, 360.0 * (1.0 - 1.0 / nlon), nlon, dtype=np.float64)
-    ps = np.full((nlat, nlon), 101325.0, dtype=np.float64)
-
-    grib_2d = tmp_path / "surface_8x16.grib2"
-    write_grib(grib_2d, {"ps": ps}, lat=lat, lon=lon)
-
-    for cap in (1024, 1152, 1215):
-        with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
-            read_grib(grib_2d, max_bytes=cap)
-
-    data_2d = read_grib(grib_2d, max_bytes=1216)
-    assert data_2d["fields"]["ps"].shape == (nlat, nlon)
-    np.testing.assert_allclose(data_2d["fields"]["ps"], ps, atol=1e-4)
-    np.testing.assert_allclose(data_2d["lat"], lat, rtol=1e-4, atol=1e-3)
-    np.testing.assert_allclose(data_2d["lon"], lon, rtol=1e-4, atol=1e-3)
-
-    # 3D field (2x8x16): 2,048 B values + 192 B lat/lon + 16 B var_sigma["u"] + 16 B sigma = 2,272 B
-    sigma = np.array([0.85, 0.25], dtype=np.float64)
-    u = np.full((2, nlat, nlon), 12.5, dtype=np.float64)
-    grib_3d = tmp_path / "upper_2x8x16.grib2"
-    write_grib(grib_3d, {"u": u}, sigma=sigma, lat=lat, lon=lon)
-
-    for cap in (2255, 2256, 2271):
-        with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
-            read_grib(grib_3d, max_bytes=cap)
-
-    data_3d = read_grib(grib_3d, max_bytes=2272)
-    assert data_3d["fields"]["u"].shape == (2, nlat, nlon)
-    np.testing.assert_allclose(data_3d["fields"]["u"], u, atol=1e-4)
-    np.testing.assert_allclose(data_3d["sigma"], sigma, rtol=1e-5, atol=1e-6)
-    np.testing.assert_allclose(data_3d["var_sigma"]["u"], sigma, rtol=1e-5, atol=1e-6)
-
-    # Multi-variable shared-sigma (2 fields x 2x8x16):
-    # 4,096 B values + 192 B lat/lon + 16 B var_sigma["u"] + 16 B var_sigma["T"] + 16 B sigma = 4,336 B
-    T = np.full((2, nlat, nlon), 255.0, dtype=np.float64)
-    grib_shared = tmp_path / "shared_sigma_2x8x16.grib2"
-    write_grib(grib_shared, {"u": u, "T": T}, sigma=sigma, lat=lat, lon=lon)
-    with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
-        read_grib(grib_shared, max_bytes=4335)
-    data_shared = read_grib(grib_shared, max_bytes=4336)
-    np.testing.assert_allclose(data_shared["sigma"], sigma, rtol=1e-5, atol=1e-6)
-    np.testing.assert_allclose(data_shared["var_sigma"]["u"], sigma, rtol=1e-5, atol=1e-6)
-    np.testing.assert_allclose(data_shared["var_sigma"]["T"], sigma, rtol=1e-5, atol=1e-6)
-
-    # Mixed-level GRIB2: u on 2 sigma levels, T on 3 sigma levels (distinct -> global sigma=None),
-    # and v on 2 isobaric levels (global levels populated):
-    # 7,168 B values + 192 B lat/lon + 16 B var_sigma["u"] + 24 B var_sigma["T"] + 16 B levels = 7,416 B
-    eccodes = pytest.importorskip("eccodes")
-    sigma_u = np.array([0.85, 0.25], dtype=np.float64)
-    sigma_t = np.array([0.9, 0.5, 0.1], dtype=np.float64)
-    press_v = np.array([850.0, 500.0], dtype=np.float64)
-    grib_u = tmp_path / "part_u.grib2"
-    grib_t = tmp_path / "part_t.grib2"
-    write_grib(grib_u, {"u": u}, sigma=sigma_u, lat=lat, lon=lon)
-    write_grib(
-        grib_t,
-        {"T": np.full((3, nlat, nlon), 250.0, dtype=np.float64)},
-        sigma=sigma_t,
-        lat=lat,
-        lon=lon,
-    )
-    grib_mixed = tmp_path / "mixed_levels.grib2"
-    raw_bytes = grib_u.read_bytes() + grib_t.read_bytes()
-    with open(grib_mixed, "wb") as fout:
-        fout.write(raw_bytes)
-        for p_hpa in press_v:
-            h = eccodes.codes_grib_new_from_samples("regular_ll_pl_grib2")
-            try:
-                eccodes.codes_set_long(h, "Ni", nlon)
-                eccodes.codes_set_long(h, "Nj", nlat)
-                eccodes.codes_set_double(h, "latitudeOfFirstGridPointInDegrees", float(lat[0]))
-                eccodes.codes_set_double(h, "latitudeOfLastGridPointInDegrees", float(lat[-1]))
-                eccodes.codes_set_double(h, "longitudeOfFirstGridPointInDegrees", float(lon[0]))
-                eccodes.codes_set_double(h, "longitudeOfLastGridPointInDegrees", float(lon[-1]))
-                eccodes.codes_set_double(
-                    h, "iDirectionIncrementInDegrees", float(abs(lon[1] - lon[0]))
-                )
-                eccodes.codes_set_double(
-                    h, "jDirectionIncrementInDegrees", float(abs(lat[1] - lat[0]))
-                )
-                eccodes.codes_set_long(h, "jScansPositively", 0)
-                eccodes.codes_set_long(h, "discipline", 0)
-                eccodes.codes_set_long(h, "parameterCategory", 2)
-                eccodes.codes_set_long(h, "parameterNumber", 3)  # v
-                eccodes.codes_set_long(h, "typeOfFirstFixedSurface", 100)  # isobaric
-                eccodes.codes_set_long(h, "level", int(p_hpa))
-                eccodes.codes_set_long(h, "bitsPerValue", 16)
-                eccodes.codes_set_values(h, np.full(nlat * nlon, 3.0, dtype=np.float64))
-                fout.write(eccodes.codes_get_message(h))
-            finally:
-                eccodes.codes_release(h)
-
-    with pytest.raises(ValueError, match="Cumulative GRIB dataset size"):
-        read_grib(grib_mixed, max_bytes=7415)
-
-    data_mixed = read_grib(grib_mixed, max_bytes=7416)
-    assert data_mixed["sigma"] is None
-    assert data_mixed["attrs"]["vertical_coord_type"] == "mixed"
-    assert data_mixed["vertical_coord_type_derived"] is True
-    assert data_mixed["var_vertical_coord_types"] == {"v": "isobaric"}
-    np.testing.assert_allclose(data_mixed["var_sigma"]["u"], sigma_u, rtol=1e-5, atol=1e-6)
-    np.testing.assert_allclose(data_mixed["var_sigma"]["T"], sigma_t, rtol=1e-5, atol=1e-6)
-    np.testing.assert_allclose(data_mixed["levels"], press_v, rtol=1e-5, atol=1e-6)
 
 
 def test_openlbm_config_v010_abi_and_precond_budget_setter() -> None:
@@ -1271,16 +981,13 @@ def test_precond_max_bytes_rejects_bool_fractional_and_size_t_overflow() -> None
 
 
 def test_io_and_model_limits_reject_bool_fractional_and_nonpositive(tmp_path: Path) -> None:
-    """max_bytes, max_messages, max_nlev, and max_truncation must reject bool/fractional/<=0."""
+    """max_bytes, max_nlev, and max_truncation must reject bool/fractional/<=0."""
     nc_path = tmp_path / "tiny.nc"
     lat = np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(4)[0])).astype(np.float64)
     lon = np.linspace(0.0, 315.0, 8, dtype=np.float64)
     sigma = np.array([0.85, 0.25], dtype=np.float64)
     T = np.full((2, 4, 8), 250.0, dtype=np.float64)
     write_netcdf(nc_path, {"T": T}, sigma=sigma, lat=lat, lon=lon)
-
-    grib_path = tmp_path / "tiny.grib2"
-    write_grib(grib_path, {"T": T}, sigma=sigma, lat=lat, lon=lon)
 
     class _SimpleDA:
         def __init__(self, arr: np.ndarray, dims: tuple[str, ...]) -> None:
@@ -1322,10 +1029,6 @@ def test_io_and_model_limits_reject_bool_fractional_and_nonpositive(tmp_path: Pa
             read_netcdf(nc_path, max_bytes=bad)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="max_bytes"):
             from_xarray(ds, max_bytes=bad)  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match="max_bytes"):
-            read_grib(grib_path, max_bytes=bad)  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match="max_messages"):
-            read_grib(grib_path, max_messages=bad)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="max_nlev"):
             DryLBM.from_xarray(ds, max_nlev=bad)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="max_truncation"):
@@ -1334,8 +1037,6 @@ def test_io_and_model_limits_reject_bool_fractional_and_nonpositive(tmp_path: Pa
     # Genuine integer types such as numpy.int64 remain accepted
     data_nc = read_netcdf(nc_path, max_bytes=np.int64(100_000))
     assert "T" in data_nc["fields"]
-    data_grib = read_grib(grib_path, max_bytes=np.int64(100_000), max_messages=np.int64(10))
-    assert "T" in data_grib["fields"]
     with DryLBM.from_xarray(
         ds,
         max_bytes=np.int64(100_000),
@@ -1353,7 +1054,7 @@ def test_numpy_bool_rejected_before_operator_index_all_paths(
     import operator as _operator
 
     from openlbm.core import _validate_size_t
-    from openlbm.io import _validate_positive_int_limit
+    from openlbm.io import _validate_max_bytes
     from openlbm.model import _require_int
 
     bool_inputs = (True, False, np.bool_(True), np.bool_(False))
@@ -1365,9 +1066,7 @@ def test_numpy_bool_rejected_before_operator_index_all_paths(
             with pytest.raises(ValueError, match="not bool"):
                 _validate_size_t(val, "max_bytes", min_value=0)
             with pytest.raises(ValueError, match="not bool"):
-                _validate_positive_int_limit(val, "max_bytes")
-            with pytest.raises(ValueError, match="not bool"):
-                _validate_positive_int_limit(val, "max_messages")
+                _validate_max_bytes(val)
             with pytest.raises(ValueError, match="not bool"):
                 _require_int(val, "max_nlev")
 
@@ -1389,7 +1088,7 @@ def test_numpy_bool_rejected_before_operator_index_all_paths(
 
     # Genuine numpy integer types still work under both paths
     assert _validate_size_t(np.int64(42), "precond_max_bytes", min_value=1) == 42
-    assert _validate_positive_int_limit(np.int64(42), "max_bytes") == 42
+    assert _validate_max_bytes(np.int64(42)) == 42
     assert _require_int(np.int64(42), "max_nlev") == 42
 
 
@@ -2871,9 +2570,8 @@ def test_cli_convert_pushes_variables_and_time_slices_and_handles_over_512mib_tr
 
     import openlbm.io as io_mod
     from openlbm.cli import main as cli_main
-    from openlbm.io import read_grib
 
-    # 1. Verify with a spy that convert --time-index and GRIB2 skip non-sigma reads and pass time_slices
+    # 1. Verify with a spy that convert --time-index skips non-sigma reads and passes time_slices
     small_nc = tmp_path / "small_traj_with_diag.nc"
     ntime_s, nlev_s, nlat_s, nlon_s = 4, 2, 4, 8
     sigma_s = np.array([0.8, 0.2], dtype=np.float64)
@@ -2943,18 +2641,12 @@ def test_cli_convert_pushes_variables_and_time_slices_and_handles_over_512mib_tr
     np.testing.assert_array_equal(loaded_snap["fields"]["ps"], ps_s[1])
 
     spy.reset()
-    snap_grib = tmp_path / "small_final.grib2"
-    with warnings.catch_warnings(record=True) as caught_grib:
-        warnings.simplefilter("always")
-        assert cli_main(["convert", str(small_nc), str(snap_grib)]) == 0
-    assert spy.open_count == 1
+    snap_last = tmp_path / "small_final.nc"
+    with pytest.warns(UserWarning, match="z_p"):
+        assert cli_main(["convert", str(small_nc), str(snap_last), "--time-index", "-1"]) == 0
+    assert spy.open_count == 2
     assert "z_p" not in spy.reads
     assert calls[-1] == {"variables": ("T", "ps"), "time_slices": {"T": 3, "ps": 3}}
-    assert any("z_p" in str(w.message) for w in caught_grib)
-    assert any(
-        "multi-step trajectories (4 time steps)" in str(w.message) and "t=10800s" in str(w.message)
-        for w in caught_grib
-    )
 
     monkeypatch.undo()
 
@@ -3006,19 +2698,11 @@ def test_cli_convert_pushes_variables_and_time_slices_and_handles_over_512mib_tr
     np.testing.assert_array_equal(loaded_large_nc["fields"]["T"], 250.0)
     np.testing.assert_array_equal(loaded_large_nc["fields"]["ps"], 101325.0)
 
-    # Single-snapshot GRIB2 conversion succeeds within default 512 MiB cap
-    large_snap_grib = tmp_path / "t63l20_final.grib2"
-    with warnings.catch_warnings(record=True) as caught_large:
-        warnings.simplefilter("always")
-        assert cli_main(["convert", str(large_nc), str(large_snap_grib)]) == 0
-    assert any(
-        "multi-step trajectories (50 time steps)" in str(w.message)
-        and "t=176400s" in str(w.message)
-        for w in caught_large
-    )
-    loaded_large_grib = read_grib(large_snap_grib)
-    np.testing.assert_allclose(loaded_large_grib["fields"]["T"], 251.0, rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(loaded_large_grib["fields"]["ps"], 101375.0, rtol=1e-4, atol=1.0)
+    last_nc = tmp_path / "t63l20_final.nc"
+    assert cli_main(["convert", str(large_nc), str(last_nc), "--time-index", "-1"]) == 0
+    last = read_netcdf(last_nc)
+    np.testing.assert_array_equal(last["fields"]["T"], 251.0)
+    np.testing.assert_array_equal(last["fields"]["ps"], 101375.0)
 
 
 def test_integrate_trajectory_rejects_over_budget_before_allocation() -> None:

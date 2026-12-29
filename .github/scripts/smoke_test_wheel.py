@@ -321,7 +321,7 @@ def clean_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
             "VIRTUAL_ENV",
             "KMP_DUPLICATE_LIB_OK",
         }
-        and not k.upper().startswith(("OPENLBM_SMOKE_", "ECCODES_", "GRIB_", "CONDA_", "MAMBA_"))
+        and not k.upper().startswith(("OPENLBM_SMOKE_", "CONDA_", "MAMBA_"))
     }
 
 
@@ -416,9 +416,6 @@ def verify_wheel(
         if check_delvewheel:
             subprocess.run(
                 [str(venv_python), "-m", "pip", "check"], cwd=tmp_dir, check=True, env=env
-            )
-            subprocess.run(
-                [str(venv_python), "-m", "eccodes", "selfcheck"], cwd=tmp_dir, check=True, env=env
             )
             io_gate = Path(__file__).resolve().with_name("verify_installed_wheel_io.py")
             io_cmd = [str(venv_python), "-I", str(io_gate), "--wheel", str(wheel)]

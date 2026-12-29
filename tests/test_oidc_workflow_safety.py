@@ -140,7 +140,7 @@ def test_stage_and_protected_publish_identity(workflow, tmp_path):
         )
     ]
     metadata = b"Metadata-Version: 2.1\nName: openlbm\nVersion: 0.2.0\nRequires-Python: >=3.10\n\n"
-    restricted = metadata.replace(b">=3.10", b"<3.13,>=3.10")
+    restricted = metadata.replace(b">=3.10", b"<3.14,>=3.10")
     root = tmp_path / "pypi-staged"
     legacy = next(w for w in wheels if "manylinux2014" in w.name)
 

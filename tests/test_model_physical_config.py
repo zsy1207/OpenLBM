@@ -273,29 +273,6 @@ def test_default_and_explicit_native_defaults_export_without_constant_warning(tm
                 assert not prefixed_fields.intersection(f.ncattrs())
 
 
-def test_grib_constant_warning_even_for_legacy_compatible_grid(tmp_path):
-    pytest.importorskip("eccodes")
-    with DryLBM(
-        truncation=3,
-        nlev=2,
-        num_threads=1,
-        vertical_scheme="legacy_midpoint",
-        hdiff_momentum_mode="legacy",
-        physical_constants=_EXPLICIT,
-    ) as model:
-        with pytest.warns(
-            UserWarning, match="GRIB2 output does not store custom physical_constants"
-        ) as rec:
-            model.to_grib(tmp_path / "custom.grib2")
-        msg = str(rec[0].message)
-        assert "NetCDF4/xarray also do not persist custom physical_constants" not in msg
-        assert "lossless model configuration" not in msg
-        assert "to_netcdf()/to_xarray()" in msg
-        assert (
-            "supported vertical-grid, damping/hyper-diffusion, and custom physical_constants" in msg
-        )
-
-
 def test_custom_constants_warning_as_error_prevents_export_mutation(tmp_path):
     path = tmp_path / "custom.nc"
     with DryLBM(truncation=3, nlev=2, num_threads=1, physical_constants=_EXPLICIT) as model:

@@ -1,9 +1,4 @@
-"""NetCDF4 and GRIB2 I/O for OpenLBM basic states, forcings, and dry-LBM outputs.
-
-Supports:
-- NetCDF4 (``.nc``) via ``netCDF4`` (and optional ``xarray`` conversion helpers).
-- GRIB2 (``.grib``, ``.grb``, ``.grib2``) via the official ``eccodes`` Python package.
-"""
+"""NetCDF4 I/O and xarray conversion for OpenLBM basic states, forcings, and outputs."""
 
 from __future__ import annotations
 
@@ -21,7 +16,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 
 import numpy as np
 
@@ -87,33 +82,24 @@ def _loaded_netcdf4() -> Any:
     return sys.modules.get("netCDF4")
 
 
-# Default resource limits to prevent OOM DoS from untrusted NetCDF4/GRIB2 files
+# Limit allocations when reading untrusted datasets.
 DEFAULT_MAX_IO_BYTES: int = 512 * 1024 * 1024  # 512 MiB
-DEFAULT_MAX_GRIB_MESSAGES: int = 100_000
-
-
-def _validate_positive_int_limit(value: Any, name: str) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"{name} must be a positive integer or None, not bool")
-    try:
-        val = operator.index(value)
-    except TypeError as exc:
-        raise ValueError(
-            f"{name} must be a positive integer or None, got {type(value).__name__}"
-        ) from exc
-    if val <= 0:
-        raise ValueError(f"{name} must be a positive integer or None, got {val}")
-    return val
 
 
 def _validate_max_bytes(max_bytes: int | None) -> int | None:
-    return _validate_positive_int_limit(max_bytes, "max_bytes")
-
-
-def _validate_max_messages(max_messages: int | None) -> int | None:
-    return _validate_positive_int_limit(max_messages, "max_messages")
+    if max_bytes is None:
+        return None
+    if isinstance(max_bytes, (bool, np.bool_)):
+        raise ValueError("max_bytes must be a positive integer or None, not bool")
+    try:
+        limit = operator.index(max_bytes)
+    except TypeError as exc:
+        raise ValueError(
+            f"max_bytes must be a positive integer or None, got {type(max_bytes).__name__}"
+        ) from exc
+    if limit <= 0:
+        raise ValueError(f"max_bytes must be a positive integer or None, got {limit}")
+    return limit
 
 
 _ALLOWED_NUMERIC_DTYPE_KINDS: tuple[str, ...] = ("b", "i", "u", "f")
@@ -439,116 +425,82 @@ FIELD_META: dict[str, dict[str, Any]] = {
         "standard_name": "eastward_wind",
         "units": "m s-1",
         "ndim": 3,
-        "grib2": (0, 2, 2),  # discipline, parameterCategory, parameterNumber
     },
     "v": {
         "long_name": "meridional wind",
         "standard_name": "northward_wind",
         "units": "m s-1",
         "ndim": 3,
-        "grib2": (0, 2, 3),
     },
     "T": {
         "long_name": "temperature",
         "standard_name": "air_temperature",
         "units": "K",
         "ndim": 3,
-        "grib2": (0, 0, 0),
     },
     "vor": {
         "long_name": "relative vorticity",
         "standard_name": "atmosphere_relative_vorticity",
         "units": "s-1",
         "ndim": 3,
-        "grib2": (0, 2, 12),
     },
     "div": {
         "long_name": "horizontal divergence",
         "standard_name": "divergence_of_wind",
         "units": "s-1",
         "ndim": 3,
-        "grib2": (0, 2, 13),
     },
     "ps": {
         "long_name": "surface pressure",
         "standard_name": "surface_air_pressure",
         "units": "Pa",
         "ndim": 2,
-        "grib2": (0, 3, 0),
     },
     "lnps": {
         "long_name": "logarithm of surface pressure",
         "units": "1",
         "ndim": 2,
-        "grib2": (0, 3, 193),
     },
     "psi": {
         "long_name": "historical dry streamfunction perturbation",
         "units": "m2 s-1",
         "ndim": 3,
-        "grib2": (0, 2, 4),
     },
     "chi": {
         "long_name": "historical dry velocity potential perturbation",
         "units": "m2 s-1",
         "ndim": 3,
-        "grib2": (0, 2, 5),
     },
     "W": {
         "long_name": "historical dry full-level pressure velocity perturbation",
         "units": "Pa s-1",
         "ndim": 3,
-        "grib2": (0, 2, 8),
     },
     "Z": {
         "long_name": "historical dry geopotential height perturbation",
         "units": "m",
         "ndim": 3,
-        "grib2": (0, 3, 9),
     },
     "forcing_vor": {
         "long_name": "vorticity forcing",
         "units": "s-2",
         "ndim": 3,
-        "grib2": (0, 2, 192),
     },
     "forcing_div": {
         "long_name": "divergence forcing",
         "units": "s-2",
         "ndim": 3,
-        "grib2": (0, 2, 193),
     },
     "forcing_T": {
         "long_name": "diabatic heating / temperature forcing",
         "units": "K s-1",
         "ndim": 3,
-        "grib2": (0, 0, 192),
     },
     "forcing_ps": {
         "long_name": "surface pressure tendency forcing",
         "units": "Pa s-1",
         "ndim": 2,
-        "grib2": (0, 3, 192),
     },
-}
-
-_GRIB2_TRIPLET_TO_NAME: dict[tuple[int, int, int], str] = {
-    meta["grib2"]: name for name, meta in FIELD_META.items()
-}
-
-# Parameter numbers from 192 on are defined by each centre. OpenLBM writes its own ones with the
-# centre of the ecCodes sample (98); NCEP (7), for example, uses 0/3/192 for sea-level pressure.
-_GRIB2_LOCAL_USE = 192
-_GRIB2_CENTRE = 98
-
-_GRIB_SHORTNAME_TO_NAME: dict[str, str] = {
-    "u": "u",
-    "v": "v",
-    "t": "T",
-    "vo": "vor",
-    "d": "div",
-    "sp": "ps",
-    "pres": "ps",
 }
 
 # Centralized case-insensitive alias tables (canonical name first, followed by
@@ -1554,11 +1506,6 @@ def resolve_fields(
     return resolved
 
 
-GRIB_SUFFIXES = frozenset({".grib", ".grib2", ".grb", ".grb2"})
-
-_GRIB2_MIN_SCALE_FACTOR = -300
-_GRIB2_MAX_SCALE_FACTOR = 300
-
 _COORD_META: dict[str, dict[str, str]] = {
     "sigma": {
         "long_name": "sigma level",
@@ -1818,21 +1765,14 @@ def _classify_netcdf_vertical_dim(
     return False, None
 
 
-def is_grib_path(path: str | Path) -> bool:
-    """Return True if ``path`` has a recognized GRIB file extension."""
-    return Path(path).suffix.lower() in GRIB_SUFFIXES
-
-
-def _is_gaussian_latitudes(lat_arr: np.ndarray, tol_deg: float = 1e-3) -> bool:
-    """Return True if ``lat_arr`` matches even-N Gauss-Legendre latitudes."""
-    nlat = len(lat_arr)
-    if nlat < 2 or (nlat % 2) != 0:
-        return False
-    mu, _ = np.polynomial.legendre.leggauss(nlat)
-    lat_gauss = np.rad2deg(np.arcsin(mu))
-    if lat_arr[0] > lat_arr[-1]:
-        lat_gauss = lat_gauss[::-1]
-    return bool(np.max(np.abs(lat_arr - lat_gauss)) < tol_deg)
+def _netcdf_path(path: str | os.PathLike[str]) -> Path:
+    """Reject old format selectors before opening or replacing a file."""
+    target = Path(path)
+    if target.suffix.lower() in {".grib", ".grib1", ".grib2", ".grb", ".grb1", ".grb2"}:
+        raise ValueError(
+            f"Unsupported file type {target.suffix!r}. OpenLBM supports only NetCDF (.nc) files."
+        )
+    return target
 
 
 _NETCDF_SCALAR_TYPES = (
@@ -2811,8 +2751,6 @@ def _validate_selected_time_axes(
 def _resolve_selected_time_coord(
     data: Mapping[str, Any],
     selected: Collection[str],
-    *,
-    allow_missing: bool = False,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """Resolve the shared 1D numeric CF time coordinate for ``selected`` time-bearing fields.
 
@@ -2854,8 +2792,6 @@ def _resolve_selected_time_coord(
         raw_time = data.get("time")
         if unique_keys == {"time"} and raw_time is not None:
             return _unmask_float64(raw_time), dict(data.get("time_attrs") or {})
-        if allow_missing:
-            return None, {}
         first_name, _, _, first_keys = selected_entries[0]
         raise ValueError(
             f"Time-varying field '{first_name}' references missing CF time coordinate "
@@ -2884,8 +2820,6 @@ def _resolve_selected_time_coord(
             resolved.append((name, key, tlen, entry))
 
     if missing_refs:
-        if allow_missing and not resolved:
-            return None, {}
         m_name, m_key = missing_refs[0]
         if resolved:
             r_name, r_key, _, _ = resolved[0]
@@ -2939,22 +2873,6 @@ def _validate_io_field_axes(
     physical = data.get("physical_coords") or {}
     mappings = data.get("grid_mapping_types") or {}
     refs_by_name = data.get("var_coordinate_refs") or {}
-    snapshots = data.get("var_snapshots") or {}
-    duplicates = set(selected) & (data.get("var_diagnostic_duplicate_conflicts") or set())
-    if duplicates:
-        raise ValueError(
-            f"Selected GRIB diagnostic fields {sorted(duplicates)} have competing records"
-        )
-    conflict = set(selected) & (data.get("var_snapshot_conflicts") or set())
-    if conflict:
-        raise ValueError(
-            f"Selected GRIB fields {sorted(conflict)} have different snapshot times across levels"
-        )
-    selected_times = [(name, snapshots[name]) for name in selected if name in snapshots]
-    if selected_times and any(t != selected_times[0][1] for _, t in selected_times[1:]):
-        raise ValueError(
-            "Selected GRIB fields have different snapshot times, forecast steps or ensemble members"
-        )
     if selected and data.get("sigma_half") is not None:
         _validate_physical_coord_metadata("sigma_half", coord_attrs.get("sigma_half") or {})
     for name in selected:
@@ -3397,6 +3315,7 @@ def write_netcdf(
         ``(time, sigma, lat, lon)`` variables default to time-1 chunking
         ``(1, *shape[1:])`` for fast single-step reads.
     """
+    out_path = _netcdf_path(path)
     zlib_flag, complevel_int, shuffle_flag = _validate_netcdf_compression_options(
         zlib=zlib,
         complevel=complevel,
@@ -3441,7 +3360,6 @@ def write_netcdf(
         {"zlib": True, "complevel": complevel_int, "shuffle": shuffle_flag} if zlib_flag else {}
     )
 
-    out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     with _atomic_temp_file_in_private_dir(out_path) as tmp_nc_path:
@@ -3992,8 +3910,9 @@ def _nc_attrs(var: Any) -> dict[str, Any]:
 @contextmanager
 def _open_netcdf_dataset(path: str | Path) -> Iterator[Any]:
     """Open a NetCDF4 file for reading using ``openlbm.io.netCDF4.Dataset``."""
+    path = _netcdf_path(path)
     nc = _import_netcdf4()
-    with nc.Dataset(str(Path(path)), "r") as ds:
+    with nc.Dataset(str(path), "r") as ds:
         yield ds
 
 
@@ -5087,26 +5006,11 @@ def from_xarray(
 
 
 # ---------------------------------------------------------------------------
-# GRIB2 I/O via official eccodes Python package
+# Atomic NetCDF writes
 # ---------------------------------------------------------------------------
 
 
-def _import_eccodes() -> Any:
-    """Import and return the official ``eccodes`` Python package."""
-    try:
-        return importlib.import_module("eccodes")
-    except (ImportError, RuntimeError, OSError) as exc:
-        raise ImportError(
-            "GRIB2 I/O requires the 'eccodes' Python package and its native ecCodes "
-            "library; install it with `python -m pip install 'openlbm[grib]'` "
-            "or `python -m pip install eccodes`."
-        ) from exc
-
-
 _MAX_TEMP_ATTEMPTS = 1000
-_TEMP_PREFIX = ".openlbm-grib-"
-_TEMP_SUFFIX = ".tmp"
-_GRIB_TEMP_FILENAME = "output.grib2"
 _NC_TEMP_PREFIX = ".openlbm-nc-"
 _NC_TEMP_FILENAME = "output.nc"
 
@@ -5156,7 +5060,6 @@ def _preserve_existing_regular_file_mode(
     *,
     dir_fd: int | None,
     rel_file: str | None,
-    tmp_fd: int | None = None,
 ) -> None:
     """Conservatively preserve an existing regular destination's POSIX permissions.
 
@@ -5185,9 +5088,7 @@ def _preserve_existing_regular_file_mode(
     if not stat.S_ISREG(existing_st.st_mode):
         return
 
-    if tmp_fd is not None:
-        tmp_st = os.fstat(tmp_fd)
-    elif dir_fd is not None and rel_file is not None and os.stat in os.supports_dir_fd:
+    if dir_fd is not None and rel_file is not None and os.stat in os.supports_dir_fd:
         tmp_st = os.stat(rel_file, dir_fd=dir_fd, follow_symlinks=False)
     else:
         tmp_st = os.lstat(tmp_file_path)
@@ -5195,10 +5096,6 @@ def _preserve_existing_regular_file_mode(
     tmp_mode = stat.S_IMODE(tmp_st.st_mode)
     target_mode = stat.S_IMODE(existing_st.st_mode) & tmp_mode & 0o666
     if target_mode == tmp_mode:
-        return
-
-    if tmp_fd is not None and hasattr(os, "fchmod"):
-        os.fchmod(tmp_fd, target_mode)
         return
 
     if dir_fd is not None and rel_file is not None and os.chmod in os.supports_dir_fd:
@@ -5211,15 +5108,8 @@ def _preserve_existing_regular_file_mode(
 
 
 @contextmanager
-def _private_staging_file(
-    out_path: Path,
-    *,
-    dir_prefix: str,
-    dir_suffix: str = "",
-    filename: str,
-    preserve_mode: bool = True,
-) -> Iterator[tuple[int | None, str | None, Path]]:
-    """Create a private 0o700 sibling staging dir, yield staging metadata, and atomically replace.
+def _atomic_temp_file_in_private_dir(out_path: Path) -> Iterator[Path]:
+    """Create a private 0o700 sibling staging dir, yield the file path, and atomically replace.
 
     Opens a parent directory descriptor (``dir_fd``) when supported so relative
     directory creation, mode preservation, atomic replacement, and cleanup
@@ -5246,7 +5136,7 @@ def _private_staging_file(
     try:
         if dir_fd is not None:
             for _ in range(_MAX_TEMP_ATTEMPTS):
-                candidate_name = f"{dir_prefix}{secrets.token_hex(8)}{dir_suffix}"
+                candidate_name = f"{_NC_TEMP_PREFIX}{secrets.token_hex(8)}"
                 try:
                     os.mkdir(candidate_name, 0o700, dir_fd=dir_fd)
                 except FileExistsError:
@@ -5257,8 +5147,8 @@ def _private_staging_file(
                     dir_fd=dir_fd,
                     dir_name=candidate_name,
                 )
-                rel_file = f"{candidate_name}/{filename}"
-                tmp_file_path = out_path.parent / candidate_name / filename
+                rel_file = f"{candidate_name}/{_NC_TEMP_FILENAME}"
+                tmp_file_path = out_path.parent / candidate_name / _NC_TEMP_FILENAME
                 break
             if tmp_dir_name is None or tmp_file_path is None:
                 raise FileExistsError(
@@ -5266,7 +5156,7 @@ def _private_staging_file(
                 )
         else:
             for _ in range(_MAX_TEMP_ATTEMPTS):
-                candidate_dir = out_path.parent / f"{dir_prefix}{secrets.token_hex(8)}{dir_suffix}"
+                candidate_dir = out_path.parent / f"{_NC_TEMP_PREFIX}{secrets.token_hex(8)}"
                 try:
                     os.mkdir(candidate_dir, 0o700)
                 except FileExistsError:
@@ -5277,22 +5167,21 @@ def _private_staging_file(
                     dir_fd=None,
                     dir_name=None,
                 )
-                tmp_file_path = candidate_dir / filename
+                tmp_file_path = candidate_dir / _NC_TEMP_FILENAME
                 break
             if tmp_dir_path is None or tmp_file_path is None:
                 raise FileExistsError(
                     f"Could not create an exclusive temporary directory in {out_path.parent}"
                 )
 
-        yield dir_fd, rel_file, tmp_file_path
+        yield tmp_file_path
 
-        if preserve_mode:
-            _preserve_existing_regular_file_mode(
-                out_path,
-                tmp_file_path,
-                dir_fd=dir_fd,
-                rel_file=rel_file,
-            )
+        _preserve_existing_regular_file_mode(
+            out_path,
+            tmp_file_path,
+            dir_fd=dir_fd,
+            rel_file=rel_file,
+        )
 
         if dir_fd is not None:
             assert rel_file is not None  # noqa: S101
@@ -5331,931 +5220,6 @@ def _private_staging_file(
         finally:
             if dir_fd is not None:
                 os.close(dir_fd)
-
-
-@contextmanager
-def _atomic_temp_file_in_private_dir(
-    out_path: Path,
-    *,
-    dir_prefix: str = _NC_TEMP_PREFIX,
-    filename: str = _NC_TEMP_FILENAME,
-) -> Iterator[Path]:
-    """Yield a file path inside a private 0o700 sibling temp dir and atomically replace ``out_path``.
-
-    Creates an exclusively owned ``0o700`` sibling temporary directory in
-    ``out_path.parent`` (using ``dir_fd`` when supported, with a portable
-    path-based fallback), yields a path inside it for disk-backed writers such
-    as ``netCDF4.Dataset``, and atomically moves the completed file onto
-    ``out_path`` with ``os.replace``. Cleans up temporary artifacts on both
-    success and failure.
-    """  # noqa: E501
-    with _private_staging_file(
-        out_path,
-        dir_prefix=dir_prefix,
-        filename=filename,
-        preserve_mode=True,
-    ) as (_dir_fd, _rel_file, tmp_file_path):
-        yield tmp_file_path
-
-
-@contextmanager
-def _open_exclusive_temp_file(out_path: Path) -> Iterator[BinaryIO]:
-    """Yield an exclusively created temp file in a private 0o700 sibling dir and replace ``out_path``.
-
-    Uses an opened parent directory descriptor (``dir_fd``) when supported so
-    relative creation, mode preservation, atomic replace, and cleanup avoid
-    ``PATH_MAX`` failures on deep valid parent paths, with a portable
-    path-based fallback on platforms without ``dir_fd`` support.
-    """  # noqa: E501
-    with _private_staging_file(
-        out_path,
-        dir_prefix=_TEMP_PREFIX,
-        dir_suffix=_TEMP_SUFFIX,
-        filename=_GRIB_TEMP_FILENAME,
-        preserve_mode=False,
-    ) as (dir_fd, rel_file, tmp_file_path):
-        if dir_fd is not None:
-            assert rel_file is not None  # noqa: S101
-            open_flags = (
-                os.O_WRONLY
-                | os.O_CREAT
-                | os.O_EXCL
-                | getattr(os, "O_BINARY", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
-            fd = os.open(rel_file, open_flags, 0o666, dir_fd=dir_fd)
-            try:
-                fout: BinaryIO = os.fdopen(fd, "wb")
-            except BaseException:
-                os.close(fd)
-                raise
-        else:
-            fout = open(tmp_file_path, "xb")
-
-        with fout:
-            yield fout
-            _preserve_existing_regular_file_mode(
-                out_path,
-                tmp_file_path,
-                dir_fd=dir_fd,
-                rel_file=rel_file,
-                tmp_fd=fout.fileno(),
-            )
-
-
-def _validate_grib_write_coords(sigma: np.ndarray | None, lat: np.ndarray, lon: np.ndarray) -> None:
-    """Reject coordinates the supported regular GRIB encodings cannot represent."""
-    if not (np.isfinite(lat).all() and np.isfinite(lon).all()) or np.any(np.abs(lat) > 90):
-        raise ValueError("GRIB latitude/longitude coordinates must be finite and geographic")
-    if lat.size > 1:
-        dlat = np.diff(lat)
-        if not (np.all(dlat > 0) or np.all(dlat < 0)):
-            raise ValueError("GRIB latitude coordinates must be strictly monotone")
-        if not _is_gaussian_latitudes(lat) and not np.allclose(dlat, dlat[0], rtol=0, atol=1e-3):
-            raise ValueError("GRIB latitude grid is not regular or Gaussian; regrid first")
-    if lon.size > 1:
-        dlon = np.diff(lon)
-        if (
-            np.any(dlon <= 0)
-            or lon[-1] - lon[0] >= 360
-            or not np.allclose(dlon, dlon[0], rtol=0, atol=min(1e-3, abs(dlon[0]) / 4))
-        ):
-            raise ValueError(
-                "GRIB longitude grid must be uniformly increasing without a repeated wrap"
-            )
-    if sigma is not None:
-        if not np.isfinite(sigma).all() or np.any((sigma < 0) | (sigma > 1)):
-            raise ValueError("GRIB sigma levels must be finite and in [0,1]")
-        quantized = np.rint(sigma * 100_000_000)
-        if len(np.unique(quantized)) != len(sigma) or np.any(
-            ((sigma > 0) & (quantized == 0)) | ((sigma < 1) & (quantized == 100_000_000))
-        ):
-            raise ValueError("Distinct sigma levels collapse at GRIB encoded precision")
-
-
-def write_grib(
-    path: str | Path,
-    fields: Mapping[str, np.ndarray],
-    *,
-    sigma: np.ndarray | None = None,
-    lat: np.ndarray | None = None,
-    lon: np.ndarray | None = None,
-    bits_per_value: int = 24,
-) -> Path:
-    """Write dry-LBM fields to a standards-compliant GRIB2 file using ecCodes.
-
-    Note that GRIB2 encodes full-level ``sigma`` coordinates only and does not
-    store ``sigma_half`` interfaces or ``vertical_scheme`` metadata. Use
-    :func:`write_netcdf` or :func:`to_xarray` for lossless vertical-grid
-    round-trips, or pass ``vertical_scheme`` / ``sigma_half`` explicitly when
-    loading via :meth:`DryLBM.from_grib`.
-
-    Parameters
-    ----------
-    path : str or Path
-        Output ``.grib`` / ``.grib2`` / ``.grb`` file path.
-    fields : Mapping[str, np.ndarray]
-        Mapping of field names (e.g. ``u``, ``v``, ``T``, ``vor``, ``div``, ``ps``)
-        to 2D ``(nlat, nlon)`` or 3D ``(nlev, nlat, nlon)`` arrays.
-    sigma : np.ndarray, optional
-        1D sigma levels of shape ``(nlev,)``. Required for 3D fields.
-    lat : np.ndarray, optional
-        1D latitudes in degrees of shape ``(nlat,)``. When omitted, defaults to
-        ascending south-to-north Gaussian latitudes for even ``nlat >= 2`` and
-        uniform cell-centered south-to-north latitudes for odd ``nlat``,
-        matching ``DryLBM.lat``.
-    lon : np.ndarray, optional
-        1D longitudes in degrees of shape ``(nlon,)``.
-    bits_per_value : int, default 24
-        GRIB2 packing precision (bits per value).
-    """
-    eccodes = _import_eccodes()
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Validate field names, shapes, and finiteness before touching output file
-    nlev, nlat, nlon = _validate_and_infer_dims(fields, sigma, lat, lon)
-    validated: list[tuple[str, np.ndarray]] = []
-    for name, arr in fields.items():
-        if name not in FIELD_META:
-            raise ValueError(f"Unknown GRIB2 field '{name}'. Supported: {sorted(FIELD_META)}")
-        a = np.ascontiguousarray(_unmask_float64(arr))
-        if not np.all(np.isfinite(a)):
-            raise ValueError(f"GRIB2 field '{name}' contains NaN or Inf values")
-        validated.append((name, a))
-
-    sig_arr, lat_arr, lon_arr = _resolve_coords(nlev, nlat, nlon, sigma, lat, lon)
-    _validate_grib_write_coords(sig_arr, lat_arr, lon_arr)
-
-    # Reuse a single configured GRIB2 handle template and stream encoded bytes
-    # in one file open (avoids reloading GRIB2 samples and reopening per message).
-    h = eccodes.codes_grib_new_from_samples("GRIB2")
-    if h is None:
-        raise RuntimeError("Failed to create GRIB2 handle from samples")
-
-    try:
-        is_gauss = _is_gaussian_latitudes(lat_arr)
-        eccodes.codes_set_string(h, "gridType", "regular_gg" if is_gauss else "regular_ll")
-        eccodes.codes_set_long(h, "Ni", int(nlon))
-        eccodes.codes_set_long(h, "Nj", int(nlat))
-        if is_gauss:
-            eccodes.codes_set_long(h, "N", int(nlat // 2))
-        eccodes.codes_set_double(h, "latitudeOfFirstGridPointInDegrees", float(lat_arr[0]))
-        eccodes.codes_set_double(h, "latitudeOfLastGridPointInDegrees", float(lat_arr[-1]))
-        eccodes.codes_set_double(h, "longitudeOfFirstGridPointInDegrees", float(lon_arr[0]))
-        eccodes.codes_set_double(h, "longitudeOfLastGridPointInDegrees", float(lon_arr[-1]))
-        if not is_gauss:
-            if nlon > 1:
-                eccodes.codes_set_double(
-                    h,
-                    "iDirectionIncrementInDegrees",
-                    float(abs(lon_arr[1] - lon_arr[0])),
-                )
-            if nlat > 1:
-                eccodes.codes_set_double(
-                    h,
-                    "jDirectionIncrementInDegrees",
-                    float(abs(lat_arr[1] - lat_arr[0])),
-                )
-        eccodes.codes_set_long(h, "jScansPositively", 1 if lat_arr[-1] > lat_arr[0] else 0)
-
-        bpv = int(bits_per_value)
-        with _open_exclusive_temp_file(out_path) as fout:
-            for name, a in validated:
-                discipline, category, number = FIELD_META[name]["grib2"]
-                eccodes.codes_set_long(h, "centre", _GRIB2_CENTRE)
-                eccodes.codes_set_long(h, "discipline", int(discipline))
-                eccodes.codes_set_long(h, "parameterCategory", int(category))
-                eccodes.codes_set_long(h, "parameterNumber", int(number))
-
-                if a.ndim == 3:
-                    if sig_arr is None or len(sig_arr) != a.shape[0]:
-                        raise ValueError(f"sigma length must match 3D field '{name}' first axis")
-                    eccodes.codes_set_long(h, "typeOfFirstFixedSurface", 104)  # Sigma level
-                    eccodes.codes_set_long(h, "scaleFactorOfFirstFixedSurface", 8)
-                    for k in range(a.shape[0]):
-                        eccodes.codes_set_long(
-                            h,
-                            "scaledValueOfFirstFixedSurface",
-                            round(float(sig_arr[k]) * 100_000_000),
-                        )
-                        eccodes.codes_set_long(h, "bitsPerValue", bpv)
-                        eccodes.codes_set_values(h, a[k].reshape(-1))
-                        fout.write(eccodes.codes_get_message(h))
-                else:
-                    eccodes.codes_set_long(h, "typeOfFirstFixedSurface", 1)  # Ground/water surface
-                    eccodes.codes_set_long(h, "scaleFactorOfFirstFixedSurface", 0)
-                    eccodes.codes_set_long(h, "scaledValueOfFirstFixedSurface", 0)
-                    eccodes.codes_set_long(h, "bitsPerValue", bpv)
-                    eccodes.codes_set_values(h, a.reshape(-1))
-                    fout.write(eccodes.codes_get_message(h))
-    finally:
-        eccodes.codes_release(h)
-
-    return out_path
-
-
-def _eccodes_checked_array(
-    eccodes: Any,
-    h: Any,
-    key: str,
-    *,
-    max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
-) -> np.ndarray:
-    """Read a GRIB float64 array via official ``eccodes`` after preflighting its size."""
-    limit_bytes = _validate_max_bytes(max_bytes)
-    if hasattr(eccodes, "codes_get_size"):
-        nelem = int(eccodes.codes_get_size(h, key))
-        if nelem < 0:
-            raise ValueError(f"GRIB key '{key}' reported negative size {nelem}")
-        nbytes = nelem * 8
-        if limit_bytes is not None and nbytes > limit_bytes:
-            raise ValueError(
-                f"GRIB key '{key}' has {nelem} elements ({nbytes} bytes, "
-                f"{nbytes / (1024**2):.2f} MiB), exceeding max_bytes={limit_bytes} "
-                f"({limit_bytes / (1024**2):.2f} MiB)"
-            )
-    if key == "values":
-        return np.asarray(eccodes.codes_get_values(h), dtype=np.float64)
-    return np.asarray(eccodes.codes_get_double_array(h, key), dtype=np.float64)
-
-
-def _grib_optional(
-    eccodes: Any, h: Any, key: str, *, string: bool = False, default: Any = None
-) -> Any:
-    try:
-        fn = eccodes.codes_get_string if string else eccodes.codes_get_long
-        return fn(h, key)
-    except (eccodes.CodesInternalError, RuntimeError, KeyError):
-        return default
-
-
-def _grib_snapshot(eccodes: Any, h: Any) -> tuple[Any, ...]:
-    return tuple(
-        _grib_optional(eccodes, h, key, string=True)
-        for key in (
-            "dataDate",
-            "dataTime",
-            "validityDate",
-            "validityTime",
-            "stepType",
-            "stepRange",
-            "stepUnits",
-            "perturbationNumber",
-            "typeOfEnsembleForecast",
-        )
-    )
-
-
-def _grib_grid_axes(
-    eccodes: Any, h: Any, ni: int, nj: int, grid_type: str
-) -> tuple[np.ndarray, np.ndarray]:
-    try:
-        lat = _eccodes_checked_array(eccodes, h, "distinctLatitudes", max_bytes=nj * 8)
-        lon = _eccodes_checked_array(eccodes, h, "distinctLongitudes", max_bytes=ni * 8)
-    except (eccodes.CodesInternalError, RuntimeError):
-        if grid_type != "regular_ll":
-            raise ValueError("Cannot establish actual Gaussian GRIB grid coordinates") from None
-        lat0 = float(eccodes.codes_get_double(h, "latitudeOfFirstGridPointInDegrees"))
-        lat1 = float(eccodes.codes_get_double(h, "latitudeOfLastGridPointInDegrees"))
-        lon0 = float(eccodes.codes_get_double(h, "longitudeOfFirstGridPointInDegrees"))
-        lon1 = float(eccodes.codes_get_double(h, "longitudeOfLastGridPointInDegrees"))
-        if lon1 < lon0:
-            lon1 += 360
-        lat = np.linspace(lat0, lat1, nj, dtype=np.float64)
-        lon = np.linspace(lon0, lon1, ni, dtype=np.float64)
-    if (
-        lat.shape != (nj,)
-        or lon.shape != (ni,)
-        or not (np.isfinite(lat).all() and np.isfinite(lon).all())
-    ):
-        raise ValueError("GRIB message has invalid or nonrectangular grid coordinates")
-    lat0 = float(eccodes.codes_get_double(h, "latitudeOfFirstGridPointInDegrees"))
-    lon0 = float(eccodes.codes_get_double(h, "longitudeOfFirstGridPointInDegrees"))
-    if abs(lat[0] - lat0) > 1e-3 or abs((lon[0] - lon0 + 180) % 360 - 180) > 1e-3:
-        raise ValueError("GRIB message grid coordinates do not match scan origin")
-    return lat, lon
-
-
-def read_grib(
-    path: str | Path,
-    *,
-    max_bytes: int | None = DEFAULT_MAX_IO_BYTES,
-    max_messages: int | None = DEFAULT_MAX_GRIB_MESSAGES,
-) -> dict[str, Any]:
-    """Read dry-LBM fields and coordinates from a GRIB2 file using ecCodes.
-
-    Returns a dictionary with ``fields``, ``sigma``, ``lat``, ``lon``, and ``attrs``.
-    The forcing fields and ``lnps`` use parameter numbers for local use (192 and above) and
-    are recognized only in messages with the originating centre that :func:`write_grib` sets.
-
-    Parameters
-    ----------
-    path : str or Path
-        Input GRIB2 file path.
-    max_bytes : int or None, default 512 MiB
-        Maximum cumulative uncompressed ``float64`` byte size allowed across
-        all GRIB message values and retained coordinate/level arrays (``lat``,
-        ``lon``, per-variable ``var_sigma`` axes, and global ``sigma`` /
-        ``levels`` arrays when present). Temporary per-message grid-validation
-        arrays are individually bounded to Ni and Nj elements and are not
-        retained. Set to ``None`` to disable the cumulative cap.
-    max_messages : int or None, default 100000
-        Maximum number of GRIB messages allowed in the file.
-    """
-    limit_bytes = _validate_max_bytes(max_bytes)
-    limit_messages = _validate_max_messages(max_messages)
-
-    eccodes = _import_eccodes()
-    in_path = Path(path)
-    if not in_path.exists():
-        raise FileNotFoundError(f"GRIB file not found: {in_path}")
-
-    raw_3d: dict[str, dict[tuple[str, float], np.ndarray]] = {}
-    raw_2d: dict[str, dict[tuple[str, float], np.ndarray]] = {}
-    var_vertical_types: dict[str, set[str]] = {}
-    conflicts: list[tuple[str, tuple[str, float]]] = []
-    level_snapshots: dict[tuple[int, str, tuple[str, float]], tuple[Any, ...]] = {}
-    var_snapshots: dict[str, tuple[Any, ...]] = {}
-    var_snapshot_conflicts: set[str] = set()
-    var_diagnostic_duplicate_conflicts: set[str] = set()
-    lat_out: np.ndarray | None = None
-    lon_out: np.ndarray | None = None
-    first_j_scans_pos: int | None = None
-    total_bytes = 0
-    message_count = 0
-
-    def _store(
-        target: dict[str, dict[tuple[str, float], np.ndarray]], key: tuple[str, float]
-    ) -> None:
-        """Keep #89's identical-copy/unused-aux semantics and record level identity."""
-        previous = target.setdefault(name, {}).get(key)
-        ndim = 3 if target is raw_3d else 2
-        if previous is not None:
-            if np.array_equal(previous, vals, equal_nan=True):
-                return  # identical copy: preserve the first record's identity
-            if name in _DRY_DIAGNOSTIC_FIELDS and ndim == 3:
-                # Optional diagnostics must not block unrelated core fields
-                # before sigma/time selection, but ambiguity is not usable.
-                var_diagnostic_duplicate_conflicts.add(name)
-            elif FIELD_META.get(name, {}).get("ndim") == ndim:
-                conflicts.append((name, key))
-        target[name][key] = vals
-        level_snapshots[(id(target), name, key)] = snapshot
-
-    with open(in_path, "rb") as fin:
-        while True:
-            h = eccodes.codes_grib_new_from_file(fin)
-            if h is None:
-                break
-            try:
-                message_count += 1
-                if limit_messages is not None and message_count > limit_messages:
-                    raise ValueError(f"GRIB file exceeds max_messages={limit_messages}")
-
-                edition = int(eccodes.codes_get_long(h, "edition"))
-                if edition == 2:
-                    discipline = int(eccodes.codes_get_long(h, "discipline"))
-                    category = int(eccodes.codes_get_long(h, "parameterCategory"))
-                    number = int(eccodes.codes_get_long(h, "parameterNumber"))
-                    candidate_name = _GRIB2_TRIPLET_TO_NAME.get((discipline, category, number))
-                    if (
-                        number >= _GRIB2_LOCAL_USE
-                        and int(eccodes.codes_get_long(h, "centre")) != _GRIB2_CENTRE
-                    ):
-                        candidate_name = None
-                    if candidate_name is None:
-                        try:
-                            sname = str(eccodes.codes_get_string(h, "shortName")).strip().lower()
-                            name = _GRIB_SHORTNAME_TO_NAME.get(
-                                sname, f"var_{discipline}_{category}_{number}"
-                            )
-                        except (eccodes.CodesInternalError, RuntimeError):
-                            name = f"var_{discipline}_{category}_{number}"
-                    else:
-                        name = candidate_name
-                else:
-                    sname = str(eccodes.codes_get_string(h, "shortName")).strip().lower()
-                    name = _GRIB_SHORTNAME_TO_NAME.get(sname, sname or "unknown")
-
-                if eccodes.codes_is_missing(h, "Ni") or eccodes.codes_is_missing(h, "Nj"):
-                    raise ValueError(
-                        f"GRIB message '{name}' has invalid grid dimensions (missing Ni or Nj)"
-                    )
-                ni = int(eccodes.codes_get_long(h, "Ni"))
-                nj = int(eccodes.codes_get_long(h, "Nj"))
-                if ni <= 0 or nj <= 0:
-                    raise ValueError(
-                        f"GRIB message '{name}' has invalid grid dimensions Ni={ni}, Nj={nj}"
-                    )
-                grid_elems = ni * nj
-                msg_bytes = grid_elems * 8
-                need_coords = lat_out is None or lon_out is None
-                coord_bytes = (nj + ni) * 8 if need_coords else 0
-                if limit_bytes is not None and msg_bytes > limit_bytes:
-                    raise ValueError(
-                        f"GRIB message '{name}' grid ({nj}, {ni}) requires {msg_bytes} bytes "
-                        f"({msg_bytes / (1024**2):.2f} MiB), exceeding max_bytes={limit_bytes} "
-                        f"({limit_bytes / (1024**2):.2f} MiB)"
-                    )
-                needed_bytes = msg_bytes + coord_bytes
-                if limit_bytes is not None and total_bytes + needed_bytes > limit_bytes:
-                    coord_note = (
-                        f" plus {coord_bytes} bytes of coordinates ({nj} lat, {ni} lon)"
-                        if coord_bytes
-                        else ""
-                    )
-                    raise ValueError(
-                        f"Cumulative GRIB dataset size ({total_bytes + needed_bytes} bytes, "
-                        f"{(total_bytes + needed_bytes) / (1024**2):.2f} MiB) including message "
-                        f"'{name}' ({nj}, {ni}){coord_note} exceeds max_bytes={limit_bytes} "
-                        f"({limit_bytes / (1024**2):.2f} MiB)"
-                    )
-                grid_type = str(_grib_optional(eccodes, h, "gridType", string=True))
-                if grid_type not in ("regular_ll", "regular_gg"):
-                    raise ValueError(f"Unsupported GRIB grid type {grid_type!r}; regrid first")
-                if any(
-                    _grib_optional(eccodes, h, key, default=0)
-                    for key in (
-                        "iScansNegatively",
-                        "jPointsAreConsecutive",
-                        "alternativeRowScanning",
-                    )
-                ):
-                    raise ValueError("Unsupported GRIB scan order; use eastward row-wise scanning")
-                if _grib_optional(eccodes, h, "bitmapPresent", default=0):
-                    missing = _grib_optional(eccodes, h, "numberOfMissing")
-                    if missing is None or missing > 0:
-                        raise ValueError(
-                            f"GRIB message '{name}' contains bitmap-marked missing values"
-                        )
-                remaining_bytes = limit_bytes - total_bytes if limit_bytes is not None else None
-                raw_vals = _eccodes_checked_array(eccodes, h, "values", max_bytes=remaining_bytes)
-                if raw_vals.size != grid_elems:
-                    raise ValueError(
-                        f"GRIB message '{name}' has {raw_vals.size} values, "
-                        f"expected Ni*Nj={grid_elems} ({nj}x{ni})"
-                    )
-                if not np.isfinite(raw_vals).all():
-                    raise ValueError(f"GRIB message '{name}' contains non-finite values")
-                vals = raw_vals.reshape((nj, ni))
-                total_bytes += msg_bytes
-                j_scans_pos = int(_grib_optional(eccodes, h, "jScansPositively", default=0))
-                dlat, dlon = _grib_grid_axes(eccodes, h, ni, nj, grid_type)
-                if lat_out is None or lon_out is None:
-                    first_j_scans_pos = j_scans_pos
-                    lat_out, lon_out = dlat, dlon
-                    total_bytes += coord_bytes
-                else:
-                    if vals.shape != (len(lat_out), len(lon_out)):
-                        raise ValueError(
-                            f"GRIB message '{name}' grid shape {vals.shape} does not match file grid"  # noqa: E501
-                        )
-                    if j_scans_pos != first_j_scans_pos:
-                        vals = np.ascontiguousarray(vals[::-1, :])
-                        dlat = dlat[::-1]
-                    if not np.allclose(dlat, lat_out, rtol=0, atol=1e-3) or not np.allclose(
-                        (dlon - lon_out + 180) % 360 - 180, 0, rtol=0, atol=1e-3
-                    ):
-                        raise ValueError(
-                            f"GRIB message '{name}' horizontal grid coordinates differ from file grid"  # noqa: E501
-                        )
-                snapshot = _grib_snapshot(eccodes, h)
-
-                if edition == 2:
-                    surf_type = int(eccodes.codes_get_long(h, "typeOfFirstFixedSurface"))
-                    second = _grib_optional(eccodes, h, "typeOfSecondFixedSurface", default=255)
-                    if name == "ps" and (surf_type != 1 or second not in (255, None)):
-                        name = f"pressure_at_surface_type_{surf_type}"
-                    if surf_type == 104:  # sigma level
-                        if eccodes.codes_is_missing(
-                            h, "scaleFactorOfFirstFixedSurface"
-                        ) or eccodes.codes_is_missing(h, "scaledValueOfFirstFixedSurface"):
-                            raise ValueError(
-                                f"GRIB2 message '{name}' has missing sigma level metadata "
-                                f"(scaleFactorOfFirstFixedSurface or scaledValueOfFirstFixedSurface)"  # noqa: E501
-                            )
-                        sf = int(eccodes.codes_get_long(h, "scaleFactorOfFirstFixedSurface"))
-                        sv = int(eccodes.codes_get_long(h, "scaledValueOfFirstFixedSurface"))
-                        if not (_GRIB2_MIN_SCALE_FACTOR <= sf <= _GRIB2_MAX_SCALE_FACTOR):
-                            raise ValueError(
-                                f"GRIB2 message '{name}' has out-of-range "
-                                f"scaleFactorOfFirstFixedSurface={sf} "
-                                f"(expected [{_GRIB2_MIN_SCALE_FACTOR}, {_GRIB2_MAX_SCALE_FACTOR}])"
-                            )
-                        sig_val = float(sv) / (10.0**sf)
-                        if not np.isfinite(sig_val):
-                            raise ValueError(
-                                f"GRIB2 message '{name}' produced non-finite sigma level "
-                                f"(scaleFactorOfFirstFixedSurface={sf}, "
-                                f"scaledValueOfFirstFixedSurface={sv})"
-                            )
-                        kind = "sigma" if second in (255, None) else "sigma_layer"
-                        var_vertical_types.setdefault(name, set()).add(kind)
-                        _store(raw_3d, (kind, sig_val))
-                    elif surf_type == 100:  # isobaric pressure level (Pa)
-                        lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        var_vertical_types.setdefault(name, set()).add("isobaric")
-                        _store(raw_3d, ("isobaric", lvl_val))
-                    elif surf_type == 105:  # hybrid level
-                        lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        var_vertical_types.setdefault(name, set()).add("hybrid")
-                        _store(raw_3d, ("hybrid", lvl_val))
-                    else:
-                        lvl_val = 0.0
-                        if not (
-                            eccodes.codes_is_missing(h, "scaleFactorOfFirstFixedSurface")
-                            or eccodes.codes_is_missing(h, "scaledValueOfFirstFixedSurface")
-                        ):
-                            sf = int(eccodes.codes_get_long(h, "scaleFactorOfFirstFixedSurface"))
-                            sv = int(eccodes.codes_get_long(h, "scaledValueOfFirstFixedSurface"))
-                            if _GRIB2_MIN_SCALE_FACTOR <= sf <= _GRIB2_MAX_SCALE_FACTOR:
-                                lvl_val = float(sv) / (10.0**sf)
-                        kind = "surface" if surf_type == 1 else f"GRIB2 surface type {surf_type}"
-                        _store(raw_2d, (kind, lvl_val))
-                else:
-                    lvl_type = str(eccodes.codes_get_string(h, "typeOfLevel")).strip()
-                    if name == "ps" and lvl_type != "surface":
-                        name = f"pressure_at_{lvl_type}"
-                    if lvl_type in ("sigma", "sigmaLayer"):
-                        kind = "sigma" if lvl_type == "sigma" else "sigma_layer"
-                        lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        var_vertical_types.setdefault(name, set()).add(kind)
-                        _store(raw_3d, (kind, lvl_val))
-                    elif lvl_type in ("isobaricInhPa", "isobaricInPa"):
-                        lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        var_vertical_types.setdefault(name, set()).add("isobaric")
-                        _store(raw_3d, ("isobaric", lvl_val))
-                    elif lvl_type == "hybrid":
-                        lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        var_vertical_types.setdefault(name, set()).add("hybrid")
-                        _store(raw_3d, ("hybrid", lvl_val))
-                    else:
-                        lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        _store(raw_2d, (lvl_type, lvl_val))
-            finally:
-                eccodes.codes_release(h)
-
-    fields: dict[str, np.ndarray] = {}
-    for name, lvl_map in raw_2d.items():
-        ground = {key: vals for key, vals in lvl_map.items() if key[0] == "surface"}
-        if ground and FIELD_META.get(name, {}).get("ndim") == 2:
-            raw_2d[name] = ground
-            if raw_3d.pop(name, None) is not None:
-                del var_vertical_types[name]
-    for name, key in conflicts:
-        if key in raw_3d.get(name, raw_2d.get(name, {})):
-            raise ValueError(
-                f"GRIB file has several different messages for field '{name}' at {key[0]} level "
-                f"{key[1]:g} (for example several dates, steps or ensemble members). "
-                f"Select one of them before loading."
-            )
-    vertical_types: set[str] = set().union(*var_vertical_types.values())
-    has_vertical_type = bool(raw_3d)
-    other_level_names: set[str] = set()
-    for name, lvl_map in raw_2d.items():
-        if len(lvl_map) == 1:
-            fields[name] = next(iter(lvl_map.values()))
-        elif name not in raw_3d:
-            # Several levels of a type other than sigma, isobaric or hybrid.
-            raw_3d[name] = lvl_map
-            for key in lvl_map:
-                level_snapshots[(id(raw_3d), name, key)] = level_snapshots[(id(raw_2d), name, key)]
-            var_vertical_types[name] = {kind for kind, _ in lvl_map}
-            if has_vertical_type:
-                other_level_names.add(name)
-            else:
-                vertical_types |= var_vertical_types[name]
-    sigma_out: np.ndarray | None = None
-    levels_out: np.ndarray | None = None
-    var_sigma: dict[str, np.ndarray] = {}
-    attrs: dict[str, Any] = {"format": "GRIB2"}
-    vertical_coord_type_derived = False
-
-    if raw_3d:
-
-        def _charge_grib_bytes(nbytes: int, desc: str) -> None:
-            nonlocal total_bytes
-            if limit_bytes is not None and total_bytes + nbytes > limit_bytes:
-                raise ValueError(
-                    f"Cumulative GRIB dataset size ({total_bytes + nbytes} bytes, "
-                    f"{(total_bytes + nbytes) / (1024**2):.2f} MiB) including "
-                    f"{desc} exceeds max_bytes={limit_bytes} "
-                    f"({limit_bytes / (1024**2):.2f} MiB)"
-                )
-            total_bytes += nbytes
-
-        # Stack each 3D variable along its own level set while aligning variables
-        # that share the same (vertical_type, level_set) to a consistent
-        # encountered order, rather than unioning disjoint level sets across
-        # unrelated variables (e.g. a sigma field alongside a pressure auxiliary).
-        canonical_order_by_group: dict[tuple[str, frozenset[float]], list[tuple[str, float]]] = {}
-        sigma_level_sets: list[frozenset[float]] = []
-        non_sigma_level_sets: list[frozenset[tuple[str, float]]] = []
-        first_sigma_levels: list[float] | None = None
-        first_non_sigma_levels: list[float] | None = None
-
-        for name, lvl_map in raw_3d.items():
-            vtypes = var_vertical_types[name]
-            if len(vtypes) == 1:
-                vtype = next(iter(vtypes))
-                lvl_set = frozenset(lvl for _, lvl in lvl_map)
-                group_key = (vtype, lvl_set)
-                ordered_keys = canonical_order_by_group.setdefault(group_key, list(lvl_map.keys()))
-                fields[name] = np.stack([lvl_map[k] for k in ordered_keys], axis=0)
-                if vtype == "sigma":
-                    _charge_grib_bytes(
-                        len(ordered_keys) * 8,
-                        f"per-variable sigma axis for '{name}' ({len(ordered_keys)} levels)",
-                    )
-                    var_sigma[name] = np.asarray([lvl for _, lvl in ordered_keys], dtype=np.float64)
-                    sigma_level_sets.append(lvl_set)
-                    if first_sigma_levels is None:
-                        first_sigma_levels = [lvl for _, lvl in ordered_keys]
-                elif name not in other_level_names:
-                    non_sigma_level_sets.append(frozenset(ordered_keys))
-                    if first_non_sigma_levels is None:
-                        first_non_sigma_levels = [lvl for _, lvl in ordered_keys]
-            else:
-                ordered_keys = list(lvl_map.keys())
-                fields[name] = np.stack([lvl_map[k] for k in ordered_keys], axis=0)
-                if name in other_level_names:
-                    continue
-                non_sigma_level_sets.append(frozenset(ordered_keys))
-                if first_non_sigma_levels is None:
-                    first_non_sigma_levels = [lvl for _, lvl in ordered_keys]
-
-        if first_sigma_levels is not None and len(set(sigma_level_sets)) == 1:
-            _charge_grib_bytes(
-                len(first_sigma_levels) * 8,
-                f"sigma coordinate ({len(first_sigma_levels)} levels)",
-            )
-            sigma_out = np.asarray(first_sigma_levels, dtype=np.float64)
-
-        if vertical_types == {"sigma"}:
-            attrs["vertical_coord_type"] = "sigma"
-            vertical_coord_type_derived = True
-        elif len(vertical_types) == 1:
-            attrs["vertical_coord_type"] = next(iter(vertical_types))
-            vertical_coord_type_derived = True
-            if first_non_sigma_levels is not None and len(set(non_sigma_level_sets)) == 1:
-                _charge_grib_bytes(
-                    len(first_non_sigma_levels) * 8,
-                    f"levels coordinate ({len(first_non_sigma_levels)} levels)",
-                )
-                levels_out = np.asarray(first_non_sigma_levels, dtype=np.float64)
-        else:
-            attrs["vertical_coord_type"] = "mixed"
-            vertical_coord_type_derived = True
-            if first_non_sigma_levels is not None and len(set(non_sigma_level_sets)) == 1:
-                _charge_grib_bytes(
-                    len(first_non_sigma_levels) * 8,
-                    f"levels coordinate ({len(first_non_sigma_levels)} levels)",
-                )
-                levels_out = np.asarray(first_non_sigma_levels, dtype=np.float64)
-
-    if raw_3d and not has_vertical_type:
-        # Soil or similar levels describe only their own variables, not the file.
-        del attrs["vertical_coord_type"]
-        vertical_coord_type_derived = False
-
-    var_vertical_coord_types: dict[str, str] = {}
-    for name, vtypes in var_vertical_types.items():
-        if vtypes == {"sigma"}:
-            continue
-        var_vertical_coord_types[name] = next(iter(vtypes)) if len(vtypes) == 1 else "mixed"
-
-    for name, field in fields.items():
-        group = raw_3d if name in raw_3d else raw_2d
-        times = {level_snapshots[(id(group), name, key)] for key in group[name]}
-        if len(times) > 1:
-            if (
-                name not in _DRY_DIAGNOSTIC_FIELDS
-                and FIELD_META.get(name, {}).get("ndim") == field.ndim
-            ):
-                raise ValueError(
-                    f"GRIB field '{name}' has different snapshot times, forecast steps or members across levels"  # noqa: E501
-                )
-            var_snapshot_conflicts.add(name)
-        elif times:
-            var_snapshots[name] = next(iter(times))
-
-    ambiguous_diagnostics = var_diagnostic_duplicate_conflicts | (
-        var_snapshot_conflicts & _DRY_DIAGNOSTIC_FIELDS
-    )
-    if ambiguous_diagnostics:
-        warnings.warn(
-            f"Optional GRIB diagnostic fields {sorted(ambiguous_diagnostics)} "
-            "contain competing records or inconsistent snapshot times; do not use them "
-            "without selecting a consistent subset",
-            UserWarning,
-            stacklevel=2,
-        )
-    result: dict[str, Any] = {
-        "fields": fields,
-        "sigma": sigma_out,
-        "lat": lat_out,
-        "lon": lon_out,
-        "attrs": attrs,
-        "var_attrs": {},
-        "var_snapshots": var_snapshots,
-        "var_snapshot_conflicts": var_snapshot_conflicts,
-        "var_diagnostic_duplicate_conflicts": var_diagnostic_duplicate_conflicts,
-        "var_vertical_coord_types": var_vertical_coord_types,
-        "vertical_coord_type_derived": vertical_coord_type_derived,
-        "var_sigma": var_sigma,
-    }
-    if levels_out is not None:
-        result["levels"] = levels_out
-    return result
-
-
-def _inspect_grib_metadata(
-    path: str | Path,
-    *,
-    max_messages: int | None = DEFAULT_MAX_GRIB_MESSAGES,
-) -> dict[str, Any]:
-    """Inspect GRIB2 file metadata from message headers without decoding grid values."""
-    limit_messages = _validate_max_messages(max_messages)
-    eccodes = _import_eccodes()
-    in_path = Path(path)
-    if not in_path.exists():
-        raise FileNotFoundError(f"GRIB file not found: {in_path}")
-
-    nlat: int | None = None
-    nlon: int | None = None
-    raw_3d_levels: dict[str, set[tuple[str, float]]] = {}
-    raw_2d_levels: dict[str, set[tuple[str, float]]] = {}
-    var_vertical_types: dict[str, set[str]] = {}
-    message_count = 0
-
-    with open(in_path, "rb") as fin:
-        while True:
-            h = eccodes.codes_grib_new_from_file(fin)
-            if h is None:
-                break
-            try:
-                message_count += 1
-                if limit_messages is not None and message_count > limit_messages:
-                    raise ValueError(f"GRIB file exceeds max_messages={limit_messages}")
-
-                edition = int(eccodes.codes_get_long(h, "edition"))
-                if edition == 2:
-                    discipline = int(eccodes.codes_get_long(h, "discipline"))
-                    category = int(eccodes.codes_get_long(h, "parameterCategory"))
-                    number = int(eccodes.codes_get_long(h, "parameterNumber"))
-                    candidate_name = _GRIB2_TRIPLET_TO_NAME.get((discipline, category, number))
-                    if (
-                        number >= _GRIB2_LOCAL_USE
-                        and int(eccodes.codes_get_long(h, "centre")) != _GRIB2_CENTRE
-                    ):
-                        candidate_name = None
-                    if candidate_name is None:
-                        try:
-                            sname = str(eccodes.codes_get_string(h, "shortName")).strip().lower()
-                            name = _GRIB_SHORTNAME_TO_NAME.get(
-                                sname, f"var_{discipline}_{category}_{number}"
-                            )
-                        except (eccodes.CodesInternalError, RuntimeError):
-                            name = f"var_{discipline}_{category}_{number}"
-                    else:
-                        name = candidate_name
-                else:
-                    sname = str(eccodes.codes_get_string(h, "shortName")).strip().lower()
-                    name = _GRIB_SHORTNAME_TO_NAME.get(sname, sname or "unknown")
-
-                if not (eccodes.codes_is_missing(h, "Ni") or eccodes.codes_is_missing(h, "Nj")):
-                    ni = int(eccodes.codes_get_long(h, "Ni"))
-                    nj = int(eccodes.codes_get_long(h, "Nj"))
-                    if nlat is None and nj > 0:
-                        nlat = nj
-                    if nlon is None and ni > 0:
-                        nlon = ni
-
-                if edition == 2:
-                    surf_type = int(eccodes.codes_get_long(h, "typeOfFirstFixedSurface"))
-                    second = _grib_optional(eccodes, h, "typeOfSecondFixedSurface", default=255)
-                    if name == "ps" and (surf_type != 1 or second not in (255, None)):
-                        name = f"pressure_at_surface_type_{surf_type}"
-                    if surf_type == 104:
-                        sf = int(eccodes.codes_get_long(h, "scaleFactorOfFirstFixedSurface"))
-                        sv = int(eccodes.codes_get_long(h, "scaledValueOfFirstFixedSurface"))
-                        sig_val = float(sv) / (10.0**sf)
-                        kind = "sigma" if second in (255, None) else "sigma_layer"
-                        var_vertical_types.setdefault(name, set()).add(kind)
-                        raw_3d_levels.setdefault(name, set()).add((kind, sig_val))
-                    elif surf_type == 100:
-                        lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        var_vertical_types.setdefault(name, set()).add("isobaric")
-                        raw_3d_levels.setdefault(name, set()).add(("isobaric", lvl_val))
-                    elif surf_type == 105:
-                        lvl_val = float(eccodes.codes_get_double(h, "level"))
-                        var_vertical_types.setdefault(name, set()).add("hybrid")
-                        raw_3d_levels.setdefault(name, set()).add(("hybrid", lvl_val))
-                    else:
-                        lvl_val = 0.0
-                        if not (
-                            eccodes.codes_is_missing(h, "scaleFactorOfFirstFixedSurface")
-                            or eccodes.codes_is_missing(h, "scaledValueOfFirstFixedSurface")
-                        ):
-                            sf = int(eccodes.codes_get_long(h, "scaleFactorOfFirstFixedSurface"))
-                            sv = int(eccodes.codes_get_long(h, "scaledValueOfFirstFixedSurface"))
-                            if _GRIB2_MIN_SCALE_FACTOR <= sf <= _GRIB2_MAX_SCALE_FACTOR:
-                                lvl_val = float(sv) / (10.0**sf)
-                        kind = "surface" if surf_type == 1 else f"GRIB2 surface type {surf_type}"
-                        raw_2d_levels.setdefault(name, set()).add((kind, lvl_val))
-                else:
-                    lvl_type = str(eccodes.codes_get_string(h, "typeOfLevel")).strip()
-                    if name == "ps" and lvl_type != "surface":
-                        name = f"pressure_at_{lvl_type}"
-                    lvl_val = float(eccodes.codes_get_double(h, "level"))
-                    if lvl_type in ("sigma", "sigmaLayer"):
-                        kind = "sigma" if lvl_type == "sigma" else "sigma_layer"
-                        var_vertical_types.setdefault(name, set()).add(kind)
-                        raw_3d_levels.setdefault(name, set()).add((kind, lvl_val))
-                    elif lvl_type in ("isobaricInhPa", "isobaricInPa"):
-                        var_vertical_types.setdefault(name, set()).add("isobaric")
-                        raw_3d_levels.setdefault(name, set()).add(("isobaric", lvl_val))
-                    elif lvl_type == "hybrid":
-                        var_vertical_types.setdefault(name, set()).add("hybrid")
-                        raw_3d_levels.setdefault(name, set()).add(("hybrid", lvl_val))
-                    else:
-                        raw_2d_levels.setdefault(name, set()).add((lvl_type, lvl_val))
-            finally:
-                eccodes.codes_release(h)
-
-    for name, lvls in list(raw_2d_levels.items()):
-        ground = {item for item in lvls if item[0] == "surface"}
-        if ground and FIELD_META.get(name, {}).get("ndim") == 2:
-            raw_2d_levels[name] = ground
-            if raw_3d_levels.pop(name, None) is not None:
-                var_vertical_types.pop(name, None)
-
-    variables: dict[str, dict[str, Any]] = {}
-    spatial_shape = (nlat, nlon) if (nlat is not None and nlon is not None) else ()
-    for name, lvls in raw_2d_levels.items():
-        if len(lvls) == 1:
-            variables[name] = {
-                "dims": ("lat", "lon") if spatial_shape else (),
-                "shape": spatial_shape,
-                "dtype": "float64",
-                "attrs": {},
-            }
-        elif name not in raw_3d_levels:
-            raw_3d_levels[name] = lvls
-            var_vertical_types[name] = {kind for kind, _ in lvls}
-
-    sigma_vals: list[float] = []
-    nlev: int | None = None
-    # Prefer primary sigma-level fields over the optional diagnostics for
-    # the file's representative axis, regardless of message ordering.
-    ordered_3d = sorted(raw_3d_levels, key=lambda name: name in _DRY_DIAGNOSTIC_FIELDS)
-    for name in ordered_3d:
-        lvls = raw_3d_levels[name]
-        vtypes = var_vertical_types.get(name, set())
-        vdim = "sigma" if vtypes == {"sigma"} else "level"
-        count = len(lvls)
-        if nlev is None:
-            nlev = count
-        if vtypes == {"sigma"} and not sigma_vals:
-            sigma_vals = sorted(val for _, val in lvls)
-        variables[name] = {
-            "dims": (vdim, "lat", "lon") if spatial_shape else (vdim,),
-            "shape": (count, *spatial_shape) if spatial_shape else (count,),
-            "dtype": "float64",
-            "attrs": {},
-        }
-
-    all_vtypes: set[str] = (
-        set().union(*var_vertical_types.values()) if var_vertical_types else set()
-    )
-    vertical_coord_type: str | None
-    if not all_vtypes:
-        vertical_coord_type = None
-    elif len(all_vtypes) == 1:
-        vertical_coord_type = next(iter(all_vtypes))
-    else:
-        vertical_coord_type = "mixed"
-
-    sigma_range = [float(min(sigma_vals)), float(max(sigma_vals))] if sigma_vals else None
-    attrs: dict[str, Any] = {"format": "GRIB2"}
-    if vertical_coord_type is not None:
-        attrs["vertical_coord_type"] = vertical_coord_type
-
-    return {
-        "format": "GRIB2",
-        "attrs": attrs,
-        "nlat": nlat,
-        "nlon": nlon,
-        "nlev": nlev,
-        "ntime": None,
-        "extra_dims": {},
-        "sigma_range": sigma_range,
-        "has_sigma_half": False,
-        "vertical_coord_type": vertical_coord_type,
-        "damping_profiles": [],
-        "variables": variables,
-    }
 
 
 _LAZY_OPTIONAL_MODULES: dict[str, str] = {

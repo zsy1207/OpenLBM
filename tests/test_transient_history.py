@@ -13,7 +13,7 @@ import pytest
 import xarray as xr
 from conftest import make_gill_heating, resolve_openlbm_cli
 from openlbm import DryLBM, TimeScheme
-from openlbm.io import read_grib, read_netcdf, to_xarray, write_netcdf
+from openlbm.io import read_netcdf, to_xarray, write_netcdf
 
 
 def _make_forcing(model: DryLBM) -> np.ndarray:
@@ -881,7 +881,7 @@ def test_write_netcdf_and_to_xarray_reject_invalid_time(
 
 
 # ---------------------------------------------------------------------------
-# 4. DryLBM.read_state() and GRIB2 warnings
+# 4. DryLBM.read_state()
 # ---------------------------------------------------------------------------
 
 
@@ -943,154 +943,6 @@ def test_read_state_netcdf_single_and_multistep_and_max_bytes(tmp_path: Path) ->
         )
         for key in ("u", "v", "vor", "div", "T", "ps"):
             np.testing.assert_allclose(cont_file[key], cont_mem[key], rtol=1e-12, atol=1e-13)
-
-
-@pytest.mark.grib
-def test_grib2_transient_warnings_and_read_state(tmp_path: Path) -> None:
-    """GRIB2 export warns when dropping transient/multi-step metadata, and read_state loads GRIB2."""
-    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
-        Q = _make_forcing(model)
-        snap = model.integrate(forcing_T=Q, dt=1800.0, nsteps=4)
-        grib_snap = tmp_path / "snap.grib2"
-        with pytest.warns(UserWarning, match="transient run metadata"):
-            model.to_grib(grib_snap, snap)
-
-        loaded = model.read_state(grib_snap)
-        for key in ("u", "v", "vor", "div", "T", "ps"):
-            assert loaded[key] is not None
-            np.testing.assert_allclose(loaded[key], snap[key], rtol=1e-5, atol=1e-7)
-
-        traj = model.integrate(forcing_T=Q, dt=1800.0, nsteps=8, output_interval=4)
-        grib_traj = tmp_path / "traj.grib2"
-        with pytest.warns(UserWarning, match="multi-step trajectories"):
-            model.to_grib(grib_traj, traj)
-        grib_data = read_grib(grib_traj)
-        np.testing.assert_allclose(grib_data["fields"]["T"], traj["T"][-1], rtol=1e-5, atol=1e-7)
-
-
-def test_read_state_grib2_time_index_rank_and_2d_ps_filtering(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """GRIB2 read_state validates time_index and field rank and strips 2D ps vertical_coord_types."""
-    grib_path = tmp_path / "stub.grib2"
-    grib_path.write_bytes(b"")
-
-    with DryLBM(truncation=5, nlev=3, num_threads=1) as model:
-        t_field = np.ones((model.nlev, model.nlat, model.nlon), dtype=np.float64) * 1.5
-        ps_field = np.ones((model.nlat, model.nlon), dtype=np.float64) * 2.5
-
-        def _make_grib_payload(
-            fields: dict[str, np.ndarray],
-            var_vertical_coord_types: dict[str, str] | None = None,
-        ) -> dict[str, object]:
-            return {
-                "fields": fields,
-                "sigma": model.sigma.copy(),
-                "lat": model.lat.copy(),
-                "lon": model.lon.copy(),
-                "attrs": {"vertical_coord_type": "sigma"},
-                "var_attrs": {},
-                "var_snapshots": {},
-                "var_snapshot_conflicts": set(),
-                "var_vertical_coord_types": var_vertical_coord_types
-                if var_vertical_coord_types is not None
-                else {"T": "sigma", "ps": "isobaric"},
-                "vertical_coord_type_derived": False,
-                "var_sigma": {},
-            }
-
-        # 1. Valid single-snapshot GRIB2 read accepts time_index in (0, -1),
-        #    and strips 2D ps from var_vertical_coord_types so non-sigma ps does not fail.
-        monkeypatch.setattr(
-            "openlbm.model.read_grib",
-            lambda _path, max_bytes=None: _make_grib_payload({"T": t_field, "ps": ps_field}),
-        )
-        for valid_idx in (0, -1):
-            loaded = model.read_state(grib_path, time_index=valid_idx)
-            assert loaded["T"] is not None
-            assert loaded["ps"] is not None
-            np.testing.assert_allclose(loaded["T"], t_field)
-            np.testing.assert_allclose(loaded["ps"], ps_field)
-            for absent in ("u", "v", "vor", "div"):
-                assert loaded[absent] is None
-
-        # 2. Non-(0, -1) time_index is rejected for single-snapshot GRIB2 fields.
-        for bad_idx in (1, -2):
-            with pytest.raises(
-                ValueError,
-                match=(
-                    rf"time_index={bad_idx} cannot be applied to single-snapshot field "
-                    r"'(T|ps)' without a time dimension"
-                ),
-            ):
-                model.read_state(grib_path, time_index=bad_idx)
-
-        # 3. allow_empty=True with zero matched fields still succeeds even with time_index=1.
-        monkeypatch.setattr(
-            "openlbm.model.read_grib",
-            lambda _path, max_bytes=None: _make_grib_payload(
-                {"unrelated": t_field},
-                var_vertical_coord_types={},
-            ),
-        )
-        empty = model.read_state(grib_path, time_index=1, allow_empty=True)
-        assert all(v is None for v in empty.values())
-
-        # 4. Confirm non-sigma 3D field is still rejected (so step 1 proves 2D ps filtering).
-        monkeypatch.setattr(
-            "openlbm.model.read_grib",
-            lambda _path, max_bytes=None: _make_grib_payload(
-                {"T": t_field},
-                var_vertical_coord_types={"T": "isobaric"},
-            ),
-        )
-        with pytest.raises(ValueError, match="isobaric"):
-            model.read_state(grib_path)
-
-        # 5. Rank validation rejects 2D or 4D arrays for 3D state fields (e.g. T).
-        bad_t_2d = np.zeros((model.nlat, model.nlon), dtype=np.float64)
-        monkeypatch.setattr(
-            "openlbm.model.read_grib",
-            lambda _path, max_bytes=None: _make_grib_payload(
-                {"T": bad_t_2d},
-                var_vertical_coord_types={"T": "sigma"},
-            ),
-        )
-        with pytest.raises(
-            ValueError,
-            match=r"State field 'T' must be 3D after time selection, got shape",
-        ):
-            model.read_state(grib_path)
-
-        bad_t_4d = np.zeros((2, model.nlev, model.nlat, model.nlon), dtype=np.float64)
-        monkeypatch.setattr(
-            "openlbm.model.read_grib",
-            lambda _path, max_bytes=None: _make_grib_payload(
-                {"T": bad_t_4d},
-                var_vertical_coord_types={"T": "sigma"},
-            ),
-        )
-        with pytest.raises(
-            ValueError,
-            match=r"State field 'T' must be 3D after time selection, got shape",
-        ):
-            model.read_state(grib_path)
-
-        # 6. Rank validation rejects 3D arrays for 2D ps.
-        bad_ps_3d = np.zeros((model.nlev, model.nlat, model.nlon), dtype=np.float64)
-        monkeypatch.setattr(
-            "openlbm.model.read_grib",
-            lambda _path, max_bytes=None: _make_grib_payload(
-                {"ps": bad_ps_3d},
-                var_vertical_coord_types={"ps": "sigma"},
-            ),
-        )
-        with pytest.raises(
-            ValueError,
-            match=r"State field 'ps' must be 2D after time selection, got shape",
-        ):
-            model.read_state(grib_path)
 
 
 # ---------------------------------------------------------------------------

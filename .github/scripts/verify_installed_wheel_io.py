@@ -7,11 +7,9 @@ import hashlib
 import importlib.metadata
 import sys
 import tempfile
-import warnings
 import zipfile
 from pathlib import Path
 
-import eccodes
 import netCDF4
 import numpy as np
 import openlbm
@@ -116,7 +114,6 @@ def main():
             np.__version__,
             netCDF4.__version__,
             xarray.__version__,
-            eccodes.codes_get_api_version(),
         )
         x = np.random.default_rng(20261225).standard_normal(model.state_size)
         for block in range(3 * model.nlev + 1):
@@ -136,27 +133,16 @@ def main():
             print("Operator roundtrip relative L2", error)
 
         nc = tmp_path / "basic_state.nc"
-        grib = tmp_path / "basic_state.grib2"
         model.to_netcdf(nc)
         with DryLBM.from_netcdf(nc) as reopened:
             compare(reopened, 1e-12)
         with DryLBM.from_xarray(model.to_xarray()) as reopened:
             compare(reopened, 1e-12)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            model.to_grib(grib)
-        require(
-            any("GRIB2 output does not store" in str(w.message) for w in caught),
-            "missing GRIB2 configuration warning",
-        )
-        with DryLBM.from_grib(
-            grib,
-            truncation=model.truncation,
-            sigma_half=model.sigma_half,
-            vertical_scheme=model.vertical_scheme,
-            hdiff_momentum_mode=model.hdiff_momentum_mode,
-        ) as reopened:
-            compare(reopened, 1e-5)
+        response = tmp_path / "response.nc"
+        model.to_netcdf(response, result)
+        with netCDF4.Dataset(response) as ds:
+            for name in ("u", "v", "T", "ps", "vor", "div"):
+                np.testing.assert_array_equal(ds.variables[name][:], result[name])
         if sys.platform.startswith("linux"):
             check_linux_runtime(a.wheel, expected_library, package)
     print("Exact installed wheel full I/O smoke passed", version)

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme, read_grib, read_netcdf
+from openlbm import DryLBM, HdiffMomentumMode, VerticalScheme, read_netcdf
 from openlbm._legacy_diagnostics import _LegacyDryDiagnostics
 from openlbm.legacy_tintgr import LegacyTintgrDry
 
@@ -170,17 +170,6 @@ def test_opt_in_output_netcdf_xarray(model, tmp_path):
     fields = read_netcdf(p)["fields"]
     for name in expected:
         np.testing.assert_array_equal(fields[name], result[name])
-
-
-@pytest.mark.grib
-def test_opt_in_output_grib(model, tmp_path):
-    day = next(_stepper(model).days(total_days=1, diagnostics=True))
-    result = {n: day.to_grid_dict()[n] for n in ("W", "Z", "psi", "chi")}
-    p = tmp_path / "diag.grib2"
-    model.to_grib(p, result)
-    fields = read_grib(p)["fields"]
-    for n, v in result.items():
-        np.testing.assert_allclose(fields[n], v, rtol=1e-5, atol=max(1e-12, np.max(abs(v)) * 3e-6))
 
 
 @pytest.mark.parametrize("descending", [False, True])

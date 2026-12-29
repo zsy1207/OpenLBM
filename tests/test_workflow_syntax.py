@@ -351,7 +351,6 @@ def test_agents_and_makefile_ci_parity():
     )
 
     pytest_warning_flag = "-W error::pytest.PytestUnknownMarkWarning"
-    assert pytest_step["env"]["OPENLBM_REQUIRE_ECCODES"] == "1"
     assert pytest_warning_flag in pytest_step["run"]
     assert "-DBUILD_TESTING=ON" in cpp_linux_build_step["run"]
     assert "-DBUILD_TESTING=ON" in cpp_windows_build_step["run"]
@@ -366,7 +365,6 @@ def test_agents_and_makefile_ci_parity():
     assert "-DOPENLBM_WERROR=ON" in agents_md
     assert "cmake -E chdir build ctest -C Release --output-on-failure --no-tests=error" in agents_md
     assert "--test-dir" not in agents_md
-    assert "OPENLBM_REQUIRE_ECCODES=1" in agents_md
     assert pytest_warning_flag in agents_md
     assert "tests/test_validation_selftests.py" in agents_md
     assert "tests/test_dry_reference_gate.py" in agents_md
@@ -375,7 +373,6 @@ def test_agents_and_makefile_ci_parity():
     assert "PYTHON" in makefile
     assert re.search(r"^OPENLBM_WERROR\s*\?=\s*OFF$", makefile, re.MULTILINE)
     assert re.search(r"^OPENLBM_TEST_WERROR\s*\?=\s*ON$", makefile, re.MULTILINE)
-    assert re.search(r"^OPENLBM_REQUIRE_ECCODES\s*\?=\s*1$", makefile, re.MULTILINE)
 
     all_recipe = _makefile_recipe(makefile, "all")
     assert "-DOPENLBM_WERROR=$(OPENLBM_WERROR)" in all_recipe
@@ -392,10 +389,7 @@ def test_agents_and_makefile_ci_parity():
     assert "--test-dir" not in ctest_recipe
 
     assert "test: ctest" in makefile
-    assert (
-        "OPENLBM_REQUIRE_ECCODES=$(OPENLBM_REQUIRE_ECCODES) $(PYTHON) -m pytest -v "
-        f"{pytest_warning_flag} tests/"
-    ) in makefile
+    assert f"$(PYTHON) -m pytest -v {pytest_warning_flag} tests/" in makefile
 
 
 def test_linux_ccache_ci_contract():

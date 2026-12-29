@@ -167,7 +167,7 @@ def test_centos7_requires_proven_glibc_compatibility(tmp_path, monkeypatch, fiel
         ("core_glibc", "glibc baseline"),
         ("omp_glibc", "glibc baseline"),
         ("python", "pip requirements"),
-        ("eccodes", "pip requirements"),
+        ("netcdf4", "pip requirements"),
         ("tags", "internal manylinux2014 wheel tags"),
     ],
 )
@@ -176,11 +176,18 @@ def test_manylinux2014_pypi_proof(tmp_path, monkeypatch, fault, message):
     versions = {fault: (2, 18)} if fault in ("core_glibc", "omp_glibc") else {}
     _mock_elf(module, monkeypatch, **versions)
     raw = tmp_path / "auditwheel.whl"
-    metadata = b"Requires-Python: <3.13,>=3.10\nRequires-Dist: eccodes==2.38.3\n"
+    metadata = (
+        b"Requires-Python: <3.14,>=3.10\n"
+        b"Requires-Dist: numpy<2.3,>=1.24\n"
+        b"Requires-Dist: netCDF4<=1.7.2,>=1.6\n"
+        b"Requires-Dist: cftime<=1.6.5,>=1.6.2\n"
+        b"Requires-Dist: pandas<=2.3.2,>=2.1\n"
+        b"Requires-Dist: xarray>=2023.1\n"
+    )
     if fault == "python":
-        metadata = metadata.replace(b"<3.13,", b"")
-    if fault == "eccodes":
-        metadata = metadata.replace(b"==2.38.3", b">=2.43.0")
+        metadata = metadata.replace(b"<3.14,", b"")
+    if fault == "netcdf4":
+        metadata = metadata.replace(b"<=1.7.2,", b"")
     tags = b"Tag: py3-none-manylinux2014_x86_64\nTag: py3-none-manylinux_2_17_x86_64\n"
     if fault == "tags":
         tags = tags.replace(b"2_17", b"2_28")

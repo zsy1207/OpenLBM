@@ -59,23 +59,20 @@ def test_wheel_dependency_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
         "numpy>=1.24",
         "netCDF4>=1.6",
         "xarray>=2023.1",
-        "eccodes>=2.43.0",
     }
-    assert legacy["requires-python"] == ">=3.10,<3.13"
+    assert legacy["requires-python"] == ">=3.10,<3.14"
     assert set(legacy["dependencies"]) == {
         "numpy>=1.24,<2.3",
         "netCDF4>=1.6,<=1.7.2",
         "cftime>=1.6.2,<=1.6.5",
         "xarray>=2023.1",
         "pandas>=2.1,<=2.3.2",
-        "eccodes==2.38.3",
     }
     for profile, scipy in ((modern, "scipy>=1.10"), (legacy, "scipy>=1.10,<1.17")):
         extras = profile["optional-dependencies"]
-        assert set(extras) == {"aim", "dev", "grib", "xarray"}
+        assert set(extras) == {"aim", "dev", "xarray"}
         assert extras["aim"] == [scipy] and scipy in extras["dev"]
-        for name in ("grib", "xarray"):
-            assert len(extras[name]) == 1 and extras[name][0] in profile["dependencies"]
+        assert extras["xarray"] == ["xarray>=2023.1"]
     assert provider.dynamic_wheel(settings) == {"requires-python": True, "dependencies": True}
 
 
@@ -95,10 +92,16 @@ def test_package_exports() -> None:
         "OpenLBMConfigV2",
         "read_netcdf",
         "write_netcdf",
-        "read_grib",
-        "write_grib",
+        "to_xarray",
+        "from_xarray",
     ):
         assert hasattr(openlbm, sym), f"Missing public symbol {sym}"
+    for sym in ("read_grib", "write_grib"):
+        assert sym not in openlbm.__all__
+        assert not hasattr(openlbm, sym)
+        assert not hasattr(openlbm.io, sym)
+    for sym in ("from_grib", "to_grib"):
+        assert not hasattr(DryLBM, sym)
     assert int(VerticalScheme.SIMMONS_BURRIDGE) == 0
     assert int(VerticalScheme.LEGACY_MIDPOINT) == 1
 
@@ -186,25 +189,6 @@ def test_drylbm_basic_state_netcdf_roundtrip(tmp_io_dir) -> None:
             bs_nc = m_nc.get_basic_state()
             for key in ("u", "v", "T", "ps"):
                 np.testing.assert_allclose(bs_nc[key], bs[key], rtol=1e-10, atol=1e-10)
-
-
-@pytest.mark.grib
-def test_drylbm_basic_state_grib_roundtrip(tmp_io_dir) -> None:
-    from conftest import make_zonal_basic_state
-
-    with DryLBM(truncation=21, nlev=10) as model:
-        bs = make_zonal_basic_state(model.lat, model.lon, model.sigma)
-        model.set_basic_state(**bs)
-
-        grib_path = tmp_io_dir / "basic_state.grib2"
-        model.to_grib(grib_path)
-
-        with DryLBM.from_grib(grib_path, truncation=21) as m_grb:
-            bs_grb = m_grb.get_basic_state()
-            for key in ("u", "v", "T", "ps"):
-                span = max(float(np.ptp(bs[key])), 1.0)
-                max_err = float(np.max(np.abs(bs_grb[key] - bs[key])))
-                assert max_err / span < 1e-4
 
 
 def test_drylbm_damping_profiles_and_closed_handle_guard() -> None:
@@ -1095,54 +1079,6 @@ def test_cli_integrate_real_run(tmp_io_dir) -> None:
         assert np.all(np.isfinite(out_data["fields"][var]))
 
 
-@pytest.mark.grib
-def test_cli_integrate_grib_real_run(tmp_io_dir) -> None:
-    """Verify `openlbm integrate` runs end-to-end and writes GRIB2 output."""
-    import subprocess
-
-    from conftest import make_gill_heating, resolve_openlbm_cli
-    from openlbm.io import read_grib, write_netcdf
-
-    cli = resolve_openlbm_cli()
-
-    with DryLBM(truncation=10, nlev=5) as model:
-        Q = make_gill_heating(model.lat, model.lon, model.sigma, amplitude_k_per_day=1.0)
-        forcing_nc = tmp_io_dir / "forcing_int_grib_t10l5.nc"
-        out_grib = tmp_io_dir / "integrated_t10l5.grib2"
-        write_netcdf(forcing_nc, {"forcing_T": Q}, sigma=model.sigma, lat=model.lat, lon=model.lon)
-
-    proc = subprocess.run(
-        [
-            *cli,
-            "integrate",
-            "-T",
-            "10",
-            "-L",
-            "5",
-            "--forcing",
-            str(forcing_nc),
-            "--output",
-            str(out_grib),
-            "--dt",
-            "1800",
-            "--nsteps",
-            "4",
-            "--scheme",
-            "semi_implicit",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, f"openlbm integrate (GRIB2) failed: {proc.stderr}\n{proc.stdout}"
-    assert "Integrated T10L5 (semi_implicit" in proc.stdout
-    assert out_grib.exists() and out_grib.stat().st_size > 0
-    out_data = read_grib(out_grib)
-    for var in ("u", "v", "T", "ps"):
-        assert var in out_data["fields"]
-        assert np.all(np.isfinite(out_data["fields"][var]))
-
-
 def test_solve_steady_bad_alloc_raises_runtime_error_not_sigabrt() -> None:
     """Trigger std::bad_alloc inside openlbm_solve_steady_grid under RLIMIT_AS.
 
@@ -1494,51 +1430,6 @@ def test_cli_convert_preserves_netcdf_attrs(tmp_io_dir) -> None:
     assert out_attrs["small_int"] == np.int16(12)
     assert isinstance(out_attrs["single_float"], np.float32)
     assert out_attrs["single_float"] == np.float32(1.5)
-
-
-@pytest.mark.grib
-def test_cli_convert_warns_on_grib2_dropped_attrs(tmp_io_dir) -> None:
-    """Verify `openlbm convert` warns on stderr when GRIB2 drops custom NetCDF attrs and stays silent otherwise."""
-    import subprocess
-
-    from conftest import resolve_openlbm_cli
-    from openlbm.io import write_netcdf
-
-    cli = resolve_openlbm_cli()
-
-    with DryLBM(truncation=10, nlev=5) as model:
-        bs = model.get_basic_state()
-        in_nc = tmp_io_dir / "with_attrs.nc"
-        plain_nc = tmp_io_dir / "plain.nc"
-        write_netcdf(
-            in_nc,
-            bs,
-            sigma=model.sigma,
-            lat=model.lat,
-            lon=model.lon,
-            attrs={"experiment": "gill_2026", "author": "alice"},
-        )
-        write_netcdf(plain_nc, bs, sigma=model.sigma, lat=model.lat, lon=model.lon)
-
-    # NetCDF (with custom attrs) -> GRIB2 succeeds and warns on stderr
-    out_grib = tmp_io_dir / "out.grib2"
-    proc_grib = subprocess.run(
-        [*cli, "convert", str(in_nc), str(out_grib)], check=False, capture_output=True, text=True
-    )
-    assert proc_grib.returncode == 0, f"convert nc->grib2 failed: {proc_grib.stderr}"
-    assert "warning:" in proc_grib.stderr.lower()
-    assert "author" in proc_grib.stderr and "experiment" in proc_grib.stderr
-
-    # NetCDF (without custom attrs beyond Conventions/source) -> GRIB2 emits no warning
-    plain_grib = tmp_io_dir / "plain.grib2"
-    proc_plain = subprocess.run(
-        [*cli, "convert", str(plain_nc), str(plain_grib)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert proc_plain.returncode == 0, f"convert plain nc->grib2 failed: {proc_plain.stderr}"
-    assert proc_plain.stderr == ""
 
 
 def test_cli_error_boundary_and_debug_flag(tmp_io_dir, monkeypatch, capsys) -> None:
@@ -2485,30 +2376,6 @@ def test_cli_vertical_scheme_precond_pi_damping_and_summary(tmp_io_dir: Path) ->
         assert "openlbm: error:" in proc_bad_ctrl.stderr
 
 
-@pytest.mark.grib
-def test_cli_convert_grib_warning_mentions_cli_flags(tmp_io_dir: Path) -> None:
-    """Converting modern-physics NetCDF to GRIB2 warns with both Python kwargs and CLI flags."""
-    from conftest import resolve_openlbm_cli
-
-    cli = resolve_openlbm_cli()
-    nc_in = tmp_io_dir / "modern_bs.nc"
-    grib_out = tmp_io_dir / "modern_bs.grib2"
-    with DryLBM(truncation=3, nlev=5) as model:
-        model.to_netcdf(nc_in)
-
-    proc = subprocess.run(
-        [*cli, "convert", str(nc_in), str(grib_out)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, f"convert failed: {proc.stderr}\n{proc.stdout}"
-    assert "--vertical-scheme" in proc.stderr
-    assert "--hdiff-momentum-mode" in proc.stderr
-    assert "--hdiff-order" in proc.stderr
-    assert "--hdiff-efold-sec" in proc.stderr
-
-
 def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
     """CLI preserves raw basic-state by default and projects when --spectral-truncate is passed."""
     import subprocess
@@ -2638,10 +2505,8 @@ def test_cli_spectral_truncate_opt_in(tmp_io_dir) -> None:
 def test_cli_solve_preserves_and_overrides_basic_state_damping_preset(tmp_io_dir) -> None:
     """openlbm solve --basic-state preserves persisted damping_preset when omitted and overrides when supplied."""
     import subprocess
-    import warnings
 
     from conftest import make_gill_heating, make_zonal_basic_state, resolve_openlbm_cli
-    from openlbm.cli import _write_any
     from openlbm.io import read_netcdf, write_netcdf
 
     cli = resolve_openlbm_cli()
@@ -2724,30 +2589,6 @@ def test_cli_solve_preserves_and_overrides_basic_state_damping_preset(tmp_io_dir
     assert res_override["attrs"]["damping_preset"] == "default"
     assert float(res_override["attrs"]["hdiff_efold_sec"]) == pytest.approx(86400.0)
     assert not np.allclose(res_override["fields"]["T"], res_preserved["fields"]["T"], rtol=1e-2)
-
-    # 3. CLI _write_any warns when exporting NetCDF data with non-default damping metadata to GRIB2
-    nc_data = read_netcdf(bs_nc)
-    nc_data["attrs"]["vertical_scheme"] = "legacy_midpoint"
-    nc_data["attrs"]["hdiff_momentum_mode"] = "legacy"
-    nc_data["sigma_half"] = None
-    with pytest.warns(UserWarning, match="damping/hyper-diffusion"):
-        _write_any(tmp_io_dir / "converted_exp.grib2", nc_data)
-
-    # And _write_any stays silent for default legacy NetCDF data
-    with DryLBM(
-        truncation=3,
-        nlev=2,
-        sigma=np.array([0.8, 0.2], dtype=np.float64),
-        vertical_scheme="legacy_midpoint",
-        hdiff_momentum_mode="legacy",
-    ) as std_leg:
-        nc_leg = tmp_io_dir / "std_leg_cli.nc"
-        std_leg.to_netcdf(nc_leg)
-    leg_data = read_netcdf(nc_leg)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        _write_any(tmp_io_dir / "std_leg_cli.grib2", leg_data)
-    assert not caught, f"Unexpected warnings for default legacy _write_any GRIB2 export: {caught}"
 
 
 def test_no_shutil_which_openlbm_in_tests() -> None:
@@ -3272,7 +3113,7 @@ def test_cli_hdiff_order_and_efold_sec_solve_and_integrate(tmp_io_dir: Path) -> 
 
 
 def test_cli_integrate_no_include_initial_and_time_origin(tmp_io_dir: Path) -> None:
-    """`--no-include-initial` and `--time-origin` match DryLBM and reject GRIB2 --time-origin."""
+    """`--no-include-initial` and `--time-origin` match DryLBM."""
     import netCDF4
     from conftest import make_gill_heating, resolve_openlbm_cli
     from openlbm.io import read_netcdf, write_netcdf
@@ -3348,41 +3189,6 @@ def test_cli_integrate_no_include_initial_and_time_origin(tmp_io_dir: Path) -> N
         assert tvar.getncattr("standard_name") == "time"
         assert tvar.getncattr("axis") == "T"
 
-    # --time-origin with GRIB2 output is rejected cleanly with exit code 1
-    grib_out = tmp_io_dir / "rejected.grib2"
-    proc_grib = subprocess.run(
-        [
-            *cli,
-            "integrate",
-            "-T",
-            "3",
-            "-L",
-            "5",
-            "--forcing",
-            str(forcing_nc),
-            "--output",
-            str(grib_out),
-            "--dt",
-            "1800",
-            "--nsteps",
-            "2",
-            "--output-interval",
-            "2",
-            "--time-origin",
-            origin,
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert proc_grib.returncode == 1, (
-        f"Expected exit code 1 for GRIB2 --time-origin, got {proc_grib.returncode}: "
-        f"{proc_grib.stderr}"
-    )
-    assert "openlbm: error:" in proc_grib.stderr
-    assert "--time-origin" in proc_grib.stderr
-    assert not grib_out.exists()
-
 
 @pytest.mark.parametrize("import_stmt", ["import openlbm", "import openlbm.cli"])
 def test_import_defers_optional_io_and_reanalysis(import_stmt: str) -> None:
@@ -3399,7 +3205,6 @@ def test_import_defers_optional_io_and_reanalysis(import_stmt: str) -> None:
         "    'pandas',\n"
         "    'netCDF4',\n"
         "    'cftime',\n"
-        "    'eccodes',\n"
         ")\n"
         "loaded = [name for name in forbidden if name in sys.modules]\n"
         "print(json.dumps(loaded))\n"
@@ -3430,7 +3235,7 @@ def test_cli_help_and_version_defer_heavy_imports(argv: list[str]) -> None:
     script = (
         "import io, json, sys\n"
         "from contextlib import redirect_stdout\n"
-        "for mod in ('numpy', 'xarray', 'pandas', 'netCDF4', 'cftime', 'eccodes'):\n"
+        "for mod in ('numpy', 'xarray', 'pandas', 'netCDF4', 'cftime'):\n"
         "    sys.modules[mod] = None\n"
         "from openlbm.cli import main\n"
         "buf = io.StringIO()\n"
@@ -3460,11 +3265,11 @@ def test_cli_help_and_version_defer_heavy_imports(argv: list[str]) -> None:
 
 
 def test_cli_info_defers_optional_io_and_reanalysis() -> None:
-    """CLI info must run without loading xarray, pandas, netCDF4, cftime, eccodes, or reanalysis."""
+    """CLI info must run without loading xarray, pandas, netCDF4, cftime, or reanalysis."""
     script = (
         "import io, json, sys\n"
         "from contextlib import redirect_stdout\n"
-        "for mod in ('xarray', 'pandas', 'netCDF4', 'cftime', 'eccodes'):\n"
+        "for mod in ('xarray', 'pandas', 'netCDF4', 'cftime'):\n"
         "    sys.modules[mod] = None\n"
         "from openlbm.cli import main\n"
         "buf = io.StringIO()\n"

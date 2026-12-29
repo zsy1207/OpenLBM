@@ -415,9 +415,17 @@ def verify_manylinux2014_metadata(z: zipfile.ZipFile):
     members = [name for name in z.namelist() if name.endswith(".dist-info/METADATA")]
     require(len(members) == 1, "missing unique manylinux2014 package metadata")
     metadata = BytesParser().parsebytes(z.read(members[0]))
+    dependencies = {d for d in metadata.get_all("Requires-Dist", []) if ";" not in d}
     require(
-        metadata.get_all("Requires-Python") == ["<3.13,>=3.10"]
-        and "eccodes==2.38.3" in metadata.get_all("Requires-Dist", []),
+        metadata.get_all("Requires-Python") == ["<3.14,>=3.10"]
+        and dependencies
+        == {
+            "numpy<2.3,>=1.24",
+            "netCDF4<=1.7.2,>=1.6",
+            "cftime<=1.6.5,>=1.6.2",
+            "pandas<=2.3.2,>=2.1",
+            "xarray>=2023.1",
+        },
         "unexpected manylinux2014 pip requirements",
     )
     tags = BytesParser().parsebytes(z.read(members[0].removesuffix("METADATA") + "WHEEL"))

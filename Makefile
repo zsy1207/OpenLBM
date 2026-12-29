@@ -8,7 +8,6 @@ CMAKE_BUILD_TYPE        ?= Release
 OPENLBM_NATIVE_ARCH     ?= OFF
 OPENLBM_WERROR          ?= OFF
 OPENLBM_TEST_WERROR     ?= ON
-OPENLBM_REQUIRE_ECCODES ?= 1
 CMAKE_ARGS              ?=
 
 .PHONY: all clean rebuild ctest test lint lint-ci typecheck format format-check
@@ -37,7 +36,7 @@ ctest:
 	$(CMAKE) -E chdir $(BUILD_DIR) $(CTEST) -C $(CMAKE_BUILD_TYPE) --output-on-failure --no-tests=error
 
 test: ctest
-	OPENLBM_REQUIRE_ECCODES=$(OPENLBM_REQUIRE_ECCODES) $(PYTHON) -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
+	$(PYTHON) -m pytest -v -W error::pytest.PytestUnknownMarkWarning tests/
 
 # Lint/format commands are contributor checks run from a Git checkout.
 RUFF         ?= ruff

@@ -378,9 +378,8 @@ the default SB/AS half interfaces are
 Other automatic grids use midpoint interfaces, unless explicit half levels
 are supplied. Native default storage is surface-to-top; read back the actual
 coordinates, do not reverse only one of the arrays. The original v0.1
-C configuration preserves legacy midpoint interpretation. NetCDF/xarray
-can preserve explicit half levels and scheme when produced by the model;
-GRIB full-level coordinates alone do not encode this information.
+C configuration preserves legacy midpoint interpretation. The model preserves
+explicit half levels and the vertical scheme in NetCDF and xarray exports.
 
 ## 3. Nonlinear dry equations from which L is derived
 
