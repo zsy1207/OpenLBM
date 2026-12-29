@@ -10,7 +10,7 @@ The spectral core provides GMRES and BiCGSTAB steady solvers, semi-implicit and 
 
 ## Installation
 
-Install OpenLBM from PyPI (Python 3.10+):
+Install [OpenLBM 1.0.1 from PyPI](https://pypi.org/project/openlbm/1.0.1/) with **Python 3.10–3.12**.
 
 ```bash
 python -m pip install openlbm
@@ -21,7 +21,7 @@ openlbm info -T 7 -L 5
 
 Prebuilt wheels cover Linux x86-64 (glibc 2.17+) and 64-bit Windows (`win_amd64`). pip installs NumPy, netCDF4, xarray and ecCodes automatically. On macOS and Linux `aarch64`, `pip` builds from source using a C++20 compiler with **OpenMP** and CMake (macOS Apple Clang requires an OpenMP runtime such as Homebrew `libomp`, or Homebrew GCC).
 
-This guide describes OpenLBM **1.0.1**. Check [PyPI](https://pypi.org/project/openlbm/) or the [GitHub releases](https://github.com/zsy1207/OpenLBM/releases) for the version actually available. Features described here may not be available in older wheels. For a not-yet-published version, install the matching source checkout or a verified candidate wheel instead.
+**Python 3.13 or newer on Windows or modern Linux?** PyPI lists a Python 3.12 upper limit for all of 1.0.1, so pip may select 1.0.0. To install 1.0.1 without compiling, use the [Windows wheel](https://github.com/zsy1207/OpenLBM/releases/download/v1.0.1/openlbm-1.0.1-py3-none-win_amd64.whl) or [Linux wheel](https://github.com/zsy1207/OpenLBM/releases/download/v1.0.1/openlbm-1.0.1-py3-none-manylinux_2_28_x86_64.whl) (glibc 2.28+) with the commands below.
 
 On **CentOS 7 x86-64** and other Linux systems with glibc 2.17–2.27, use
 **CPython 3.10–3.12** in a clean virtual environment. Starting with 1.0.1, pip

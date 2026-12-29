@@ -10,6 +10,8 @@ Starting with 1.0.1, [the release workflow](../.github/workflows/release.yml) pu
 
 GitHub Releases also include clean source archives (`openlbm-<version>.tar.gz` and `openlbm-<version>-src.tar.gz`), a unified `SHA256SUMS.txt` checksum manifest, and SLSA build provenance attestations for every tarball, wheel, and `SHA256SUMS.txt`. Earlier releases created before this workflow was enabled (including `v0.1.0`) do not include these binary wheel, checksum, or provenance assets.
 
+For **1.0.1**, PyPI applies the CentOS 7 wheel's Python 3.10–3.12 range to the entire release. On Python 3.13 or newer, use the verified Windows or glibc 2.28+ wheel directly as shown below. The table lists the ranges supported by the wheels themselves.
+
 ## Linux (bash)
 
 Verify both file integrity and SLSA provenance before installing the binary wheel or building from a source archive:
@@ -44,6 +46,8 @@ openlbm info -T 7 -L 5
 Both Linux wheels use the same GNU OpenMP runtime. The GitHub Release includes the corresponding upstream AlmaLinux source RPM, checksum manifest, signature log and provenance. The workflow verifies the upstream RPM and attests its checksum manifest.
 
 PyPI Trusted Publishing is a separate tag-push-only job after successful GitHub Release creation, gated by the protected `pypi` environment. The stage-job summary identifies the four PyPI distributions (three wheels and one sdist) and their digests. A manually dispatched release workflow only builds and stages assets. Publishing never includes the Git source archive or GNU source RPM.
+
+PyPI uses the first upload to populate release metadata, including the Python range shown for every file in the package index. The workflow checks each file's `Requires-Python` before staging. After approval, the same job uploads the Windows wheel, modern Linux wheel and sdist first. It uploads the CentOS 7 wheel separately once that first upload succeeds. Both uploads use the same approved manifest and Trusted Publishing.
 
 ## Maintainer: review an exact staged release before publication
 

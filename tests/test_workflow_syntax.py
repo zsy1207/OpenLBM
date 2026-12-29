@@ -130,8 +130,8 @@ def test_all_workflows_yaml_and_release_gate():
     assert pypi["needs"] == ["verify-and-build", "stage-release", "publish-release"]
     assert pypi["environment"]["name"] == "pypi"
     assert pypi["permissions"] == {"contents": "read", "id-token": "write"}
-    assert len(pypi["steps"]) == 3
-    download, verify, publish = pypi["steps"]
+    assert len(pypi["steps"]) == 4
+    download, verify, publish, legacy = pypi["steps"]
     assert download["uses"].startswith("actions/download-artifact@")
     subset_upload = next(
         s
@@ -155,7 +155,10 @@ def test_all_workflows_yaml_and_release_gate():
         "print-hash": "true",
     }
     assert not any("checkout@" in s.get("uses", "") or "secrets." in str(s) for s in pypi["steps"])
-    assert "env" not in publish
+    assert legacy["uses"] == publish["uses"]
+    assert legacy["with"] == {**publish["with"], "packages-dir": "pypi-staged/manylinux2014/"}
+    for upload in (publish, legacy):
+        assert set(upload) == {"name", "uses", "with"}
     assert "verify-wheel-runtimes" in jobs["stage-release"]["needs"]
     matrix = jobs["verify-wheel-runtimes"]["strategy"]["matrix"]
     assert matrix["os"] == ["ubuntu-latest", "windows-latest"]

@@ -8,7 +8,9 @@ description: Run and validate zsy1207/OpenLBM, the strictly dry linear baroclini
 Use [zsy1207/OpenLBM](https://github.com/zsy1207/OpenLBM). Choose the actual task: strict linear steady/transient, native-sigma data, independent operator verification, or explicit historical dry comparison.
 
 ## Start
-- Use a verified published version or exact reviewed source/native build, not an arbitrary library or version-like Git label. Check actual registry availability and use the documentation for that exact version; do not confuse a development snapshot or version tag with a published package. For published v1.0.1, use an isolated Python 3.10+ environment on Windows x86-64 or Linux x86-64 with glibc 2.28+. On CentOS 7 and other Linux x86-64 systems with glibc 2.17–2.27 use CPython 3.10–3.12. Run `python -m pip install --only-binary=:all: openlbm==1.0.1` and `python -m pip check`. If it is not yet available, use a verified build of the matching source instead. Check `openlbm.__version__`, `openlbm.find_library()` and `m.version` inside a managed `with DryLBM(...) as m:` session. Do not claim conda publication before verifying it.
+- Use a verified published version or an exact reviewed source/native build. Check the registry and documentation for the selected version.
+- For v1.0.1 from PyPI, use isolated CPython 3.10–3.12 on Windows x86-64 or Linux x86-64 with glibc 2.17+, including CentOS 7. Run `python -m pip install --only-binary=:all: openlbm==1.0.1`. On Python 3.13+ with Windows x86-64 or Linux x86-64 (glibc 2.28+), install the matching [verified GitHub wheel](https://github.com/zsy1207/OpenLBM/blob/v1.0.1/docs/release-verification.md) directly. PyPI applies the CentOS 7 Python range to all 1.0.1 files.
+- Run `python -m pip check`. Check `openlbm.__version__`, `openlbm.core.find_library()` and `m.version` inside a managed `with DryLBM(...) as m:` session. Verify conda availability before claiming publication.
 - `openlbm info -T 7 -L 5 -j 1` checks loading. Then run a nonzero calculation. Example:
 
 ~~~python
