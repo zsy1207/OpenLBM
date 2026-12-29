@@ -78,6 +78,26 @@ def test_all_workflows_yaml_and_release_gate():
         "actions": "read",
     }
     assert "stage-release" in github_release["needs"]
+    assert "verify-staged-wheels" in github_release["needs"]
+    staged = jobs["verify-staged-wheels"]
+    assert staged["needs"] == ["verify-and-build", "stage-release"]
+    assert staged["permissions"] == {"contents": "read"}
+    assert {m["platform"] for m in staged["strategy"]["matrix"]["include"]} == {
+        "manylinux_2_17_x86_64.manylinux2014_x86_64",
+        "manylinux_2_28_x86_64",
+        "win_amd64",
+    }
+    acceptance = staged["steps"][-1]
+    assert acceptance["run"] == "python .github/scripts/verify_staged_wheel.py"
+    assert acceptance["env"]["APPROVAL_SHA256"] in staged["name"]
+    assert (
+        acceptance["env"]["APPROVAL_SHA256"]
+        == "${{ needs.stage-release.outputs.release_approval_sha256 }}"
+    )
+    assert (
+        acceptance["env"]["MANIFEST_SHA256"]
+        == "${{ needs.stage-release.outputs.pypi_manifest_sha256 }}"
+    )
     names = [step["name"] for step in github_release["steps"]]
     assert (
         names.index("Verify exact staged bytes and independent deployment approval")
@@ -119,6 +139,8 @@ def test_all_workflows_yaml_and_release_gate():
         if s.get("name") == "Upload exact PyPI subset (no publication)"
     )
     assert download["with"]["name"] == subset_upload["with"]["name"]
+    assert staged["steps"][-2]["with"] == download["with"]
+    assert staged["steps"][-3]["with"] == github_release["steps"][0]["with"]
     assert download["with"]["path"] == "pypi-staged"
     assert (
         verify["env"]["MANIFEST_SHA256"]

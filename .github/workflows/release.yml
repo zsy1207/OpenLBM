@@ -1149,6 +1149,54 @@ jobs:
           retention-days: 7
           overwrite: true
 
+  verify-staged-wheels:
+    name: Verify staged ${{ matrix.platform }} wheel (${{ needs.stage-release.outputs.release_approval_sha256 }})
+    needs: [verify-and-build, stage-release]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: manylinux_2_17_x86_64.manylinux2014_x86_64
+          - os: ubuntu-latest
+            platform: manylinux_2_28_x86_64
+          - os: windows-latest
+            platform: win_amd64
+    steps:
+      - name: Checkout tests from the staged revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Download sealed release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.verify-and-build.outputs.release_artifact_name }}
+          path: release-assets
+
+      - name: Download PyPI subset (${{ needs.stage-release.outputs.pypi_manifest_sha256 }})
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pypi-distributions-${{ needs.verify-and-build.outputs.tag }}-${{ github.sha }}
+          path: pypi-staged
+
+      - name: Check both manifests and run isolated I/O, AIM, physics and T42L20 performance tests
+        env:
+          VERSION: ${{ needs.verify-and-build.outputs.version }}
+          WHEEL_TAG: ${{ matrix.platform }}
+          APPROVAL_SHA256: ${{ needs.stage-release.outputs.release_approval_sha256 }}
+          MANIFEST_SHA256: ${{ needs.stage-release.outputs.pypi_manifest_sha256 }}
+        run: python .github/scripts/verify_staged_wheel.py
+
   publish-release:
     name: Publish GitHub Release with SLSA provenance
     needs:
@@ -1156,6 +1204,7 @@ jobs:
       - verify-source-windows
       - build-wheels
       - stage-release
+      - verify-staged-wheels
     if: >-
       github.repository == 'zsy1207/OpenLBM' &&
       github.event_name == 'push' &&

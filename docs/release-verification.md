@@ -58,8 +58,11 @@ the deployment review. The existing protected `pypi` environment is still requir
    distributions without creating a GitHub Release or publishing to PyPI.
 2. Download the same run's staged release artifact (including `RELEASE-APPROVAL.json`) and
    verify the exact candidate bytes. Run the final scientific and performance acceptance
-   against the actual staged wheels, not a different build of the same source. Wait for
-   all required wheel, source and runtime jobs to pass.
+   against those staged wheels. Each **Verify staged** job downloads both sealed artifacts,
+   verifies the file hashes and identical PyPI subset, then installs one exact wheel
+   in isolation. It runs I/O, AIM, linearity, solver, time integration, Gill response,
+   dense reference and T42L20 performance tests. Review the results and match each job's
+   digest to the stage summary. Wait for every required job to pass.
 3. In **Review deployments** for that run, the authorized reviewer chooses `github-release`
    and explicitly approves with the exact comment printed in the stage-job summary:
    `openlbm-release-sha256=<the printed digest>`. Do not approve before accepting the
