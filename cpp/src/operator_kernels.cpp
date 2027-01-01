@@ -487,12 +487,12 @@ inline void apply_rest_slice(const detail::RestPhysics& physics,
             const auto rv = _mm256_add_pd(_mm256_set1_pd(ray_vor), hd);
             const auto rd = _mm256_add_pd(_mm256_set1_pd(ray_div), hd);
             const auto beta = _mm256_loadu_pd(tile.beta + b);
-            // Clang and GCC 12 contracted the Coriolis term in the original
+            // Clang and GCC through 12 contracted the Coriolis term in the original
             // per-order loop. GCC 13+ contracted the damping term. Spell out
             // the choice so packing orders together cannot reverse it.
             const auto damped = [&](__m256d rate, __m256d x) noexcept {
                 const auto swap = _mm256_permute_pd(x, 0b0101);
-#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ == 12)
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ <= 12)
                 return _mm256_fmsub_pd(beta, swap, _mm256_mul_pd(rate, x));
 #else
                 return _mm256_fnmadd_pd(rate, x, _mm256_mul_pd(beta, swap));

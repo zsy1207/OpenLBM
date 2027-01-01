@@ -305,12 +305,12 @@ public:
         const auto tiles = static_cast<std::size_t>(nblk_);
         if (source && tile_sums_.size() < 2 * tiles) tile_sums_.resize(2 * tiles);
         double* sums = tile_sums_.data();
-        [[maybe_unused]] const int team = detail::omp_capped_team_size(num_threads_);
         const auto length = [&](const double* values) {
             const double sq = sum_vec(values, tiles);
             return (sq > 0.0 && std::isfinite(sq)) ? std::sqrt(sq) : norm2(x, n_);
         };
         const auto project = [&](bool correction) {
+            [[maybe_unused]] const int team = detail::omp_capped_team_size(num_threads_);
             double alpha = 0.0;
             for (int q = 0; q <= count; ++q) {
                 const bool copy = q == 0 && source && !correction;
@@ -2000,9 +2000,9 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
         // Store only the current tendency, the RK4 sum and the next input.
         // Consume f while forming each stage to avoid a separate axpy pass.
         const auto size = static_cast<std::ptrdiff_t>(N);
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(op.num_threads());
+        const int team = detail::omp_capped_team_size(op.num_threads());
         std::vector<double> sum(N), tmp(N);
-        auto stage = [&]<int Stage>() {
+        auto stage = [&]<int Stage>([[maybe_unused]] int nthreads) {
             op.apply(Stage == 0 ? x.data() : tmp.data(), Lx.data());
             double* next = Stage == 3 ? x.data() : tmp.data();
 #pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && size >= 16384)
@@ -2013,10 +2013,10 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
             }
         };
         for (int step = 0; step < nsteps; ++step) {
-            stage.template operator()<0>();
-            stage.template operator()<1>();
-            stage.template operator()<2>();
-            stage.template operator()<3>();
+            stage.template operator()<0>(team);
+            stage.template operator()<1>(team);
+            stage.template operator()<2>(team);
+            stage.template operator()<3>(team);
             matvecs += 4;
         }
     } else if (nsteps > 0) {
