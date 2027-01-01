@@ -1064,7 +1064,7 @@ with DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec
 
 @pytest.mark.parametrize("headroom_kib", [64, 512, 1024])
 def test_multithreaded_spectral_scratch_allocation_failure_and_retry(headroom_kib: int) -> None:
-    """OpenMP worker get_scratch() bad_alloc returns C error instead of SIGABRT and recovers on retry."""
+    """Concurrent team scratch growth returns a C error on bad_alloc and recovers on retry."""
     script = f"""
 import concurrent.futures
 import ctypes
@@ -1076,10 +1076,17 @@ from openlbm import DryLBM
 
 rng = np.random.default_rng(6302)
 
-# Create T63/L2 (1024x128) with two workers (pre-seeds 2 ThreadScratch slots), plus a small T3/L2
-# two-worker handle to pre-warm both pool threads' OpenMP worker teams before tightening RLIMIT_AS.
-with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=2) as large, \\
-     DryLBM(truncation=3, nlev=2, num_threads=2) as small:
+# Create the automatic handle with one scratch slot. Each caller will
+# request two slots, forcing growth even if the two calls run serially.
+with (
+    DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=0) as large,
+    DryLBM(truncation=3, nlev=2, num_threads=2) as small,
+):
+    assert large.num_threads == 1
+    mem_before = large.memory_bytes
+    set_threads = large._lib.omp_set_num_threads
+    set_threads.argtypes = [ctypes.c_int]
+    set_threads.restype = None
     small_spec = rng.standard_normal((small.nlev, small.nmodes))
 
     spec_in = np.ascontiguousarray(
@@ -1095,6 +1102,8 @@ with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=2) as large,
     run_barrier = threading.Barrier(2, timeout=5.0)
 
     def warmup() -> None:
+        set_threads(2)
+        assert large.num_threads == 2
         warm_barrier.wait()
         assert np.all(np.isfinite(small.spec_to_grid_3d(small_spec)))
 
@@ -1120,13 +1129,16 @@ with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=2) as large,
             resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
 
     failed = [(rc, err) for rc, err in res if rc != 0]
-    assert len(failed) > 0, f"expected std::bad_alloc under +{headroom_kib} KiB cap"
+    assert len(failed) == len(res) > 0, f"expected std::bad_alloc under +{headroom_kib} KiB cap"
     assert all("bad_alloc" in err for _, err in failed), (
         f"unexpected errors under +{headroom_kib} KiB cap: {{failed!r}}"
     )
 
-    # Retry on the active 2-worker OpenMP team after restoring RLIMIT_AS.
+    # Retry the same expansion after restoring RLIMIT_AS.
+    assert large.memory_bytes == mem_before
+    set_threads(2)
     grid_retry = large.spec_to_grid_3d(spec_in)
+    assert large.memory_bytes > mem_before
     assert np.all(np.isfinite(grid_retry))
     assert large._lib.openlbm_last_error(large._handle) == b""
 
@@ -1137,7 +1149,7 @@ with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=2) as large,
 """
     run_rlimit_as_subprocess(
         script,
-        env_overrides={"MALLOC_ARENA_MAX": "1"},
+        env_overrides={"OMP_NUM_THREADS": "1", "MALLOC_ARENA_MAX": "1"},
         failure_context=f"Multithreaded ThreadScratch retry subprocess failed for +{headroom_kib} KiB",
     )
 
