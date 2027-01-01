@@ -439,14 +439,14 @@ def test_spectral_bad_alloc_fault_recovery_and_cross_team_isolation(tmp_path) ->
 #include "openlbm/spectral.hpp"
 
 namespace {
-std::atomic<std::size_t> g_fail_size{0};
+std::atomic<std::size_t> g_min_fail_size{0};
 std::atomic<bool> g_worker_only{false};
 std::atomic<int> g_fail_countdown{0};  // >0: throw when countdown hits 1; <0: always throw
 std::atomic<int> g_injected_count{0};
 
 bool should_fail_alloc(std::size_t n) noexcept {
-    const std::size_t target = g_fail_size.load(std::memory_order_relaxed);
-    if (target == 0 || n != target) {
+    const std::size_t target = g_min_fail_size.load(std::memory_order_relaxed);
+    if (target == 0 || n < target) {
         return false;
     }
     if (g_worker_only.load(std::memory_order_relaxed)) {
@@ -479,11 +479,11 @@ void arm_fault(std::size_t bytes, bool worker_only, int countdown) noexcept {
     g_injected_count.store(0, std::memory_order_relaxed);
     g_worker_only.store(worker_only, std::memory_order_relaxed);
     g_fail_countdown.store(countdown, std::memory_order_relaxed);
-    g_fail_size.store(bytes, std::memory_order_release);
+    g_min_fail_size.store(bytes, std::memory_order_release);
 }
 
 void disarm_fault() noexcept {
-    g_fail_size.store(0, std::memory_order_release);
+    g_min_fail_size.store(0, std::memory_order_release);
     g_fail_countdown.store(0, std::memory_order_relaxed);
     g_worker_only.store(false, std::memory_order_relaxed);
 }
@@ -527,11 +527,13 @@ int main() {
         cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref
     );
 
-    const std::size_t base_vec_bytes =
+    // A worker slot now makes one large allocation for all panels and FFT
+    // buffers. A single panel is a lower bound, independent of padding.
+    const std::size_t panel_bytes =
         static_cast<std::size_t>(SpectralTransform::kVectorBatch) *
         (static_cast<std::size_t>(grid.T + 1) * static_cast<std::size_t>(grid.nlat / 2) + 8) *
         sizeof(double);
-    assert(base_vec_bytes == 11520);
+    assert(panel_bytes == 11520);
 
     const std::size_t n2d = static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
     const std::size_t n3d = static_cast<std::size_t>(grid.nlev) * n2d;
@@ -559,7 +561,7 @@ int main() {
         std::vector<double> spec_out(nm3d, 0.0);
         std::vector<double> grid_out(n3d, 0.0);
 
-        arm_fault(base_vec_bytes, /*worker_only=*/true, /*countdown=*/-1);
+        arm_fault(panel_bytes, /*worker_only=*/true, /*countdown=*/-1);
         spec.g2s_3d(grid_ref.data(), spec_out.data());
         spec.s2g_3d(spec_out.data(), grid_out.data());
 
@@ -602,8 +604,8 @@ int main() {
         const std::size_t mem_init = spec.memory_bytes();
         std::vector<double> spec_out(nm3d, 0.0);
 
-        // 2a. Fail partway through initial slot allocation (3rd 11520-byte panel vector)
-        arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/3);
+        // 2a. Fail the first slot after constructing its metadata, before committing it.
+        arm_fault(panel_bytes, /*worker_only=*/false, /*countdown=*/1);
         bool caught_base = false;
         try {
             spec.g2s_3d(grid_ref.data(), spec_out.data());
@@ -612,6 +614,7 @@ int main() {
         }
         disarm_fault();
         assert(caught_base);
+        assert(g_injected_count.load() == 1);
         assert(spec.memory_bytes() == mem_init);
 
         // Allocate 1 slot via g2s_2d
@@ -624,7 +627,7 @@ int main() {
         //     returns the checked-out 1st slot to the pool on unwind without leaking the failed 2nd slot.
         const std::size_t mem_after_one = spec.memory_bytes();
         assert(mem_after_one > mem_init);
-        arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/4);
+        arm_fault(panel_bytes, /*worker_only=*/false, /*countdown=*/1);
         bool caught_grow = false;
         try {
             SpectralTransform::TeamScratchLease lease(spec, 2);
@@ -634,12 +637,12 @@ int main() {
         }
         disarm_fault();
         assert(caught_grow);
+        assert(g_injected_count.load() == 1);
         assert(spec.memory_bytes() == mem_after_one);
 
-        // 2c. Fail partway through ensure_scratch_capacity(4) (on the 2nd staged slot,
-        //     i.e. 12th 11520-byte panel allocation): verifies transactional rollback leaves
-        //     memory_bytes() completely unchanged and subsequent retry succeeds.
-        arm_fault(base_vec_bytes, /*worker_only=*/false, /*countdown=*/12);
+        // 2c. Fail the second staged slot in ensure_scratch_capacity(4).
+        //     Roll back the first staged slot and retry successfully.
+        arm_fault(panel_bytes, /*worker_only=*/false, /*countdown=*/2);
         bool caught_ensure = false;
         try {
             spec.ensure_scratch_capacity(4);
@@ -648,6 +651,7 @@ int main() {
         }
         disarm_fault();
         assert(caught_ensure);
+        assert(g_injected_count.load() == 1);
         assert(spec.memory_bytes() == mem_after_one);
 
         spec.ensure_scratch_capacity(4);
@@ -765,6 +769,7 @@ int main() {
             REPO_ROOT / "cpp" / "src" / "spectral_kernels.cpp",
             REPO_ROOT / "cpp" / "src" / "operator.cpp",
             REPO_ROOT / "cpp" / "src" / "operator_kernels.cpp",
+            REPO_ROOT / "cpp" / "src" / "ordered_kernels.cpp",
             REPO_ROOT / "cpp" / "src" / "zonal_preconditioner.cpp",
             REPO_ROOT / "cpp" / "src" / "zonal_preconditioner_kernels.cpp",
         ),
@@ -1524,6 +1529,16 @@ def test_fft_band_pruning_regimes(truncation: int, nlat: int, nlon: int) -> None
     ("truncation", "nlat", "nlon"),
     [
         # Mixed-radix 5-smooth lengths (radix-2/3/4/5, including odd 5-smooth and standard grids)
+        # The last one, two or three longitudes of a four-latitude transpose.
+        (1, 8, 5),
+        (1, 10, 6),
+        (4, 14, 15),
+        (3, 6, 9),  # repeated radix-3 and a two-latitude batch plus a single lane
+        (4, 8, 10),  # final radix-2 with an odd number of butterflies
+        (9, 14, 25),  # repeated radix-5 and all three batch widths
+        (12, 18, 50),  # nonoverlapping retained bands
+        (17, 40, 48),  # two eight-latitude synthesis tiles and a four-latitude tail
+        (19, 24, 40),  # both outputs used at every nonzero final butterfly
         (5, 8, 15),
         (5, 8, 18),
         (7, 12, 24),

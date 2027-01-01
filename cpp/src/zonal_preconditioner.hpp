@@ -2,6 +2,7 @@
 #define OPENLBM_ZONAL_PRECONDITIONER_HPP
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -95,6 +96,15 @@ public:
 
     std::size_t memory_bytes() const noexcept;
 
+    // Factor and scale offsets for one order, plus the actual packing
+    // decision. This occupies the same space as two offsets on 64-bit hosts.
+    struct SchurLayout {
+        std::size_t matrix = 0;
+        // The sum of all (K+1)*(T-m+1) dimensions fits the validated state size.
+        std::uint32_t scale = 0;
+        bool paired = false;
+    };
+
     // One group of up to two consecutive same-parity modes of the tail (dim = modes * (K + 1)),
     // ordered from the smallest n. prev is the group (or, for the first one, the dense block)
     // with smaller n, next the group with larger n.
@@ -123,6 +133,7 @@ private:
     void build_zonal_profiles(const SpectralTransform& spec, BuildInput& in) const;
     template <typename Visit>
     static void for_each_tail_block(int T, int B, int n_schur, Visit&& visit);
+    void init_schur_layout();
     static void layout_cutoff_mat_into(int T, int B, int n_schur, std::size_t schur_floats,
                                        std::vector<int>& tail_offset, std::vector<TailBlock>& tail,
                                        UninitFloatBuffer& cutoff_mat);
@@ -148,8 +159,7 @@ private:
     // packed contiguously into a single cutoff-dependent buffer (Schur LU at [0, schur_total),
     // tail blocks at [schur_total, total)) so budget transitions allocate and release all cutoff
     // matrices in one block without fragmenting the heap.
-    std::vector<std::size_t> schur_offset_; // per m, floats
-    std::vector<std::size_t> scale_offset_; // per m, elements
+    std::vector<SchurLayout> schur_;
     std::vector<float> schur_row_, schur_col_;
     std::vector<int> schur_perm_;
 

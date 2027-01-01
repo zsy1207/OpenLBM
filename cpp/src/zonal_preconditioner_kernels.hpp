@@ -34,8 +34,7 @@ struct ZonalBuildKernelContext {
     const double* cor_beta;
 
     const std::size_t* level_offset;
-    const std::size_t* schur_offset;
-    const std::size_t* scale_offset;
+    ZonalPreconditioner::SchurLayout* schur;
     const int* tail_offset;
     const ZonalPreconditioner::TailBlock* tail;
 
@@ -93,8 +92,7 @@ struct ZonalApplyKernelContext {
     const float* vor_inv;
     const float* temp_inv;
     const float* vor_to_temp;
-    const std::size_t* schur_offset;
-    const std::size_t* scale_offset;
+    const ZonalPreconditioner::SchurLayout* schur;
     const float* schur_lu;
     const float* schur_row;
     const float* schur_col;

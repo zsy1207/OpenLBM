@@ -175,6 +175,33 @@ Set `OPENLBM_LIB=/path/to/libopenlbm.so` (or `openlbm.dll` on Windows) at runtim
 
 On x86-64 hosts with AVX2+FMA support, portable builds automatically dispatch to AVX2+FMA kernels—including the AVX2+FMA forward Legendre analysis panels—when `OPENLBM_SIMD` is unset or `auto`. To override runtime dispatch in a fresh process, set `OPENLBM_SIMD` to `avx2-fma-legacy` (pre-promotion non-panel AVX2 path), `avx2-fma-panels`, `avx2-fma-packed`, or `sse2` (`baseline`/`off`/`0`). See [Migrating to v1.0](migration-v0.2.md#runtime-simd-dispatch--historical-checkpoints) for checkpoint and historical comparison provenance details.
 
+### Comparing numerical kernels
+
+Save the reference shared library before rebuilding in Release mode. From the
+repository root, compare two builds made with the same toolchain and flags.
+For example, on Linux run
+
+```bash
+OPENLBM_SIMD=auto OPENBLAS_NUM_THREADS=1 python benchmarks/compare_kernels.py \
+  /tmp/openlbm-reference.so build/libopenlbm.so --threads 1 --samples \
+  --truncations 21 42 --modes rest zonal_jet 3d --tasks apply integrate rk4
+```
+
+The script warms both libraries, alternates their order, and records wall time
+including the Python call. It checks the last FP64 state in every batch against
+the first reference result byte for byte. Each JSON line reports the ratio of
+median times (`speedup`) and the median of the paired ratios (`paired_speedup`).
+Values above one indicate a faster candidate. Use the same CPU affinity,
+thread count and SIMD selection for both builds. Changing these can alter
+floating-point reduction order.
+
+Use `--tasks steady-cold steady` to time the first solve on a fresh model and
+solves that reuse preconditioner tables. Both exclude model setup and check
+convergence, solver diagnostics and a separately recomputed unscaled residual
+outside the timer. The 3D case uses the benchmark's pressure damping of
+`1e-6` s⁻¹. Keep this comparison separate from the production benchmark and
+the tests against analytical and numerical references.
+
 ## Solver memory
 
 For a non-resting basic state the steady-state preconditioner stores dense single-precision tables whose size grows with `(L + 1)^2 T^3`: about 0.1 GiB at `T42L20`, 0.3 GiB at `T63L20` and 0.8 GiB at `T85L20`. `DryLBM(..., precond_max_bytes=...)` limits them (default 1 GiB). These estimates are for initialized preconditioner tables. Ordinary resting and non-resting models build their steady tables lazily on first use of the preconditioner; rebinding clears those cached tables, and a warm transactional budget change may temporarily retain old and new tables. Up to `T85L20` the dense tables fit by default. When they do not fit, only the lower total wavenumbers are treated exactly, which saves memory but can require many more GMRES iterations or prevent convergence within the iteration limit. Always check the reported convergence and residual. Lower the limit if memory is short, or raise it above `T85L20` if you have more. For a zonal jet of 25 m/s (the default of `make_zonal_basic_state` in `benchmarks/synthetic_atmosphere.py`) with the default `residual_norm`, `tol=1e-9` and `restart=60`:

@@ -69,7 +69,8 @@ inline std::size_t gmres_aug_bytes(std::size_t n, std::size_t k_aug) noexcept {
 // - LGMRES augmentation: k_aug retained (Z_aug, W_aug) double vector pairs
 // - Blocked FP64 scratch (when flexible && n >= kArnoldiBlockMinN):
 //   (2 * kArnoldiBlockSize - 1) cache-line-aligned double vectors
-//   (w_blk_buf[1..s-1] + q_blk_buf[0..s-1])
+//   (w_blk_buf[1..s-1] + q_blk_buf[0..s-1], conservatively counting the
+//   q[0] borrowed from the FP64 basis to preserve the existing restart budget)
 // - Upper-Hessenberg H: sum_{j=0}^{m-1} (j + 2) = m * (m + 3) / 2 doubles
 // - BasisOrthogonalizer::gram_: sum_{j=0}^{m-1} j = m * (m - 1) / 2 doubles
 // - BasisOrthogonalizer::partial_:
@@ -77,7 +78,9 @@ inline std::size_t gmres_aug_bytes(std::size_t n, std::size_t k_aug) noexcept {
 //   - blocked (flexible && n >= kArnoldiBlockMinN):
 //     max(256, 2 * kArnoldiBlockSize * m) * nblk doubles +
 //     corr_/block_C (2 * kArnoldiBlockSize * m doubles) +
-//     tile_sq0_/tile_sq_/tile_dot_ ((2 * kArnoldiBlockSize + 1) * nblk doubles)
+//     (2 * kArnoldiBlockSize + 1) * nblk doubles for tile reductions.
+//     Input norms, output norms and local products now reuse tile_sums_. Both
+//     GMRES budgets retain the original upper bound for restart reproducibility.
 inline std::size_t gmres_krylov_bytes(std::size_t n, std::size_t m, bool flexible,
                                       std::size_t k_aug = 0) noexcept {
     const std::size_t aug_bytes = gmres_aug_bytes(n, k_aug);
@@ -136,10 +139,9 @@ inline std::size_t gmres_krylov_bytes(std::size_t n, std::size_t m, bool flexibl
 //   - Blocked FP64 scratch: (2 * kArnoldiBlockSize - 1) cache-line-aligned double vectors
 //     (w_blk_buf[1..s-1] + q_blk_buf[0..s-1])
 //   - Upper-Hessenberg H: m * (m + 3) / 2 doubles
-//   - FloatBasisOrthogonalizer::partial_: max(256, 2 * kArnoldiBlockSize * m) * nblk doubles
-//   - FloatBasisOrthogonalizer::corr_ + block_C: 2 * kArnoldiBlockSize * m doubles
-//   - FloatBasisOrthogonalizer::tile_sq0_, tile_sq1_, tile_dot_:
-//     (2 * kArnoldiBlockSize + 1) * nblk doubles
+//   - BasisOrthogonalizer::partial_: max(256, 2 * kArnoldiBlockSize * m) * nblk doubles
+//   - BasisOrthogonalizer::corr_ + block_C: 2 * kArnoldiBlockSize * m doubles
+//   - Upper bound for tile reductions: (2 * kArnoldiBlockSize + 1) * nblk doubles
 inline std::size_t gmres_lowmem_krylov_bytes(std::size_t n, std::size_t m, bool flexible,
                                              std::size_t k_aug = 0) noexcept {
     if (!flexible) {
@@ -292,13 +294,14 @@ inline bool gcrodr_use_packed_recycle_panels(std::size_t m, std::size_t k_max) n
 // state size n, subspace dimension m, maximum recycled depth k_max (including the +1
 // complex-conjugate V_tilde column), and OpenMP worker count nthreads:
 // - Fixed length-n vectors: 4 KrylovWorkspace double vectors (b, z, dx, u_tmp) +
-//   2 aligned buffers (r_buf, w_buf) + 2 EquationScale double vectors (w, inv_w) +
-//   workspace metadata overhead
+//   2 aligned buffers (r_buf, w_buf) + a conservative 2 full vectors for the compact EquationScale
+//   weights + workspace metadata overhead
 // - V basis: (m + 1) cache-line-aligned double columns (holds [C_k, V_{0..m-k}])
 // - Z basis (when flexible): m cache-line-aligned float columns stored in FloatSlabBasis
 // - V_tilde basis (when flexible and k_max > 0): k_max cache-line-aligned float columns
 // - BasisOrthogonalizer: gram_ ((m + 1) * m / 2 doubles + row headers),
-//   partial_ (2 * max(64, 2 * (m + 1)) * nblk doubles), tile_sq0_/tile_sq_ (2 * nblk), coef_ (m+1)
+//   partial_ (2 * max(64, 2 * (m + 1)) * nblk doubles), coef_ (m+1),
+//   tile_sums_ (conservatively budgeted at 2 * nblk doubles)
 // - Recycling projection & cross-product scratch (when k_max > 0):
 //   proj_partial (k_max * nblk) +
 //   cross_partial (max(1, nthreads) * align_up((m + 1) * k_max, kAlignDoubles)) +
@@ -321,7 +324,8 @@ inline std::size_t gcrodr_krylov_bytes(std::size_t n, std::size_t m, bool flexib
     const std::size_t mp1 = saturating_add(m, 1);
     const std::size_t meta_cols = saturating_add(mp1, saturating_add(m, k_eff));
     const std::size_t ws_meta_bytes = saturating_add(1024, saturating_mul(meta_cols, 64));
-    // 4 KrylovWorkspace vectors + 2 EquationScale vectors + 2 aligned buffers (r_buf, w_buf) +
+    // 4 KrylovWorkspace vectors + 2 full-vector allowances for EquationScale +
+    // 2 aligned buffers (r_buf, w_buf) +
     // struct/vector metadata
     const std::size_t fixed_ws_bytes =
         saturating_add(saturating_add(saturating_mul(6, vec_bytes), saturating_mul(2, v_col_bytes)),

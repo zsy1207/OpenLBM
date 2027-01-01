@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -12,6 +13,7 @@
 #include <omp.h>
 #endif
 
+#include "openlbm/c_api.hpp"
 #include "openlbm/grid.hpp"
 #include "openlbm/operator.hpp"
 #include "openlbm/spectral.hpp"
@@ -327,6 +329,40 @@ void test_scalar_multi_field_matches_single_field(int T, int nlev, int nfields,
                                                       extra_stride);
 }
 
+void test_sectoral_harmonic(int T, int nlon) {
+    // The largest retained order exercises the overlap of the two Fourier
+    // bands, including the central butterfly and odd-length mixed radices.
+    using namespace openlbm;
+    const int nlat = 2 * ((T + 2) / 2) + 6;
+    const Config cfg = Config::make_default(T, 1);
+    const Grid grid = Grid::create(T, nlat, nlon, 1, cfg.sigma.data(), cfg.radius, cfg.omega,
+                                   cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+    SpectralTransform spec(grid);
+    const auto nm = static_cast<std::size_t>(grid.nmodes);
+    const auto ng = static_cast<std::size_t>(nlat * nlon);
+    std::vector<double> coeff(nm), field(ng), synthesis(ng), analysis(nm);
+    const auto m = static_cast<std::size_t>(grid.real_idx(T, T));
+    coeff[m] = 0.75;
+    coeff[m + 1] = -0.5;
+    // Closed form for P_T^T without the Condon–Shortley phase. These
+    // small cases keep both factorials representable in double precision.
+    const double norm = std::sqrt(std::tgamma(2 * T + 2.0)) / std::ldexp(std::tgamma(T + 1.0), T);
+    for (int j = 0; j < nlat; ++j) {
+        const double p = norm * std::pow(grid.coslat[static_cast<std::size_t>(j)], T);
+        for (int i = 0; i < nlon; ++i) {
+            const double phase = 2.0 * std::numbers::pi * ((i * T) % nlon) / nlon;
+            field[static_cast<std::size_t>(j * nlon + i)] =
+                p * (1.5 * std::cos(phase) + std::sin(phase));
+        }
+    }
+    spec.s2g_2d(coeff.data(), synthesis.data());
+    spec.g2s_2d(field.data(), analysis.data());
+    check_rel_close(compute_strided_diff(synthesis, field, 1, ng, ng), 1e-13, "sectoral_synthesis",
+                    T, 1, 1, 0, ng, ng, __LINE__);
+    check_rel_close(compute_strided_diff(analysis, coeff, 1, nm, nm), 1e-13, "sectoral_analysis", T,
+                    1, 1, 0, nm, nm, __LINE__);
+}
+
 void test_scalar_multi_field_analytical_harmonics(int T, int nlev, int nfields,
                                                   std::size_t extra_stride) {
     // Independent accuracy gate: compare s2g_batch_multi and g2s_batch_multi directly against
@@ -485,6 +521,14 @@ void test_vector_batches_match_2d_grid(int T, int nlat, int nlon, int nlev,
     spec.curl_div_batch(u_batch.data(), v_batch.data(), nullptr, div_only.data(), nlev,
                         passed_stride);
 
+    // The paired panel reductions use the same operation order whether
+    // one or both outputs are requested, including on partial vectors.
+    if (openlbm_avx2_analysis_panels_enabled()) {
+        const auto bytes = curl_both.size() * sizeof(double);
+        CHECK(std::memcmp(curl_both.data(), curl_only.data(), bytes) == 0);
+        CHECK(std::memcmp(div_both.data(), div_only.data(), bytes) == 0);
+    }
+
     for (int k = 0; k < nlev; ++k) {
         spec.curl_div_2d(u_batch.data() + static_cast<std::size_t>(k) * gstride,
                          v_batch.data() + static_cast<std::size_t>(k) * gstride,
@@ -617,6 +661,11 @@ int main() {
         }
     }
 
+    for (int nlon : {4, 8, 10, 15, 18, 24, 25, 30, 32, 40, 50, 54, 64, 96, 128})
+        test_sectoral_harmonic(nlon / 2 - 1, nlon);
+    for (int T : {3, 7, 8, 9, 11, 12})
+        test_sectoral_harmonic(T, 32);
+
     // Independent analytical spherical-harmonic synthesis/analysis gate (no 2D reference)
     test_scalar_multi_field_analytical_harmonics(21, 5, 3, 16);
     test_scalar_multi_field_analytical_harmonics(31, 5, 3, 16);
@@ -649,6 +698,21 @@ int main() {
         test_vector_batches_match_2d(42, nlev, 16);
         test_vector_batches_match_2d(63, nlev, 16);
     }
+    // Two full eight-latitude tiles and a final group of four. A
+    // multi-field tile can cross a field boundary in the middle of a pair.
+    for (int nlev : {2, 3, 4, 5}) {
+        test_scalar_multi_field_matches_single_field_grid(17, 40, 48, nlev, 2, 8);
+        test_vector_batches_match_2d_grid(17, 40, 48, nlev, 8);
+    }
+    for (int nlev : {2, 3, 4, 5}) {
+        // Three full latitude groups per hemisphere and each scalar remainder.
+        for (int nlat : {24, 26, 28, 30})
+            test_vector_batches_match_2d_grid(15, nlat, 48, nlev, 8);
+    }
+    // Four-level analysis at and beyond the limits for sharing two
+    // transposes, packing one at a time and taking the direct fallback.
+    for (int nlat : {24, 26, 48, 50})
+        test_vector_batches_match_2d_grid(11, nlat, 24, 4, 8);
     test_vector_batches_match_2d_grid(5, 8, 15, 3, 0);
     test_vector_batches_match_2d_grid(10, 16, 30, 4, 8);
     test_vector_batches_match_2d_grid(106, 160, 320, 2, 0);

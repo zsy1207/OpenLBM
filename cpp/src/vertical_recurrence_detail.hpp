@@ -1,6 +1,8 @@
 #ifndef OPENLBM_VERTICAL_RECURRENCE_DETAIL_HPP
 #define OPENLBM_VERTICAL_RECURRENCE_DETAIL_HPP
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 
 #include "openlbm/grid.hpp"
@@ -58,6 +60,29 @@ add_hydrostatic_tile(const Grid& grid, int B, double scale, const double* OPENLB
     }
 }
 
+// Clang's AVX2 back-substitution contracts the leading product on full
+// vectors. Its scalar remainder rounds both mass-flux products separately.
+// Keep that distinction when moving a column into a padded or transposed tile.
+#if defined(__clang__) && defined(__FMA__) && defined(__AVX2__) && !defined(_MSC_VER)
+constexpr bool kClangFma = true;
+#else
+constexpr bool kClangFma = false;
+#endif
+
+inline double vertical_sum(double a, double x, double c, double y,
+                           bool scalar_tail = false) noexcept {
+    if constexpr (kClangFma) {
+        if (scalar_tail) {
+            // Force both products to round before the addition even under
+            // -ffp-contract=fast. Only the final 1-3 coefficients use this.
+            volatile double ax = a * x, cy = c * y;
+            return ax + cy;
+        }
+        return std::fma(a, x, c * y);
+    }
+    return a * x + c * y;
+}
+
 // Apply the top-to-bottom O(K) C_gw prefix recurrence over a tile of B modes.
 // Uses the same running mass-flux sum for W and both normalized interface velocities,
 // hoisting the vertical-scheme check outside the inner mode loop.
@@ -65,15 +90,18 @@ struct NoOpLevelCallback {
     void operator()(int) const noexcept {}
 };
 
-template <int Width, typename ModeCallback, typename LevelCallback = NoOpLevelCallback>
+template <int Width, bool Tail = false, typename ModeCallback,
+          typename LevelCallback = NoOpLevelCallback>
 inline void apply_cgw_tile(const Grid& grid, int B, const double* OPENLBM_RESTRICT T0,
                            const double* OPENLBM_RESTRICT div_tile, std::size_t div_stride,
                            const double* OPENLBM_RESTRICT column_div, ModeCallback&& on_mode,
-                           LevelCallback&& on_level_done = {}) noexcept {
+                           LevelCallback&& on_level_done = {}, int vector_end = Width) noexcept {
     const int K = grid.nlev;
     const bool as = grid.uses_as();
-    double above[Width] = {};
-    double previous_flux[Width] = {};
+    alignas(64) double above[Width];
+    std::fill_n(above, B, 0.0);
+    alignas(64) double previous_flux[Width];
+    std::fill_n(previous_flux, B, 0.0);
     for (int p = 0; p < K; ++p) {
         const int k = grid.top_to_bot[p];
         const std::size_t ku = static_cast<std::size_t>(k);
@@ -90,15 +118,16 @@ inline void apply_cgw_tile(const Grid& grid, int B, const double* OPENLBM_RESTRI
                       : 0.0;
             for (int b = 0; b < B; ++b) {
                 const double div = div_k[b];
-                const double wd = layer.omega_weight * above[b] + grid.alpha_tb[p] * div;
-                above[b] = layer.advance(above[b], div);
+                const double wd = vertical_sum(layer.omega_weight, above[b], grid.alpha_tb[p], div);
+                above[b] = vertical_sum(layer.carry, above[b], layer.local, div);
                 // AS upper/lower jumps differ at a shared face;
                 // retain its normalized velocity, not a T jump
                 // that would silently impose a centered average.
                 const double face_velocity = p + 1 < K ? column_div[b] - above[b] : 0.0;
                 const double adiabatic = kT * wd;
-                const double vertical_flux = layer.lower_scale * face_velocity * as_down +
-                                             layer.upper_scale * previous_flux[b] * as_up;
+                const double vertical_flux = vertical_sum(
+                    layer.lower_scale * face_velocity, as_down,
+                    layer.upper_scale * previous_flux[b], as_up, Tail && b >= vector_end);
                 previous_flux[b] = face_velocity;
                 on_mode(k, b, adiabatic, vertical_flux);
             }
@@ -106,12 +135,14 @@ inline void apply_cgw_tile(const Grid& grid, int B, const double* OPENLBM_RESTRI
             const double dT = p + 1 < K ? T0[grid.top_to_bot[p + 1]] - T0[k] : 0.0;
             for (int b = 0; b < B; ++b) {
                 const double div = div_k[b];
-                const double wd = layer.omega_weight * above[b] + grid.alpha_tb[p] * div;
-                above[b] = layer.advance(above[b], div);
+                const double wd = vertical_sum(layer.omega_weight, above[b], grid.alpha_tb[p], div);
+                above[b] =
+                    vertical_sum(layer.carry, above[b], layer.local, div, Tail && b >= vector_end);
                 const double flux = dT * (column_div[b] - above[b]);
                 const double adiabatic = kT * wd;
                 const double vertical_flux =
-                    0.5 * (layer.lower_scale * flux + layer.upper_scale * previous_flux[b]);
+                    0.5 * (vertical_sum(layer.lower_scale, flux, layer.upper_scale,
+                                        previous_flux[b], Tail && b >= vector_end));
                 previous_flux[b] = flux;
                 on_mode(k, b, adiabatic, vertical_flux);
             }

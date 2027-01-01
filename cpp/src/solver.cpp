@@ -8,6 +8,7 @@
 #include "slab_basis.hpp"
 #include "solve_info_detail.hpp"
 #include "solver_kernels.hpp"
+#include "time_step.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -143,17 +145,17 @@ inline void update_basis_tile_s(const SlabBasis& V, const double* OPENLBM_RESTRI
 
 // Tile dot products: out[p * count + q] = V[q][b..b+len)^T W[p][b..b+len) in FP64,
 // reading each float32 tile of V once across all s vectors.
-inline void dot_float_basis_tile_s(const FloatSlabBasis& V, int count, double* const* W, int s,
-                                   std::size_t b, std::size_t len,
-                                   double* OPENLBM_RESTRICT out) noexcept {
+inline void dot_basis_tile_s(const FloatSlabBasis& V, int count, double* const* W, int s,
+                             std::size_t b, std::size_t len,
+                             double* OPENLBM_RESTRICT out) noexcept {
     detail::dispatch_dot_float_basis_tile_s(V, count, W, s, b, len, out);
 }
 
 // Tile update: W[p][b..b+len) -= sum_{q < count} C[p * count + q] * V[q][b..b+len) in FP64,
 // reading each float32 tile of V once across all s vectors.
-inline void update_float_basis_tile_s(const FloatSlabBasis& V, const double* OPENLBM_RESTRICT C,
-                                      int count, double* const* W, int s, std::size_t b,
-                                      std::size_t len) noexcept {
+inline void update_basis_tile_s(const FloatSlabBasis& V, const double* OPENLBM_RESTRICT C,
+                                int count, double* const* W, int s, std::size_t b,
+                                std::size_t len) noexcept {
     detail::dispatch_update_float_basis_tile_s(V, C, count, W, s, b, len);
 }
 
@@ -161,19 +163,17 @@ inline double norm2_sq_tile(const double* OPENLBM_RESTRICT a, std::size_t n) noe
     return detail::dispatch_norm2_sq_tile(a, n);
 }
 
-// Modified Gram-Schmidt in inverse compact WY form (Swirydowicz et al. 2021,
-// doi:10.1002/nla.2343): the sequential MGS coefficients are h = (I + L)^{-1} V^T w with
-// L the strictly lower triangle of V^T V. Row j of L is computed in the same sweep as V^T w,
-// so one step reads the basis twice (one fused dot-product sweep and one update sweep), and
-// GMRES keeps the backward stability of MGS (Paige, Rozloznik & Strakos 2006).
-// All reductions add fixed row tiles in a fixed order: results do not depend on the number
-// of threads.
+// The single-vector path uses modified Gram-Schmidt in inverse compact WY form (Swirydowicz et al.
+// 2021, doi:10.1002/nla.2343): the sequential MGS coefficients are h = (I + L)^{-1} V^T w with L
+// the strictly lower triangle of V^T V. Row j of L is computed in the same sweep as V^T w, so one
+// step reads the basis twice (one fused dot-product sweep and one update sweep), and GMRES keeps
+// the backward stability of MGS (Paige, Rozloznik & Strakos 2006). All reductions add fixed row
+// tiles in a fixed order: results do not depend on the number of threads.
 class BasisOrthogonalizer {
 public:
     explicit BasisOrthogonalizer(std::size_t n, int num_threads = 0)
         : n_(n), nblk_(static_cast<std::ptrdiff_t>((n + kBasisTileSize - 1) / kBasisTileSize)),
-          num_threads_(num_threads), tile_sq0_(static_cast<std::size_t>(nblk_)),
-          tile_sq_(static_cast<std::size_t>(nblk_)) {}
+          num_threads_(num_threads), tile_sums_(static_cast<std::size_t>(nblk_)) {}
 
     // Preallocate exact-capacity orthogonalization buffers for up to max_cols columns
     // so GCRO-DR never triggers geometric std::vector growth or temporary old/new buffers
@@ -233,13 +233,16 @@ public:
         return norm1;
     }
 
-    // Blocked s-step orthogonalization of W[0..s-1] against V[0..count-1] in FP64,
+    // Both FP64 and low-memory FP32 storage use FP64 accumulation here.
+    // Blocked s-step orthogonalization of W[0..s-1] against V[0..count-1],
     // writing C_out[p * count + q] = projection of W[p] onto V[q]. Reads each 512-row tile
     // of V once per sweep across all s vectors and sums tiles in fixed ascending order for
     // OpenMP thread-count determinism. Returns true if severe cancellation (norm1 < 1e-3 * norm0)
     // occurred in any column so the caller can drop back to s = 1 for the rest of the cycle.
-    bool orthogonalize_block(const SlabBasis& V, int count, double* const* W, int s,
-                             std::vector<double>& C_out) {
+    // Retain the final norms of W for the intra-block MGS passes.
+    template <typename Basis>
+    bool orthogonalize_block(const Basis& V, int count, double* const* W, int s,
+                             std::vector<double>& C_out, double* norms) {
         const std::size_t ncols = static_cast<std::size_t>(count);
         const std::size_t su = static_cast<std::size_t>(s);
         C_out.assign(su * ncols, 0.0);
@@ -247,30 +250,33 @@ public:
 
         ensure_block_capacity(su * ncols);
         double norm0[kArnoldiBlockSize]{};
-        double norm1[kArnoldiBlockSize]{};
+        constexpr double reorth_ratio =
+            std::is_same_v<Basis, FloatSlabBasis> ? kReorthRatio : kFp64ReorthRatio;
         dots_block(V, count, W, s, C_out.data(), norm0);
-        update_block(V, count, W, s, C_out.data(), norm1);
+        update_block(V, count, W, s, C_out.data(), norms);
 
         int reorth_idx[kArnoldiBlockSize]{};
         double* W_sub[kArnoldiBlockSize]{};
         int ns = 0;
         bool severe_cancel = false;
         for (int p = 0; p < s; ++p) {
-            if (norm0[p] > 0.0 && norm1[p] < kFp64ReorthRatio * norm0[p]) {
+            if (norm0[p] > 0.0 && norms[p] < reorth_ratio * norm0[p]) {
                 reorth_idx[ns] = p;
                 W_sub[ns] = W[p];
                 ++ns;
-                if (norm1[p] < 1e-3 * norm0[p]) {
+                if (norms[p] < 1e-3 * norm0[p]) {
                     severe_cancel = true;
                 }
             }
         }
         if (ns > 0) {
             corr_.assign(static_cast<std::size_t>(ns) * ncols, 0.0);
-            double unused[kArnoldiBlockSize]{};
-            dots_block(V, count, W_sub, ns, corr_.data(), unused);
-            update_block(V, count, W_sub, ns, corr_.data(), unused);
+            // Only the reorthogonalized columns change their norms.
+            double corrected[kArnoldiBlockSize]{};
+            dots_block(V, count, W_sub, ns, corr_.data(), nullptr);
+            update_block(V, count, W_sub, ns, corr_.data(), corrected);
             for (int r = 0; r < ns; ++r) {
+                norms[reorth_idx[r]] = corrected[r];
                 double* dst = C_out.data() + static_cast<std::size_t>(reorth_idx[r]) * ncols;
                 const double* src = corr_.data() + static_cast<std::size_t>(r) * ncols;
                 for (std::size_t q = 0; q < ncols; ++q) {
@@ -281,46 +287,85 @@ public:
         return severe_cancel;
     }
 
-    double dot_det(const double* a, const double* b) {
-        const std::size_t nblk_u = static_cast<std::size_t>(nblk_);
-        if (tile_dot_.size() < nblk_u) tile_dot_.resize(nblk_u);
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
-        for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-            const std::size_t blk_u = static_cast<std::size_t>(blk);
-            const std::size_t off = blk_u * kBasisTileSize;
-            const std::size_t len = std::min(kBasisTileSize, n_ - off);
-            tile_dot_[blk_u] = detail::dispatch_dot_tile(a + off, b + off, len);
-        }
-        return sum_vec(tile_dot_.data(), nblk_u);
+    struct Projection {
+        double norm;
+        bool severe;
+    };
+
+    // For a short chain of modified Gram-Schmidt projections, consume each
+    // updated tile immediately in the next dot product. The reduction still
+    // completes before the resulting coefficient is applied, in the same
+    // ascending tile order as for a separate update and dot product.
+    // An initial block projection already gives us the input norm, except when
+    // generating the next direction from source. Calculate it during that copy.
+    template <typename T>
+    Projection project_local(const T* const* basis, int count, double* x, double& initial_norm,
+                             double* coefficients, const double* source = nullptr) {
+        if (count == 0) return {initial_norm, false};
+        const auto tiles = static_cast<std::size_t>(nblk_);
+        if (source && tile_sums_.size() < 2 * tiles) tile_sums_.resize(2 * tiles);
+        double* sums = tile_sums_.data();
+        const auto length = [&](const double* values) {
+            const double sq = sum_vec(values, tiles);
+            return (sq > 0.0 && std::isfinite(sq)) ? std::sqrt(sq) : norm2(x, n_);
+        };
+        const auto project = [&](bool correction) {
+            // MSVC resolves OpenMP clauses outside the lambda's implicit this capture.
+            const auto size = n_;
+            const auto blocks = nblk_;
+            [[maybe_unused]] const int team = detail::omp_capped_team_size(num_threads_);
+            double alpha = 0.0;
+            for (int q = 0; q <= count; ++q) {
+                const bool copy = q == 0 && source && !correction;
+#pragma omp parallel for num_threads(team) schedule(static) if (team > 1 && size >= 4096)
+                for (std::ptrdiff_t blk = 0; blk < blocks; ++blk) {
+                    const auto t = static_cast<std::size_t>(blk);
+                    const std::size_t off = t * kBasisTileSize;
+                    const std::size_t len = std::min(kBasisTileSize, size - off);
+                    double* dst = x + off;
+                    if (copy) {
+                        std::copy_n(source + off, len, dst);
+                        sums[tiles + t] = norm2_sq_tile(dst, len);
+                    }
+                    if (q > 0) {
+                        const auto* prev = basis[q - 1] + off;
+                        if constexpr (std::is_same_v<T, double>)
+                            detail::dispatch_axpy_tile(-alpha, prev, dst, len);
+                        else
+                            detail::dispatch_axpy_float_tile(-alpha, prev, dst, len);
+                    }
+                    if (q == count)
+                        sums[t] = norm2_sq_tile(dst, len);
+                    else if constexpr (std::is_same_v<T, double>)
+                        sums[t] = detail::dispatch_dot_tile(basis[q] + off, dst, len);
+                    else
+                        sums[t] = detail::dispatch_dot_float_tile(basis[q] + off, dst, len);
+                }
+                if (copy) initial_norm = length(sums + tiles);
+                if (q < count) {
+                    alpha = sum_vec(sums, tiles);
+                    if (coefficients)
+                        coefficients[q] = correction ? coefficients[q] + alpha : alpha;
+                }
+            }
+            return length(sums);
+        };
+        const double after = project(false);
+        if (initial_norm > 0.0 && after < kReorthRatio * initial_norm)
+            return {project(true), after < 1e-3 * initial_norm};
+        return {after, false};
     }
 
-    double norm_det(const double* a) {
-        const std::size_t nblk_u = static_cast<std::size_t>(nblk_);
-        if (tile_dot_.size() < nblk_u) tile_dot_.resize(nblk_u);
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
-        for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-            const std::size_t blk_u = static_cast<std::size_t>(blk);
-            const std::size_t off = blk_u * kBasisTileSize;
-            const std::size_t len = std::min(kBasisTileSize, n_ - off);
-            tile_dot_[blk_u] = norm2_sq_tile(a + off, len);
-        }
-        const double sq = sum_vec(tile_dot_.data(), nblk_u);
-        if (sq > 0.0 && std::isfinite(sq)) {
-            return std::sqrt(sq);
-        }
-        return norm2(a, n_);
-    }
-
-    void axpy_det(double alpha, const double* x, double* y) const noexcept {
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
-        for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-            const std::size_t off = static_cast<std::size_t>(blk) * kBasisTileSize;
-            const std::size_t len = std::min(kBasisTileSize, n_ - off);
-            detail::dispatch_axpy_tile(alpha, x + off, y + off, len);
-        }
+    bool next_direction(const double* const* basis, int count, const double* source, double* dest) {
+        double initial = 0.0;
+        const double norm = project_local(basis, count, dest, initial, nullptr, source).norm;
+        if (!(norm > 1e-14 * initial) || !std::isfinite(norm)) return false;
+        const double inv = 1.0 / norm;
+        [[maybe_unused]] const int team = detail::omp_capped_team_size(num_threads_);
+#pragma omp parallel for num_threads(team) schedule(static) if (team > 1 && n_ >= 16384)
+        for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(n_); ++i)
+            dest[i] *= inv;
+        return true;
     }
 
     void store_next(const double* w, double norm, double* vnext) const noexcept {
@@ -332,6 +377,22 @@ public:
             const std::size_t len = std::min(kBasisTileSize, n_ - b);
             for (std::size_t t = b; t < b + len; ++t)
                 vnext[t] = w[t] * inv;
+        }
+    }
+
+    void store_next(const double* w, double norm, float* vnext) const noexcept {
+        if (!(norm > 0.0) || !std::isfinite(norm)) {
+            std::fill_n(vnext, n_, 0.0f);
+            return;
+        }
+        const bool use_inv = (norm >= 1e-300 && norm <= 1e300);
+        const double inv = use_inv ? (1.0 / norm) : 0.0;
+        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
+        for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
+            const std::size_t off = static_cast<std::size_t>(blk) * kBasisTileSize;
+            const std::size_t len = std::min(kBasisTileSize, n_ - off);
+            detail::dispatch_store_float_unit_tile(w + off, norm, inv, use_inv, vnext + off, len);
         }
     }
 
@@ -353,7 +414,7 @@ private:
                 const std::size_t len = std::min(kBasisTileSize, n_ - b);
                 double* out = partial + 2 * ncols * blk_u;
                 dot_basis_tile(V, j + 1, w + b, vj + b, b, len, out, out + ncols);
-                tile_sq0_[blk_u] = norm2_sq_tile(w + b, len);
+                tile_sums_[blk_u] = norm2_sq_tile(w + b, len);
             }
 #pragma omp for schedule(static)
             for (std::ptrdiff_t q = 0; q <= static_cast<std::ptrdiff_t>(j); ++q) {
@@ -367,7 +428,7 @@ private:
                 if (q < j) row[q] = r;
             }
         }
-        norm = std::sqrt(sum(tile_sq0_));
+        norm = std::sqrt(sum_vec(tile_sums_.data(), static_cast<std::size_t>(nblk_)));
         for (std::size_t p = 1; p < ncols; ++p) {
             const double* lp = gram_[p].data();
             double s = c[p];
@@ -387,18 +448,17 @@ private:
             const std::size_t b = blk_u * kBasisTileSize;
             const std::size_t len = std::min(kBasisTileSize, n_ - b);
             update_basis_tile_4way(V, c, j + 1, w + b, b, len);
-            tile_sq_[blk_u] = norm2_sq_tile(w + b, len);
+            tile_sums_[blk_u] = norm2_sq_tile(w + b, len);
         }
         for (int q = 0; q <= j; ++q)
             h[q] += c[q];
-        norm = std::sqrt(sum(tile_sq_));
+        norm = std::sqrt(sum_vec(tile_sums_.data(), static_cast<std::size_t>(nblk_)));
     }
 
     void ensure_block_capacity(std::size_t entries_per_blk) {
         const std::size_t nblk_u = static_cast<std::size_t>(nblk_);
         const std::size_t sq_needed = static_cast<std::size_t>(kArnoldiBlockSize) * nblk_u;
-        if (tile_sq0_.size() < sq_needed) tile_sq0_.resize(sq_needed);
-        if (tile_sq_.size() < sq_needed) tile_sq_.resize(sq_needed);
+        if (tile_sums_.size() < sq_needed) tile_sums_.resize(sq_needed);
         const std::size_t needed = entries_per_blk * nblk_u;
         if (partial_.size() < needed) {
             const std::size_t grow_entries = std::max<std::size_t>(256, 2 * entries_per_blk);
@@ -406,13 +466,13 @@ private:
         }
     }
 
-    void dots_block(const SlabBasis& V, int count, double* const* W, int s, double* C,
-                    double* norms) {
+    template <typename Basis>
+    void dots_block(const Basis& V, int count, double* const* W, int s, double* C, double* norms) {
         const std::size_t ncols = static_cast<std::size_t>(count);
         const std::size_t stride_blk = static_cast<std::size_t>(s) * ncols;
         const std::size_t nblk_u = static_cast<std::size_t>(nblk_);
         double* partial = partial_.data();
-        double* sq0 = tile_sq0_.data();
+        double* sq0 = tile_sums_.data();
         [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
 #pragma omp parallel num_threads(nthreads) if (nthreads > 1 && n_ >= 4096)
         {
@@ -423,9 +483,10 @@ private:
                 const std::size_t len = std::min(kBasisTileSize, n_ - b);
                 double* out = partial + stride_blk * blk_u;
                 dot_basis_tile_s(V, count, W, s, b, len, out);
-                for (int p = 0; p < s; ++p) {
-                    sq0[static_cast<std::size_t>(p) * nblk_u + blk_u] =
-                        norm2_sq_tile(W[p] + b, len);
+                if (norms) {
+                    for (int p = 0; p < s; ++p)
+                        sq0[static_cast<std::size_t>(p) * nblk_u + blk_u] =
+                            norm2_sq_tile(W[p] + b, len);
                 }
             }
             const std::ptrdiff_t total_c = static_cast<std::ptrdiff_t>(stride_blk);
@@ -447,16 +508,18 @@ private:
                 }
             }
         }
+        if (!norms) return;
         for (int p = 0; p < s; ++p) {
             const double sq = sum_vec(sq0 + static_cast<std::size_t>(p) * nblk_u, nblk_u);
             norms[p] = (sq > 0.0 && std::isfinite(sq)) ? std::sqrt(sq) : norm2(W[p], n_);
         }
     }
 
-    void update_block(const SlabBasis& V, int count, double* const* W, int s, const double* C,
+    template <typename Basis>
+    void update_block(const Basis& V, int count, double* const* W, int s, const double* C,
                       double* norms) {
         const std::size_t nblk_u = static_cast<std::size_t>(nblk_);
-        double* sq1 = tile_sq_.data();
+        double* sq1 = tile_sums_.data();
         [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
 #pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
         for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
@@ -474,13 +537,6 @@ private:
         }
     }
 
-    static double sum(const std::vector<double>& v) noexcept {
-        double s = 0.0;
-        for (double x : v)
-            s += x;
-        return s;
-    }
-
     static double sum_vec(const double* v, std::size_t count) noexcept {
         double s = 0.0;
         for (std::size_t i = 0; i < count; ++i)
@@ -491,236 +547,10 @@ private:
     std::size_t n_;
     std::ptrdiff_t nblk_;
     int num_threads_ = 0;
-    std::vector<double> tile_sq0_, tile_sq_, tile_dot_;
+    // Dot products, input norms and output norms are reduced in separate passes.
+    std::vector<double> tile_sums_;
     std::vector<double> partial_, coef_, corr_;
     std::vector<std::vector<double>> gram_; // row p: V[p]^T V[q] for q < p
-};
-
-// Blocked s-step orthogonalizer for float32-stored basis V with FP64 accumulation.
-// Streaming s=4 vectors at once cuts V reads to 0.5 float32 passes per Arnoldi step
-// (2 bytes/elem/step vs 16 bytes/elem/step in FP64 two-pass MGS), with selective DGKS
-// reorthogonalization only for columns experiencing cancellation. All reductions sum
-// fixed row tiles in ascending order for OpenMP thread-count determinism.
-class FloatBasisOrthogonalizer {
-public:
-    explicit FloatBasisOrthogonalizer(std::size_t n, int num_threads = 0)
-        : n_(n), nblk_(static_cast<std::ptrdiff_t>((n + kBasisTileSize - 1) / kBasisTileSize)),
-          num_threads_(num_threads),
-          tile_sq0_(static_cast<std::size_t>(kArnoldiBlockSize) * static_cast<std::size_t>(nblk_)),
-          tile_sq1_(static_cast<std::size_t>(kArnoldiBlockSize) * static_cast<std::size_t>(nblk_)),
-          tile_dot_(static_cast<std::size_t>(nblk_)) {}
-
-    // Orthogonalize W[0..s-1] against V[0..count-1] in FP64, writing coefficients
-    // C_out[p * count + q] = projection of W[p] onto V[q]. Returns true if severe
-    // cancellation occurred in any column (caller may reduce block size for stiff systems).
-    bool orthogonalize_block(const FloatSlabBasis& V, int count, double* const* W, int s,
-                             std::vector<double>& C_out) {
-        const std::size_t ncols = static_cast<std::size_t>(count);
-        const std::size_t su = static_cast<std::size_t>(s);
-        C_out.assign(su * ncols, 0.0);
-        if (count <= 0 || s <= 0) return false;
-
-        ensure_partial_capacity(su * ncols);
-        double norm0[kArnoldiBlockSize]{};
-        double norm1[kArnoldiBlockSize]{};
-        dots_block(V, count, W, s, C_out.data(), norm0);
-        update_block(V, count, W, s, C_out.data(), norm1);
-
-        int reorth_idx[kArnoldiBlockSize]{};
-        double* W_sub[kArnoldiBlockSize]{};
-        int ns = 0;
-        bool severe_cancel = false;
-        for (int p = 0; p < s; ++p) {
-            if (norm0[p] > 0.0 && norm1[p] < kReorthRatio * norm0[p]) {
-                reorth_idx[ns] = p;
-                W_sub[ns] = W[p];
-                ++ns;
-                if (norm1[p] < 1e-3 * norm0[p]) {
-                    severe_cancel = true;
-                }
-            }
-        }
-        if (ns > 0) {
-            corr_.assign(static_cast<std::size_t>(ns) * ncols, 0.0);
-            double unused[kArnoldiBlockSize]{};
-            dots_block(V, count, W_sub, ns, corr_.data(), unused);
-            update_block(V, count, W_sub, ns, corr_.data(), unused);
-            for (int r = 0; r < ns; ++r) {
-                double* dst = C_out.data() + static_cast<std::size_t>(reorth_idx[r]) * ncols;
-                const double* src = corr_.data() + static_cast<std::size_t>(r) * ncols;
-                for (std::size_t q = 0; q < ncols; ++q) {
-                    dst[q] += src[q];
-                }
-            }
-        }
-        return severe_cancel;
-    }
-
-    double dot_det(const double* a, const double* b) {
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
-        for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-            const std::size_t blk_u = static_cast<std::size_t>(blk);
-            const std::size_t off = blk_u * kBasisTileSize;
-            const std::size_t len = std::min(kBasisTileSize, n_ - off);
-            tile_dot_[blk_u] = detail::dispatch_dot_tile(a + off, b + off, len);
-        }
-        return sum_vec(tile_dot_.data(), static_cast<std::size_t>(nblk_));
-    }
-
-    double dot_float_det(const float* a, const double* b) {
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
-        for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-            const std::size_t blk_u = static_cast<std::size_t>(blk);
-            const std::size_t off = blk_u * kBasisTileSize;
-            const std::size_t len = std::min(kBasisTileSize, n_ - off);
-            tile_dot_[blk_u] = detail::dispatch_dot_float_tile(a + off, b + off, len);
-        }
-        return sum_vec(tile_dot_.data(), static_cast<std::size_t>(nblk_));
-    }
-
-    double norm_det(const double* a) {
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
-        for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-            const std::size_t blk_u = static_cast<std::size_t>(blk);
-            const std::size_t off = blk_u * kBasisTileSize;
-            const std::size_t len = std::min(kBasisTileSize, n_ - off);
-            tile_dot_[blk_u] = norm2_sq_tile(a + off, len);
-        }
-        const double sq = sum_vec(tile_dot_.data(), static_cast<std::size_t>(nblk_));
-        if (sq > 0.0 && std::isfinite(sq)) {
-            return std::sqrt(sq);
-        }
-        return norm2(a, n_);
-    }
-
-    void axpy_det(double alpha, const double* x, double* y) const noexcept {
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
-        for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-            const std::size_t off = static_cast<std::size_t>(blk) * kBasisTileSize;
-            const std::size_t len = std::min(kBasisTileSize, n_ - off);
-            detail::dispatch_axpy_tile(alpha, x + off, y + off, len);
-        }
-    }
-
-    void axpy_float(double alpha, const float* x, double* y) const noexcept {
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
-        for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-            const std::size_t off = static_cast<std::size_t>(blk) * kBasisTileSize;
-            const std::size_t len = std::min(kBasisTileSize, n_ - off);
-            detail::dispatch_axpy_float_tile(alpha, x + off, y + off, len);
-        }
-    }
-
-    void store_next(const double* w, double norm, float* vnext) const noexcept {
-        if (!(norm > 0.0) || !std::isfinite(norm)) {
-            std::fill_n(vnext, n_, 0.0f);
-            return;
-        }
-        const bool use_inv = (norm >= 1e-300 && norm <= 1e300);
-        const double inv = use_inv ? (1.0 / norm) : 0.0;
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
-        for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-            const std::size_t off = static_cast<std::size_t>(blk) * kBasisTileSize;
-            const std::size_t len = std::min(kBasisTileSize, n_ - off);
-            detail::dispatch_store_float_unit_tile(w + off, norm, inv, use_inv, vnext + off, len);
-        }
-    }
-
-private:
-    void ensure_partial_capacity(std::size_t entries_per_blk) {
-        const std::size_t needed = entries_per_blk * static_cast<std::size_t>(nblk_);
-        if (partial_.size() < needed) {
-            const std::size_t grow_entries = std::max<std::size_t>(256, 2 * entries_per_blk);
-            partial_.resize(grow_entries * static_cast<std::size_t>(nblk_));
-        }
-    }
-
-    void dots_block(const FloatSlabBasis& V, int count, double* const* W, int s, double* C,
-                    double* norms) {
-        const std::size_t ncols = static_cast<std::size_t>(count);
-        const std::size_t stride_blk = static_cast<std::size_t>(s) * ncols;
-        const std::size_t nblk_u = static_cast<std::size_t>(nblk_);
-        double* partial = partial_.data();
-        double* sq0 = tile_sq0_.data();
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
-#pragma omp parallel num_threads(nthreads) if (nthreads > 1 && n_ >= 4096)
-        {
-#pragma omp for schedule(static)
-            for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-                const std::size_t blk_u = static_cast<std::size_t>(blk);
-                const std::size_t b = blk_u * kBasisTileSize;
-                const std::size_t len = std::min(kBasisTileSize, n_ - b);
-                double* out = partial + stride_blk * blk_u;
-                dot_float_basis_tile_s(V, count, W, s, b, len, out);
-                for (int p = 0; p < s; ++p) {
-                    sq0[static_cast<std::size_t>(p) * nblk_u + blk_u] =
-                        norm2_sq_tile(W[p] + b, len);
-                }
-            }
-            const std::ptrdiff_t total_c = static_cast<std::ptrdiff_t>(stride_blk);
-            constexpr std::ptrdiff_t kChunkC = 64;
-            const std::ptrdiff_t nchunks = (total_c + kChunkC - 1) / kChunkC;
-#pragma omp for schedule(static)
-            for (std::ptrdiff_t ch = 0; ch < nchunks; ++ch) {
-                const std::size_t idx0 = static_cast<std::size_t>(ch * kChunkC);
-                const std::size_t idx1 =
-                    std::min(stride_blk, idx0 + static_cast<std::size_t>(kChunkC));
-                for (std::size_t idx = idx0; idx < idx1; ++idx) {
-                    C[idx] = 0.0;
-                }
-                for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-                    const double* src = partial + stride_blk * static_cast<std::size_t>(blk);
-                    for (std::size_t idx = idx0; idx < idx1; ++idx) {
-                        C[idx] += src[idx];
-                    }
-                }
-            }
-        }
-        for (int p = 0; p < s; ++p) {
-            const double sq = sum_vec(sq0 + static_cast<std::size_t>(p) * nblk_u, nblk_u);
-            norms[p] = (sq > 0.0 && std::isfinite(sq)) ? std::sqrt(sq) : norm2(W[p], n_);
-        }
-    }
-
-    void update_block(const FloatSlabBasis& V, int count, double* const* W, int s, const double* C,
-                      double* norms) {
-        const std::size_t nblk_u = static_cast<std::size_t>(nblk_);
-        double* sq1 = tile_sq1_.data();
-        [[maybe_unused]] const int nthreads = detail::omp_capped_team_size(num_threads_);
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && n_ >= 4096)
-        for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
-            const std::size_t blk_u = static_cast<std::size_t>(blk);
-            const std::size_t b = blk_u * kBasisTileSize;
-            const std::size_t len = std::min(kBasisTileSize, n_ - b);
-            update_float_basis_tile_s(V, C, count, W, s, b, len);
-            for (int p = 0; p < s; ++p) {
-                sq1[static_cast<std::size_t>(p) * nblk_u + blk_u] = norm2_sq_tile(W[p] + b, len);
-            }
-        }
-        for (int p = 0; p < s; ++p) {
-            const double sq = sum_vec(sq1 + static_cast<std::size_t>(p) * nblk_u, nblk_u);
-            norms[p] = (sq > 0.0 && std::isfinite(sq)) ? std::sqrt(sq) : norm2(W[p], n_);
-        }
-    }
-
-    static double sum_vec(const double* v, std::size_t count) noexcept {
-        double s = 0.0;
-        for (std::size_t i = 0; i < count; ++i)
-            s += v[i];
-        return s;
-    }
-
-    std::size_t n_;
-    std::ptrdiff_t nblk_;
-    int num_threads_ = 0;
-    std::vector<double> tile_sq0_, tile_sq1_, tile_dot_;
-    std::vector<double> partial_, corr_;
 };
 
 // Physical nondimensionalization weights D_L for Krylov inner products and
@@ -731,77 +561,57 @@ private:
 // uses the lowest (largest-sigma) model level g.top_to_bot.back() regardless of
 // whether sigma is stored surface-to-top or top-to-bottom.
 struct EquationScale {
-    std::vector<double> w;
-    std::vector<double> inv_w;
+    detail::EquationWeights w, inv_w;
     int num_threads = 0;
 
     explicit EquationScale(const Grid& g, const LinearOperator& op)
-        : w(static_cast<std::size_t>(g.state_size), 1.0),
-          inv_w(static_cast<std::size_t>(g.state_size), 1.0), num_threads(op.num_threads()) {
+        : w(g), inv_w(g), num_threads(op.num_threads()) {
         const int K = g.nlev;
         const int T = g.T;
-        const int nm = g.nmodes;
-        const BasicState* bs = op.basic_state();
-
-        std::vector<double> T_ref(static_cast<std::size_t>(K), 250.0);
-        if (bs && bs->T0.size() == static_cast<std::size_t>(K)) {
-            for (int k = 0; k < K; ++k) {
-                T_ref[k] = std::max(bs->T0[k], 100.0);
+        const auto* bs = op.basic_state();
+        auto reference = [&](int k) {
+            return bs && bs->T0.size() == static_cast<std::size_t>(K) ? std::max(bs->T0[k], 100.0)
+                                                                      : 250.0;
+        };
+        const int sfc = g.top_to_bot.empty() ? 0 : g.top_to_bot.back();
+        const double c_ref = std::sqrt(g.r_gas * reference(sfc));
+        const double pair_weight = std::sqrt(2.0);
+        auto set_scalar = [&](int k, double axis, double pair) {
+            w.scalar[k] = {axis, pair};
+            inv_w.scalar[k] = {1.0 / axis, 1.0 / pair};
+        };
+        set_scalar(K, c_ref, pair_weight * c_ref);
+        // Reuse the degree and level factors, keeping (m_weight * ds) * factor
+        // and taking one reciprocal of each final weight.
+        double inv_kn[Grid::kMaxTruncation + 1];
+        inv_kn[0] = g.radius;
+        for (int n = 1; n <= T; ++n)
+            inv_kn[n] = g.radius / std::sqrt(g.n_np1[n]);
+        for (int k = 0; k < K; ++k) {
+            const double ds = std::sqrt(std::max(g.dsigma[k], 1e-6));
+            const double pair_ds = pair_weight * ds;
+            const double temp = std::sqrt(g.cp / reference(k));
+            set_scalar(k, ds * temp, pair_ds * temp);
+            double* row = w.momentum.data() + static_cast<std::size_t>(k) * w.pitch;
+            double* inv = inv_w.momentum.data() + static_cast<std::size_t>(k) * inv_w.pitch;
+            for (int n = 0; n <= T; ++n) {
+                row[n] = ds * inv_kn[n];
+                inv[n] = 1.0 / row[n];
             }
-        }
-        const int k_sfc = g.top_to_bot.empty() ? 0 : g.top_to_bot.back();
-        const double c_ref =
-            std::sqrt(g.r_gas * T_ref[static_cast<std::size_t>(k_sfc)]); // ~287 m/s at surface
-
-        for (int m = 0; m <= T; ++m) {
-            const int ncomp = (m == 0) ? 1 : 2;
-            const double m_wt = (m == 0) ? 1.0 : std::sqrt(2.0);
-            for (int n = m; n <= T; ++n) {
-                const int ridx0 = g.real_idx(m, n);
-                const double inv_kn = (n >= 1) ? (g.radius / std::sqrt(g.n_np1[n])) : g.radius;
-                for (int c = 0; c < ncomp; ++c) {
-                    const int idx = ridx0 + c;
-                    for (int k = 0; k < K; ++k) {
-                        const double ds_wt = std::sqrt(std::max(g.dsigma[k], 1e-6));
-                        const double w_mom = m_wt * ds_wt * inv_kn;
-                        const double w_T = m_wt * ds_wt * std::sqrt(g.cp / T_ref[k]);
-                        const std::size_t ov =
-                            static_cast<std::size_t>(k) * static_cast<std::size_t>(nm) +
-                            static_cast<std::size_t>(idx);
-                        const std::size_t od =
-                            (static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) *
-                                static_cast<std::size_t>(nm) +
-                            static_cast<std::size_t>(idx);
-                        const std::size_t ot =
-                            (2 * static_cast<std::size_t>(K) + static_cast<std::size_t>(k)) *
-                                static_cast<std::size_t>(nm) +
-                            static_cast<std::size_t>(idx);
-                        w[ov] = w_mom;
-                        inv_w[ov] = 1.0 / w_mom;
-                        w[od] = w_mom;
-                        inv_w[od] = 1.0 / w_mom;
-                        w[ot] = w_T;
-                        inv_w[ot] = 1.0 / w_T;
-                    }
-                    const double w_pi = m_wt * c_ref;
-                    const std::size_t opi =
-                        3 * static_cast<std::size_t>(K) * static_cast<std::size_t>(nm) +
-                        static_cast<std::size_t>(idx);
-                    w[opi] = w_pi;
-                    inv_w[opi] = 1.0 / w_pi;
-                }
+            for (int n = 1; n <= T; ++n) {
+                const int pos = T + 1 + 2 * (n - 1);
+                row[pos] = row[pos + 1] = pair_ds * inv_kn[n];
+                inv[pos] = inv[pos + 1] = 1.0 / row[pos];
             }
         }
     }
 
-    void scale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out,
-               std::size_t N) const noexcept {
-        detail::dispatch_scale_vec(in, w.data(), out, N, num_threads);
+    void scale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out) const noexcept {
+        detail::dispatch_scale_vec(in, w, out, num_threads);
     }
 
-    void unscale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out,
-                 std::size_t N) const noexcept {
-        detail::dispatch_scale_vec(in, inv_w.data(), out, N, num_threads);
+    void unscale(const double* OPENLBM_RESTRICT in, double* OPENLBM_RESTRICT out) const noexcept {
+        detail::dispatch_scale_vec(in, inv_w, out, num_threads);
     }
 };
 
@@ -847,7 +657,7 @@ inline KrylovRhsStatus init_krylov_rhs(const double* OPENLBM_RESTRICT f_spec,
         return KrylovRhsStatus::ZeroForcing;
     }
     b_norm = norm2(b, N);
-    eq.scale(b, b_sc, N);
+    eq.scale(b, b_sc);
     b_sc_norm = norm2(b_sc, N);
     if (!std::isfinite(b_norm) || !std::isfinite(b_sc_norm) || b_norm <= 0.0 || b_sc_norm <= 0.0) {
         return KrylovRhsStatus::InvalidRhs;
@@ -1152,7 +962,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
     // Manteuffel 2005): default mode budgets FP64 V, FP32 Z (when flexible), retained
     // (Z_aug, W_aug) pairs, quadratic H and Gram matrices, and orthogonalizer partial_ workspace
     // under kMaxKrylovBytes (640 MiB); opt-in low-memory mode budgets FP32 V, FP32 Z, blocked
-    // FP64 scratch, retained (Z_aug, W_aug) pairs, H, and FloatBasisOrthogonalizer workspace
+    // FP64 scratch, retained (Z_aug, W_aug) pairs, H, and orthogonalization workspace
     // under kMaxLowMemKrylovBytes (256 MiB). Neither ever exceeds the Krylov dimension N.
     const GmresBudget budget = low_memory ? compute_gmres_lowmem_budget(N, restart, flexible)
                                           : compute_gmres_budget(N, restart, flexible);
@@ -1177,8 +987,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
     SlabBasis V_d(use_float_basis ? 0 : N, use_float_basis ? 1 : slab_cols_d, m_cap);
     FloatSlabBasis V_f(use_float_basis ? N : 0, use_float_basis ? m_init : 1, m_cap);
     FloatSlabBasis Z(N, m_init, m_cap);
-    BasisOrthogonalizer orthogonalizer_d(use_float_basis ? 0 : N, op.num_threads());
-    FloatBasisOrthogonalizer orthogonalizer_f(use_float_basis ? N : 0, op.num_threads());
+    BasisOrthogonalizer orthogonalizer(N, op.num_threads());
 
     // Aligned FP64 scratch for blocked s=4 Arnoldi (allocated for low-memory flexible solves
     // and large default FP64 flexible solves with N >= kArnoldiBlockMinN)
@@ -1193,7 +1002,8 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
             w_blk_buf[p] = alloc_aligned_doubles(N);
             w_blk_ptr[p] = w_blk_buf[p].get();
         }
-        for (int p = 0; p < kArnoldiBlockSize; ++p) {
+        // FP64 can borrow q[0] from the basis directly.
+        for (int p = use_float_basis ? 0 : 1; p < kArnoldiBlockSize; ++p) {
             q_blk_buf[p] = alloc_aligned_doubles(N);
             q_blk_ptr[p] = q_blk_buf[p].get();
         }
@@ -1224,7 +1034,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
 
     while (total_iter < max_iter && beta > 0.0 && std::isfinite(beta)) {
         if (use_float_basis) {
-            orthogonalizer_f.store_next(r.data(), beta, V_f.ensure_col(0));
+            orthogonalizer.store_next(r.data(), beta, V_f.ensure_col(0));
         } else {
             double* v0 = V_d.ensure_col(0);
             // Direct division also handles subnormal beta without overflowing 1/beta.
@@ -1246,7 +1056,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
             while (j < m_cur && total_iter < max_iter) {
                 if (j < m_arnoldi) {
                     const double* vj = V_d.col(j);
-                    eq.unscale(vj, u_tmp.data(), N);
+                    eq.unscale(vj, u_tmp.data());
                     op.apply_preconditioner(u_tmp.data(), z.data());
                     if (flexible) {
                         // Round before applying L so that column j of L Z matches the stored vector
@@ -1261,7 +1071,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
                         }
                     }
                     op.apply_steady(z.data(), u_tmp.data());
-                    eq.scale(u_tmp.data(), w, N);
+                    eq.scale(u_tmp.data(), w);
                     ++matvecs;
                     ++total_iter;
                 } else {
@@ -1272,7 +1082,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
 
                 H.emplace_back(static_cast<std::size_t>(j) + 2, 0.0);
                 double* h_col = H[static_cast<std::size_t>(j)].data();
-                const double h_next = orthogonalizer_d.step(V_d, j, w, h_col);
+                const double h_next = orthogonalizer.step(V_d, j, w, h_col);
                 h_col[j + 1] = h_next;
 
                 const double denom = apply_givens_rotation(h_col, j, cs, sn, g);
@@ -1299,318 +1109,145 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
                 }
 
                 if (j < m_cur && total_iter < max_iter) {
-                    orthogonalizer_d.store_next(w, h_next, V_d.ensure_col(j));
-                }
-            }
-        } else if (!use_float_basis) {
-            bool stop_cycle = false;
-            bool allow_blocking = true;
-            while (j < m_cur && total_iter < max_iter && !stop_cycle) {
-                const int k = j;
-                int actual_s = 0;
-
-                if (k < m_arnoldi) {
-                    const int max_s =
-                        (allow_blocking && k >= kArnoldiBlockThreshold) ? kArnoldiBlockSize : 1;
-                    const int s = std::min({max_s, m_arnoldi - k, max_iter - total_iter});
-                    const double* q_ptrs[kArnoldiBlockSize]{};
-                    q_ptrs[0] = V_d.col(k);
-                    for (int p = 1; p < s; ++p) {
-                        q_ptrs[p] = q_blk_ptr[p];
-                    }
-
-                    for (int p = 0; p < s; ++p) {
-                        eq.unscale(q_ptrs[p], u_tmp.data(), N);
-                        op.apply_preconditioner(u_tmp.data(), z.data());
-                        // Round before applying L so that column k+p of L Z matches stored Z
-                        float* zj = Z.ensure_col(k + p);
-                        double* zd = z.data();
-                        {
-                            [[maybe_unused]] const int nthreads =
-                                detail::omp_capped_team_size(op.num_threads());
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 16384)
-                            for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
-                                zj[i] = static_cast<float>(zd[i]);
-                                zd[i] = static_cast<double>(zj[i]);
-                            }
-                        }
-                        op.apply_steady(z.data(), u_tmp.data());
-                        eq.scale(u_tmp.data(), w_blk_ptr[p], N);
-                        ++matvecs;
-                        ++total_iter;
-                        ++actual_s;
-
-                        if (p + 1 < s) {
-                            // Local FP64 MGS of w_blk[p] against q_ptrs[0..p] (<= 3 vectors in
-                            // cache)
-                            double* qnext = q_blk_ptr[p + 1];
-                            std::copy_n(w_blk_ptr[p], N, qnext);
-                            const double nw = orthogonalizer_d.norm_det(qnext);
-                            for (int r_loc = 0; r_loc <= p; ++r_loc) {
-                                const double alpha = orthogonalizer_d.dot_det(q_ptrs[r_loc], qnext);
-                                orthogonalizer_d.axpy_det(-alpha, q_ptrs[r_loc], qnext);
-                            }
-                            double nq = orthogonalizer_d.norm_det(qnext);
-                            if (nw > 0.0 && nq < kReorthRatio * nw) {
-                                for (int r_loc = 0; r_loc <= p; ++r_loc) {
-                                    const double alpha =
-                                        orthogonalizer_d.dot_det(q_ptrs[r_loc], qnext);
-                                    orthogonalizer_d.axpy_det(-alpha, q_ptrs[r_loc], qnext);
-                                }
-                                nq = orthogonalizer_d.norm_det(qnext);
-                            }
-                            if (!(nq > 1e-14 * nw) || !std::isfinite(nq)) {
-                                break;
-                            }
-                            const double inv_nq = 1.0 / nq;
-                            {
-                                [[maybe_unused]] const int nthreads =
-                                    detail::omp_capped_team_size(op.num_threads());
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 16384)
-                                for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N);
-                                     ++i) {
-                                    qnext[i] *= inv_nq;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    const int max_s = allow_blocking ? kArnoldiBlockSize : 1;
-                    const int s = std::min(max_s, m_cur - k);
-                    for (int p = 0; p < s; ++p) {
-                        const int aug_idx = (k + p) - m_arnoldi;
-                        const double* wp_aug = W_aug[static_cast<std::size_t>(aug_idx)].data();
-                        std::copy_n(wp_aug, N, w_blk_ptr[p]);
-                    }
-                    actual_s = s;
-                }
-
-                // Block orthogonalize W[0..actual_s-1] against V_d[0..k]
-                const int prev_cols = k + 1;
-                const bool severe_cancel = orthogonalizer_d.orthogonalize_block(
-                    V_d, prev_cols, w_blk_ptr, actual_s, block_C);
-                if (severe_cancel && actual_s > 1) {
-                    allow_blocking = false;
-                }
-
-                // Intra-block FP64 MGS against newly stored V_d[k+1..k+p], Givens, and checks
-                for (int p = 0; p < actual_s; ++p) {
-                    const int col_idx = k + p;
-                    H.emplace_back(static_cast<std::size_t>(col_idx) + 2, 0.0);
-                    double* h_col = H[static_cast<std::size_t>(col_idx)].data();
-                    const double* c_p = block_C.data() + static_cast<std::size_t>(p) *
-                                                             static_cast<std::size_t>(prev_cols);
-                    std::copy_n(c_p, static_cast<std::size_t>(prev_cols), h_col);
-
-                    double* wp = w_blk_ptr[p];
-                    if (p > 0) {
-                        const double n0_loc = orthogonalizer_d.norm_det(wp);
-                        for (int r_loc = 0; r_loc < p; ++r_loc) {
-                            const double* vr = V_d.col(k + 1 + r_loc);
-                            const double coeff = orthogonalizer_d.dot_det(vr, wp);
-                            h_col[k + 1 + r_loc] = coeff;
-                            orthogonalizer_d.axpy_det(-coeff, vr, wp);
-                        }
-                        const double n1_loc = orthogonalizer_d.norm_det(wp);
-                        if (n0_loc > 0.0 && n1_loc < kReorthRatio * n0_loc) {
-                            if (n1_loc < 1e-3 * n0_loc) {
-                                allow_blocking = false;
-                            }
-                            for (int r_loc = 0; r_loc < p; ++r_loc) {
-                                const double* vr = V_d.col(k + 1 + r_loc);
-                                const double coeff = orthogonalizer_d.dot_det(vr, wp);
-                                h_col[k + 1 + r_loc] += coeff;
-                                orthogonalizer_d.axpy_det(-coeff, vr, wp);
-                            }
-                        }
-                    }
-
-                    const double h_next = orthogonalizer_d.norm_det(wp);
-                    h_col[col_idx + 1] = h_next;
-
-                    const double denom = apply_givens_rotation(h_col, col_idx, cs, sn, g);
-
-                    j = col_idx + 1;
-                    const double cur_res = std::abs(g[static_cast<std::size_t>(j)]);
-                    if (!std::isfinite(g[static_cast<std::size_t>(j)]) || !std::isfinite(h_next) ||
-                        !std::isfinite(denom) || cur_res / b_sc_norm <= inner_trigger_tol) {
-                        stop_cycle = true;
-                        break;
-                    }
-
-                    if (!rounding_floor_refine && j == m_arnoldi && total_iter < max_iter &&
-                        m_cur < m_cap) {
-                        if (cur_res / b_sc_norm > tol || cur_res > 0.02 * beta) {
-                            const int step_grow = std::min(m_init, m_cap - m_cur);
-                            m_cur += step_grow;
-                            m_arnoldi += step_grow;
-                        }
-                    }
-
-                    if ((p + 1 < actual_s) || (j < m_cur && total_iter < max_iter)) {
-                        orthogonalizer_d.store_next(wp, h_next, V_d.ensure_col(j));
-                    }
+                    orthogonalizer.store_next(w, h_next, V_d.ensure_col(j));
                 }
             }
         } else {
-            bool stop_cycle = false;
-            bool allow_blocking = (N >= kArnoldiBlockMinN);
-            while (j < m_cur && total_iter < max_iter && !stop_cycle) {
-                const int k = j;
-                int actual_s = 0;
+            // Flexible Arnoldi keeps both basis storage formats on the same
+            // projection, convergence-test and restart path.
+            const auto blocked = [&]<typename T>(detail::SlabBasisT<T>& V) {
+                constexpr bool low_precision = std::is_same_v<T, float>;
+                bool stop_cycle = false;
+                bool allow_blocking = N >= kArnoldiBlockMinN;
+                while (j < m_cur && total_iter < max_iter && !stop_cycle) {
+                    const int k = j;
+                    int actual_s = 0;
 
-                if (k < m_arnoldi) {
-                    const int max_s =
-                        (allow_blocking && k >= kArnoldiBlockThreshold) ? kArnoldiBlockSize : 1;
-                    const int s = std::min({max_s, m_arnoldi - k, max_iter - total_iter});
-                    const float* vk = V_f.col(k);
-                    {
-                        double* q0 = q_blk_ptr[0];
-                        [[maybe_unused]] const int nthreads =
-                            detail::omp_capped_team_size(op.num_threads());
-#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 16384)
-                        for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
-                            q0[i] = static_cast<double>(vk[i]);
-                        }
-                    }
-
-                    for (int p = 0; p < s; ++p) {
-                        eq.unscale(q_blk_ptr[p], u_tmp.data(), N);
-                        op.apply_preconditioner(u_tmp.data(), z.data());
-                        // Round before applying L so that column k+p of L Z matches stored Z
-                        float* zj = Z.ensure_col(k + p);
-                        double* zd = z.data();
-                        {
+                    if (k < m_arnoldi) {
+                        const int max_s =
+                            (allow_blocking && k >= kArnoldiBlockThreshold) ? kArnoldiBlockSize : 1;
+                        const int s = std::min({max_s, m_arnoldi - k, max_iter - total_iter});
+                        const double* q_ptrs[kArnoldiBlockSize]{};
+                        if constexpr (low_precision) {
+                            const float* vk = V.col(k);
+                            double* q0 = q_blk_ptr[0];
                             [[maybe_unused]] const int nthreads =
                                 detail::omp_capped_team_size(op.num_threads());
 #pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 16384)
-                            for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i) {
-                                zj[i] = static_cast<float>(zd[i]);
-                                zd[i] = static_cast<double>(zj[i]);
-                            }
+                            for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N); ++i)
+                                q0[i] = static_cast<double>(vk[i]);
+                            q_ptrs[0] = q0;
+                        } else {
+                            q_ptrs[0] = V.col(k);
                         }
-                        op.apply_steady(z.data(), u_tmp.data());
-                        eq.scale(u_tmp.data(), w_blk_ptr[p], N);
-                        ++matvecs;
-                        ++total_iter;
-                        ++actual_s;
+                        for (int p = 1; p < s; ++p) {
+                            q_ptrs[p] = q_blk_ptr[p];
+                        }
 
-                        if (p + 1 < s) {
-                            // Local MGS of w_blk[p] against q_blk[0..p] (<= 3 vectors in cache)
-                            double* qnext = q_blk_ptr[p + 1];
-                            std::copy_n(w_blk_ptr[p], N, qnext);
-                            const double nw = orthogonalizer_f.norm_det(qnext);
-                            for (int r_loc = 0; r_loc <= p; ++r_loc) {
-                                const double alpha =
-                                    orthogonalizer_f.dot_det(q_blk_ptr[r_loc], qnext);
-                                orthogonalizer_f.axpy_det(-alpha, q_blk_ptr[r_loc], qnext);
-                            }
-                            double nq = orthogonalizer_f.norm_det(qnext);
-                            if (nw > 0.0 && nq < kReorthRatio * nw) {
-                                for (int r_loc = 0; r_loc <= p; ++r_loc) {
-                                    const double alpha =
-                                        orthogonalizer_f.dot_det(q_blk_ptr[r_loc], qnext);
-                                    orthogonalizer_f.axpy_det(-alpha, q_blk_ptr[r_loc], qnext);
-                                }
-                                nq = orthogonalizer_f.norm_det(qnext);
-                            }
-                            if (!(nq > 1e-14 * nw) || !std::isfinite(nq)) {
-                                break;
-                            }
-                            const double inv_nq = 1.0 / nq;
+                        for (int p = 0; p < s; ++p) {
+                            eq.unscale(q_ptrs[p], u_tmp.data());
+                            op.apply_preconditioner(u_tmp.data(), z.data());
+                            // Round before applying L so that column k+p of L Z matches stored Z
+                            float* zj = Z.ensure_col(k + p);
+                            double* zd = z.data();
                             {
                                 [[maybe_unused]] const int nthreads =
                                     detail::omp_capped_team_size(op.num_threads());
 #pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && N >= 16384)
                                 for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(N);
                                      ++i) {
-                                    qnext[i] *= inv_nq;
+                                    zj[i] = static_cast<float>(zd[i]);
+                                    zd[i] = static_cast<double>(zj[i]);
                                 }
                             }
+                            op.apply_steady(z.data(), u_tmp.data());
+                            eq.scale(u_tmp.data(), w_blk_ptr[p]);
+                            ++matvecs;
+                            ++total_iter;
+                            ++actual_s;
+
+                            if (p + 1 < s && !orthogonalizer.next_direction(
+                                                 q_ptrs, p + 1, w_blk_ptr[p], q_blk_ptr[p + 1]))
+                                break;
                         }
-                    }
-                } else {
-                    const int s = std::min(kArnoldiBlockSize, m_cur - k);
-                    for (int p = 0; p < s; ++p) {
-                        const int aug_idx = (k + p) - m_arnoldi;
-                        const double* wp_aug = W_aug[static_cast<std::size_t>(aug_idx)].data();
-                        std::copy_n(wp_aug, N, w_blk_ptr[p]);
-                    }
-                    actual_s = s;
-                }
-
-                // Block orthogonalize W[0..actual_s-1] against V_f[0..k]
-                const int prev_cols = k + 1;
-                const bool severe_cancel = orthogonalizer_f.orthogonalize_block(
-                    V_f, prev_cols, w_blk_ptr, actual_s, block_C);
-                if (severe_cancel && actual_s > 1) {
-                    allow_blocking = false;
-                }
-
-                // Intra-block MGS against newly stored float32 V_f[k+1..k+p], Givens, and checks
-                for (int p = 0; p < actual_s; ++p) {
-                    const int col_idx = k + p;
-                    H.emplace_back(static_cast<std::size_t>(col_idx) + 2, 0.0);
-                    double* h_col = H[static_cast<std::size_t>(col_idx)].data();
-                    const double* c_p = block_C.data() + static_cast<std::size_t>(p) *
-                                                             static_cast<std::size_t>(prev_cols);
-                    std::copy_n(c_p, static_cast<std::size_t>(prev_cols), h_col);
-
-                    double* wp = w_blk_ptr[p];
-                    if (p > 0) {
-                        const double n0_loc = orthogonalizer_f.norm_det(wp);
-                        for (int r_loc = 0; r_loc < p; ++r_loc) {
-                            const float* vr = V_f.col(k + 1 + r_loc);
-                            const double coeff = orthogonalizer_f.dot_float_det(vr, wp);
-                            h_col[k + 1 + r_loc] = coeff;
-                            orthogonalizer_f.axpy_float(-coeff, vr, wp);
+                    } else {
+                        // Stored augmentation columns are always batched in FP32 mode.
+                        const int max_s = (low_precision || allow_blocking) ? kArnoldiBlockSize : 1;
+                        const int s = std::min(max_s, m_cur - k);
+                        for (int p = 0; p < s; ++p) {
+                            const int aug_idx = (k + p) - m_arnoldi;
+                            const double* wp_aug = W_aug[static_cast<std::size_t>(aug_idx)].data();
+                            std::copy_n(wp_aug, N, w_blk_ptr[p]);
                         }
-                        const double n1_loc = orthogonalizer_f.norm_det(wp);
-                        if (n0_loc > 0.0 && n1_loc < kReorthRatio * n0_loc) {
-                            for (int r_loc = 0; r_loc < p; ++r_loc) {
-                                const float* vr = V_f.col(k + 1 + r_loc);
-                                const double coeff = orthogonalizer_f.dot_float_det(vr, wp);
-                                h_col[k + 1 + r_loc] += coeff;
-                                orthogonalizer_f.axpy_float(-coeff, vr, wp);
+                        actual_s = s;
+                    }
+
+                    // Block orthogonalize W[0..actual_s-1] against V[0..k]
+                    const int prev_cols = k + 1;
+                    double norms[kArnoldiBlockSize]{};
+                    const bool severe_cancel = orthogonalizer.orthogonalize_block(
+                        V, prev_cols, w_blk_ptr, actual_s, block_C, norms);
+                    if (severe_cancel && actual_s > 1) {
+                        allow_blocking = false;
+                    }
+
+                    // Intra-block MGS against newly stored V[k+1..k+p], Givens, and checks
+                    for (int p = 0; p < actual_s; ++p) {
+                        const int col_idx = k + p;
+                        H.emplace_back(static_cast<std::size_t>(col_idx) + 2, 0.0);
+                        double* h_col = H[static_cast<std::size_t>(col_idx)].data();
+                        const double* c_p =
+                            block_C.data() +
+                            static_cast<std::size_t>(p) * static_cast<std::size_t>(prev_cols);
+                        std::copy_n(c_p, static_cast<std::size_t>(prev_cols), h_col);
+
+                        double* wp = w_blk_ptr[p];
+                        const T* previous[kArnoldiBlockSize]{};
+                        for (int col = 0; col < p; ++col)
+                            previous[col] = V.col(k + 1 + col);
+                        const auto local =
+                            orthogonalizer.project_local(previous, p, wp, norms[p], h_col + k + 1);
+                        if (!low_precision && local.severe) allow_blocking = false;
+                        const double h_next = local.norm;
+                        h_col[col_idx + 1] = h_next;
+
+                        const double denom = apply_givens_rotation(h_col, col_idx, cs, sn, g);
+
+                        j = col_idx + 1;
+                        const double cur_res = std::abs(g[static_cast<std::size_t>(j)]);
+                        if (!std::isfinite(g[static_cast<std::size_t>(j)]) ||
+                            !std::isfinite(h_next) || !std::isfinite(denom) ||
+                            cur_res / b_sc_norm <= inner_trigger_tol) {
+                            stop_cycle = true;
+                            break;
+                        }
+
+                        // Refresh the outer FP64 residual at the FP32 orthogonality floor.
+                        if (low_precision && cur_res <= kFloatBasisRefreshRatio * beta) {
+                            refresh_only = true;
+                            stop_cycle = true;
+                            break;
+                        }
+
+                        if (!rounding_floor_refine && j == m_arnoldi && total_iter < max_iter &&
+                            m_cur < m_cap) {
+                            if (cur_res / b_sc_norm > tol || cur_res > 0.02 * beta) {
+                                const int step_grow = std::min(m_init, m_cap - m_cur);
+                                m_cur += step_grow;
+                                m_arnoldi += step_grow;
                             }
                         }
-                    }
 
-                    const double h_next = orthogonalizer_f.norm_det(wp);
-                    h_col[col_idx + 1] = h_next;
-
-                    const double denom = apply_givens_rotation(h_col, col_idx, cs, sn, g);
-
-                    j = col_idx + 1;
-                    const double cur_res = std::abs(g[static_cast<std::size_t>(j)]);
-                    if (!std::isfinite(g[static_cast<std::size_t>(j)]) || !std::isfinite(h_next) ||
-                        !std::isfinite(denom) || cur_res / b_sc_norm <= inner_trigger_tol) {
-                        stop_cycle = true;
-                        break;
-                    }
-
-                    // Outer FP64 residual refresh when float32 basis approaches single-precision
-                    // orthogonality floor, so iterative refinement reaches tol <= 1e-9 / 1e-12.
-                    if (cur_res <= kFloatBasisRefreshRatio * beta) {
-                        refresh_only = true;
-                        stop_cycle = true;
-                        break;
-                    }
-
-                    if (!rounding_floor_refine && j == m_arnoldi && total_iter < max_iter &&
-                        m_cur < m_cap) {
-                        if (cur_res / b_sc_norm > tol || cur_res > 0.02 * beta) {
-                            const int step_grow = std::min(m_init, m_cap - m_cur);
-                            m_cur += step_grow;
-                            m_arnoldi += step_grow;
+                        if ((p + 1 < actual_s) || (j < m_cur && total_iter < max_iter)) {
+                            orthogonalizer.store_next(wp, h_next, V.ensure_col(j));
                         }
                     }
-
-                    if ((p + 1 < actual_s) || (j < m_cur && total_iter < max_iter)) {
-                        orthogonalizer_f.store_next(wp, h_next, V_f.ensure_col(j));
-                    }
                 }
-            }
+            };
+            if (use_float_basis)
+                blocked(V_f);
+            else
+                blocked(V_d);
         }
 
         // Back-substitution for upper-triangular H[0..j-1][0..j-1] y = g[0..j-1]
@@ -1637,7 +1274,7 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
             for (int i = 0; i < j_arn; ++i) {
                 axpy(y_sol[static_cast<std::size_t>(i)], V_d.col(i), z.data(), N);
             }
-            eq.unscale(z.data(), u_tmp.data(), N);
+            eq.unscale(z.data(), u_tmp.data());
             op.apply_preconditioner(u_tmp.data(), dx.data());
         }
         for (int i = m_arnoldi; i < j; ++i) {
@@ -1650,15 +1287,15 @@ void solve_gmres_impl(const Grid& grid, const LinearOperator& op, const double* 
         // One physical matvec per cycle provides both diagnostics and
         // the next pinned residual. No additional final matvec is needed.
         detail::eval_physical_and_pinned_residuals(
-            eq.w.data(), op, x_spec, b.data(), b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate,
-            w, use_unscaled ? u_tmp.data() : w, N, matvecs, phys_abs_res, phys_rel_res,
-            pinned_abs_res, pinned_rel_res, norm2);
+            eq.w, op, x_spec, b.data(), b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate, w,
+            use_unscaled ? u_tmp.data() : w, N, matvecs, phys_abs_res, phys_rel_res, pinned_abs_res,
+            pinned_rel_res, norm2);
         if (((!refresh_only || !use_unscaled) && pinned_rel_res <= tol) ||
             !std::isfinite(pinned_rel_res) || total_iter == max_iter) {
             break;
         }
         // The energy-scaled path has already placed the next residual in w.
-        if (use_unscaled) eq.scale(u_tmp.data(), w, N);
+        if (use_unscaled) eq.scale(u_tmp.data(), w);
 
         // LGMRES uses the difference of the old and new scaled residuals.
         if (k_aug > 0 && !rounding_floor_refine) {
@@ -1979,7 +1616,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
             while (j < m_arn && total_iter < max_iter) {
                 stored_next_v = false;
                 const double* vj = V.col(k_cur + j);
-                eq.unscale(vj, u_tmp, N);
+                eq.unscale(vj, u_tmp);
                 op.apply_preconditioner(u_tmp, z);
                 if (flexible) {
                     // Round before applying L so that column (k_cur + j) of L Z matches stored Z
@@ -1993,7 +1630,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
                     }
                 }
                 op.apply_steady(z, u_tmp);
-                eq.scale(u_tmp, w, N);
+                eq.scale(u_tmp, w);
                 ++matvecs;
                 ++total_iter;
 
@@ -2084,7 +1721,7 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
             for (int i = 0; i < j; ++i) {
                 axpy(y2[static_cast<std::size_t>(i)], V.col(i), z, N);
             }
-            eq.unscale(z, u_tmp, N);
+            eq.unscale(z, u_tmp);
             op.apply_preconditioner(u_tmp, dx);
             axpy(1.0, dx, x_spec, N);
         }
@@ -2092,14 +1729,14 @@ void solve_gcrodr_ex(const Grid& grid, const LinearOperator& op, const double* f
         // One physical matvec per cycle provides both diagnostics and
         // the next pinned residual. No additional final matvec is needed.
         detail::eval_physical_and_pinned_residuals(
-            eq.w.data(), op, x_spec, b, b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate, w,
+            eq.w, op, x_spec, b, b_norm, b_sc_norm, use_unscaled, pi0_off, pin_rate, w,
             use_unscaled ? u_tmp : w, N, matvecs, phys_abs_res, phys_rel_res, pinned_abs_res,
             pinned_rel_res, norm2);
         if (pinned_rel_res <= tol || !std::isfinite(pinned_rel_res) || total_iter == max_iter) {
             break;
         }
         // The energy-scaled path has already placed the next residual in w.
-        if (use_unscaled) eq.scale(u_tmp, w, N);
+        if (use_unscaled) eq.scale(u_tmp, w);
 
         std::copy_n(w, N, r);
         beta = use_unscaled ? norm2(r, N) : pinned_abs_res;
@@ -2235,10 +1872,9 @@ void solve_bicgstab_ex(const Grid& grid, const LinearOperator& op, const double*
     const double pin_rate = op.steady_pi0_pinning_rate();
 
     const detail::BicgstabKernelArgs args{
-        op,           N,        max_iter,  tol,         trigger_tol,     use_unscaled, pi0_off,
-        pin_rate,     b_norm,   b_sc_norm, eq.w.data(), eq.inv_w.data(), b.data(),     r_hat.data(),
-        r.data(),     p.data(), v.data(),  s.data(),    t.data(),        y.data(),     z.data(),
-        u_tmp.data(), x_spec,
+        op,       N,         max_iter, tol,      trigger_tol, use_unscaled, pi0_off,  pin_rate,
+        b_norm,   b_sc_norm, eq.w,     eq.inv_w, b.data(),    r_hat.data(), r.data(), p.data(),
+        v.data(), s.data(),  t.data(), y.data(), z.data(),    u_tmp.data(), x_spec,
     };
     const detail::BicgstabKernelResult res = detail::dispatch_solve_bicgstab_ex(args);
     const int phys_converged = (std::isfinite(res.phys_rel_res) && res.phys_rel_res <= tol) ? 1 : 0;
@@ -2276,16 +1912,14 @@ void compute_residual_diagnostics(const Grid& grid, const LinearOperator& op, co
     const std::size_t nm = static_cast<std::size_t>(grid.nmodes);
 
     const EquationScale eq(grid, op);
-    std::vector<double> r(N);
-    std::vector<double> r_sc(N);
-    std::vector<double> f_sc(N);
+    // The input residual and both scaled states are fully overwritten before use.
+    // Reuse the buffer for D_L f once the denominator is known.
+    AlignedPtr r = alloc_aligned_doubles(N);
+    AlignedPtr scaled = alloc_aligned_doubles(N);
 
-    op.apply(x_spec, r.data());
+    op.apply(x_spec, r.get());
     for (std::size_t i = 0; i < N; ++i)
         r[i] += f_spec[i];
-
-    eq.scale(r.data(), r_sc.data(), N);
-    eq.scale(f_spec, f_sc.data(), N);
 
     bool has_nonzero_f = false;
     for (std::size_t i = 0; i < N; ++i) {
@@ -2296,16 +1930,18 @@ void compute_residual_diagnostics(const Grid& grid, const LinearOperator& op, co
     }
 
     const double f_norm = norm2(f_spec, N);
-    const double f_sc_norm = norm2(f_sc.data(), N);
+    eq.scale(f_spec, scaled.get());
+    const double f_sc_norm = norm2(scaled.get(), N);
 
-    const double abs_unscaled = norm2(r.data(), N);
-    const double abs_scaled = norm2(r_sc.data(), N);
+    const double abs_unscaled = norm2(r.get(), N);
+    eq.scale(r.get(), scaled.get());
+    const double abs_scaled = norm2(scaled.get(), N);
 
     const std::size_t block3d = K * nm;
-    const double abs_vor = norm2(r_sc.data(), block3d);
-    const double abs_div = norm2(r_sc.data() + block3d, block3d);
-    const double abs_T = norm2(r_sc.data() + 2 * block3d, block3d);
-    const double abs_pi = norm2(r_sc.data() + 3 * block3d, nm);
+    const double abs_vor = norm2(scaled.get(), block3d);
+    const double abs_div = norm2(scaled.get() + block3d, block3d);
+    const double abs_T = norm2(scaled.get() + 2 * block3d, block3d);
+    const double abs_pi = norm2(scaled.get() + 3 * block3d, nm);
 
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const bool valid_f_sc = std::isfinite(f_sc_norm) && f_sc_norm > 0.0;
@@ -2357,33 +1993,33 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
         Lx.resize(N);
     }
 
-    int matvecs = 0;
-    if (nsteps > 0 && scheme == OPENLBM_SCHEME_RK4) {
-        auto& k1 = Lx;
-        std::vector<double> k2(N), k3(N), k4(N), tmp(N);
-        for (int step = 0; step < nsteps; ++step) {
-            op.apply(x.data(), k1.data());
-            if (f_spec) axpy(1.0, f_spec, k1.data(), N);
-
-            for (std::size_t i = 0; i < N; ++i)
-                tmp[i] = x[i] + 0.5 * dt * k1[i];
-            op.apply(tmp.data(), k2.data());
-            if (f_spec) axpy(1.0, f_spec, k2.data(), N);
-
-            for (std::size_t i = 0; i < N; ++i)
-                tmp[i] = x[i] + 0.5 * dt * k2[i];
-            op.apply(tmp.data(), k3.data());
-            if (f_spec) axpy(1.0, f_spec, k3.data(), N);
-
-            for (std::size_t i = 0; i < N; ++i)
-                tmp[i] = x[i] + dt * k3[i];
-            op.apply(tmp.data(), k4.data());
-            if (f_spec) axpy(1.0, f_spec, k4.data(), N);
-
-            const double dt6 = dt / 6.0;
-            for (std::size_t i = 0; i < N; ++i) {
-                x[i] += dt6 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+    long long matvecs = 0;
+    const bool rk4 = scheme == OPENLBM_SCHEME_RK4;
+    if (nsteps > 0 &&
+        detail::RestIntegrator::run(op, x.data(), f_spec, (x0_spec && !rk4) ? Lx.data() : nullptr,
+                                    dt, nsteps, rk4)) {
+        matvecs = (rk4 ? 4LL : 2LL) * nsteps;
+    } else if (nsteps > 0 && rk4) {
+        // Store only the current tendency, the RK4 sum and the next input.
+        // Consume f while forming each stage to avoid a separate axpy pass.
+        const int team = detail::omp_capped_team_size(op.num_threads());
+        std::vector<double> sum(N), tmp(N);
+        auto stage = [&]<int Stage>([[maybe_unused]] int nthreads) {
+            const auto size = static_cast<std::ptrdiff_t>(N);
+            op.apply(Stage == 0 ? x.data() : tmp.data(), Lx.data());
+            double* next = Stage == 3 ? x.data() : tmp.data();
+#pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && size >= 16384)
+            for (std::ptrdiff_t i = 0; i < size; ++i) {
+                const auto j = static_cast<std::size_t>(i);
+                const double v = f_spec ? Lx[j] + f_spec[j] : Lx[j];
+                next[j] = detail::rk4_update<Stage>(x[j], v, dt, sum[j]);
             }
+        };
+        for (int step = 0; step < nsteps; ++step) {
+            stage.template operator()<0>(team);
+            stage.template operator()<1>(team);
+            stage.template operator()<2>(team);
+            stage.template operator()<3>(team);
             matvecs += 4;
         }
     } else if (nsteps > 0) {
@@ -2506,7 +2142,9 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
             }
         }
         const int conv = all_finite ? 1 : 0;
-        fill_solve_info(info, conv, nsteps, matvecs, rel_res, abs_res,
+        const int reported_matvecs =
+            static_cast<int>(std::min<long long>(matvecs, std::numeric_limits<int>::max()));
+        fill_solve_info(info, conv, nsteps, reported_matvecs, rel_res, abs_res,
                         std::chrono::duration<double>(t1 - t0).count(), conv, rel_res, abs_res);
     }
 }

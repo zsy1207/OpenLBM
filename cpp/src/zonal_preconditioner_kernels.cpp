@@ -47,12 +47,20 @@ inline void accumulate_sources(int count, const R* c, const R* x, std::size_t st
     }
 }
 
-void solve_vor_temp(int m, const detail::ZonalApplyKernelContext& ctx, const float* vor_rhs,
-                    const float* temp_rhs, float* vor, float* temp, float* tmp) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+inline double largest_lane(__m256d v) noexcept {
+    const auto halves = _mm_max_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
+    return _mm_cvtsd_f64(_mm_max_sd(halves, _mm_unpackhi_pd(halves, halves)));
+}
+#endif
+
+template <int Rows>
+void solve_vor_temp_impl(int m, const detail::ZonalApplyKernelContext& ctx, const float* vor_rhs,
+                         const float* temp_rhs, float* vor, float* temp, float* tmp) noexcept {
     // In: right-hand sides (vor_rhs, temp_rhs); out: L_vor vor = vor_rhs,
     // L_T temp = temp_rhs - (i c) vor. Input and output buffers must not alias.
     const int Nm = ctx.T - m + 1;
-    const std::size_t ld = usz(split_ld(Nm));
+    const std::size_t ld = Rows == 0 ? usz(split_ld(Nm)) : Rows;
     const int len = static_cast<int>(ld);
     for (int k = 0; k < ctx.K; ++k) {
         const std::size_t level = ctx.level_offset[usz(m)] + usz(k) * ld * usz(Nm);
@@ -64,70 +72,45 @@ void solve_vor_temp(int m, const detail::ZonalApplyKernelContext& ctx, const flo
         split_gemv_assign(len, Nm, ctx.vor_inv + 2 * level, ld, vrhs, vrhs + ld, v, v + ld);
 
         const float* OPENLBM_RESTRICT c = ctx.vor_to_temp + level;
-        const float* OPENLBM_RESTRICT sr = trhs;
-        const float* OPENLBM_RESTRICT si = trhs + ld;
-        float* OPENLBM_RESTRICT tr = tmp;
-        float* OPENLBM_RESTRICT ti = tmp + ld;
+        // trhs - (i c) v. Visit four columns per pass, maintaining the original
+        // order of additions and subtractions for each entry.
+        std::copy_n(trhs, 2 * ld, tmp);
+        const auto update = [&]<int Columns>(int j) {
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#pragma omp simd
+#endif
+            for (int i = 0; i < len; ++i) {
+                float re = tmp[i], im = tmp[ld + i];
+                for (int q = 0; q < Columns; ++q) {
+                    const float a = c[usz(j + q) * ld + i];
+                    re += a * v[ld + j + q];
+                    im -= a * v[j + q];
+                }
+                tmp[i] = re;
+                tmp[ld + i] = im;
+            }
+        };
         int j = 0;
-        if (Nm >= 4) {
-            const float vr0 = v[0], vi0 = v[ld];
-            const float vr1 = v[1], vi1 = v[ld + 1];
-            const float vr2 = v[2], vi2 = v[ld + 2];
-            const float vr3 = v[3], vi3 = v[ld + 3];
-            const float* OPENLBM_RESTRICT c0 = c;
-            const float* OPENLBM_RESTRICT c1 = c + ld;
-            const float* OPENLBM_RESTRICT c2 = c + 2 * ld;
-            const float* OPENLBM_RESTRICT c3 = c + 3 * ld;
-#if defined(_OPENMP) && !defined(_MSC_VER)
-#pragma omp simd
-#endif
-            for (int i = 0; i < len; ++i) {
-                tr[i] = sr[i] + c0[i] * vi0 + c1[i] * vi1 + c2[i] * vi2 + c3[i] * vi3;
-                ti[i] = si[i] - c0[i] * vr0 - c1[i] * vr1 - c2[i] * vr2 - c3[i] * vr3;
-            }
-            j = 4;
-        } else {
-            const float vr0 = v[0], vi0 = v[ld];
-            const float* OPENLBM_RESTRICT c0 = c;
-#if defined(_OPENMP) && !defined(_MSC_VER)
-#pragma omp simd
-#endif
-            for (int i = 0; i < len; ++i) {
-                tr[i] = sr[i] + c0[i] * vi0;
-                ti[i] = si[i] - c0[i] * vr0;
-            }
-            j = 1;
-        }
-        for (; j + 4 <= Nm; j += 4) {
-            const float vr0 = v[j], vi0 = v[ld + usz(j)];
-            const float vr1 = v[j + 1], vi1 = v[ld + usz(j + 1)];
-            const float vr2 = v[j + 2], vi2 = v[ld + usz(j + 2)];
-            const float vr3 = v[j + 3], vi3 = v[ld + usz(j + 3)];
-            const float* OPENLBM_RESTRICT c0 = c + usz(j) * ld;
-            const float* OPENLBM_RESTRICT c1 = c0 + ld;
-            const float* OPENLBM_RESTRICT c2 = c0 + 2 * ld;
-            const float* OPENLBM_RESTRICT c3 = c0 + 3 * ld;
-#if defined(_OPENMP) && !defined(_MSC_VER)
-#pragma omp simd
-#endif
-            for (int i = 0; i < len; ++i) {
-                tr[i] = tr[i] + c0[i] * vi0 + c1[i] * vi1 + c2[i] * vi2 + c3[i] * vi3;
-                ti[i] = ti[i] - c0[i] * vr0 - c1[i] * vr1 - c2[i] * vr2 - c3[i] * vr3;
-            }
-        }
-        for (; j < Nm; ++j) {
-            const float vr = v[j];
-            const float vi = v[ld + usz(j)];
-            const float* OPENLBM_RESTRICT cj = c + usz(j) * ld;
-#if defined(_OPENMP) && !defined(_MSC_VER)
-#pragma omp simd
-#endif
-            for (int i = 0; i < len; ++i) {
-                tr[i] += cj[i] * vi;
-                ti[i] -= cj[i] * vr;
-            }
-        }
+        for (; j + 4 <= Nm; j += 4)
+            update.template operator()<4>(j);
+        for (; j < Nm; ++j)
+            update.template operator()<1>(j);
         split_gemv_assign(len, Nm, ctx.temp_inv + 2 * level, ld, tmp, tmp + ld, t, t + ld);
+    }
+}
+
+void solve_vor_temp(int m, const detail::ZonalApplyKernelContext& ctx, const float* vor_rhs,
+                    const float* temp_rhs, float* vor, float* temp, float* tmp) noexcept {
+    // Keep the leading dimension constant for the short, frequently used orders.
+    switch (split_ld(ctx.T - m + 1)) {
+    case 8:
+        return solve_vor_temp_impl<8>(m, ctx, vor_rhs, temp_rhs, vor, temp, tmp);
+    case 16:
+        return solve_vor_temp_impl<16>(m, ctx, vor_rhs, temp_rhs, vor, temp, tmp);
+    case 24:
+        return solve_vor_temp_impl<24>(m, ctx, vor_rhs, temp_rhs, vor, temp, tmp);
+    default:
+        return solve_vor_temp_impl<0>(m, ctx, vor_rhs, temp_rhs, vor, temp, tmp);
     }
 }
 
@@ -151,6 +134,7 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
     const double* hdiff_T = ctx.hdiff_rate + m;
     const double* hdiff_mom = ctx.hdiff_rate_mom + m;
     const double* G = ctx.grid.hydro_G.data();
+    const bool surface_first = ctx.grid.sigma_descending;
     const double* C = ctx.C_gw;
 
     // ---------------------------------------------------------------------------------
@@ -280,15 +264,42 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
             double* im = re + ldb;
             const double wr = sc.baroc[usz(l) * mat + 2 * j * ld + i];
             const double wi = sc.baroc[usz(l) * mat + 2 * j * ld + ld + i];
+            // For surface-first levels all rows beyond q share G[k,q].
+            // Carry their unscaled prefix, rebuilding when G[k,l] changes.
+            double prefix_r = 0.0, prefix_i = 0.0;
             for (int k = 0; k < K; ++k) {
                 const double* Gk = G + usz(k) * usz(K);
-                double sr = Gk[l] * wr;
-                double si = Gk[l] * wi;
-                for (int q = 0; q < K; ++q) {
+                const bool reuse = surface_first && k > 0 && k != l && k != l + 1;
+                double sr = reuse ? prefix_r : Gk[l] * wr;
+                double si = reuse ? prefix_i : Gk[l] * wi;
+                const auto add = [&](int q) {
                     const double gc = Gk[q] * C[usz(q) * usz(K) + usz(l)];
                     const double* t = sc.inv_T + usz(q) * mat + 2 * j * ld + i;
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 12) && defined(__AVX2__) &&           \
+    defined(__FMA__)
+                    // GCC evaluates the original q reduction in pairs with rounded products,
+                    // then contracts only the final unpaired term. Preserve that rounding.
+                    if (q < K - K % 2) {
+                        sr += __builtin_assoc_barrier(gc * t[0]);
+                        si += __builtin_assoc_barrier(gc * t[ld]);
+                        return;
+                    }
+                    sr = std::fma(gc, t[0], sr);
+                    si = std::fma(gc, t[ld], si);
+#else
                     sr += gc * t[0];
                     si += gc * t[ld];
+#endif
+                };
+                if (surface_first) {
+                    for (int q = reuse ? k - 1 : 0; q < k; ++q)
+                        add(q);
+                    prefix_r = sr;
+                    prefix_i = si;
+                    add(k);
+                } else {
+                    for (int q = k; q < K; ++q)
+                        add(q);
                 }
                 re[k] = lap[i] * sr;
                 im[k] = lap[i] * si;
@@ -330,7 +341,6 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
                                                : nullptr};
     double* dense = dense_guard.ptr;
     if (Ns > 0) {
-        std::fill_n(dense, dense_elems, 0.0);
         for (int l = 0; l < K; ++l) {
             for (int k = 0; k < K; ++k) {
                 for (int q = 0; q < K; ++q) {
@@ -344,14 +354,41 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
                     const std::size_t src = 2 * usz(j) * ld + usz(c) * ld;
                     double* part = col + usz(c) * lds;
                     const double* baroc = sc.baroc + usz(l) * mat + src;
+                    // All divergence rows are overwritten below. Initialize only
+                    // the pressure rows and padding in the recycled buffer.
+                    std::fill(part + usz(K) * usz(Ns), part + lds, 0.0);
                     const double* entry = sc.div_entry + usz(l) * mat + src;
+                    const double* inv = sc.inv_T + src;
+                    double* prefix = sc.work;
                     for (int k = 0; k < K; ++k) {
                         double* dst = part + usz(k) * usz(Ns);
-                        const double g_kl = G[usz(k) * usz(K) + usz(l)];
-                        for (int i = 0; i < Ns; ++i)
-                            dst[i] = g_kl * baroc[i];
-                        accumulate_sources(K, sc.coef + usz(k) * usz(K), sc.inv_T + src, mat, Ns,
-                                           dst);
+                        const double g = G[usz(k) * usz(K) + usz(l)];
+                        const double* coef = sc.coef + usz(k) * usz(K);
+                        const int q = (k / 4) * 4;
+                        if (!surface_first || k == l) {
+                            const int first = surface_first ? 0 : q;
+                            const int end = surface_first ? std::min(K, q + 4) : K;
+                            for (int i = 0; i < Ns; ++i)
+                                dst[i] = g * baroc[i];
+                            accumulate_sources(end - first, coef + first, inv + usz(first) * mat,
+                                               mat, Ns, dst);
+                        } else {
+                            // For surface-first sigma levels, G[k,q] is constant for k>q.
+                            // G[k,l] changes at l and l+1. Handle k=l above and
+                            // restart just after l. Extend by whole groups of four
+                            // to preserve the summation order in accumulate_sources.
+                            if (k == 0 || k == l + 1) {
+                                for (int i = 0; i < Ns; ++i)
+                                    prefix[i] = g * baroc[i];
+                                accumulate_sources(q, coef, inv, mat, Ns, prefix);
+                            } else if (k == q) {
+                                accumulate_sources(4, coef + q - 4, inv + usz(q - 4) * mat, mat, Ns,
+                                                   prefix);
+                            }
+                            std::copy_n(prefix, Ns, dst);
+                            accumulate_sources(std::min(4, K - q), coef + q, inv + usz(q) * mat,
+                                               mat, Ns, dst);
+                        }
                         for (int i = 0; i < Ns; ++i)
                             dst[i] *= lap[i];
                         if (k == l) {
@@ -365,6 +402,7 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
         }
         for (int j = 0; j < Ns; ++j) {
             double* re = dense + 2 * (usz(K) * usz(Ns) + usz(j)) * lds;
+            std::fill_n(re, 2 * lds, 0.0);
             double* im = re + lds;
             for (int k = 0; k < K; ++k) {
                 re[usz(k) * usz(Ns) + usz(j)] = -lap[j] * ctx.grid.pressure_r(k) * ctx.T0[usz(k)];
@@ -456,13 +494,27 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
     for (std::size_t i = 0; i < usz(dim); ++i) {
         sc.row_scale[i] = (sc.row_scale[i] > 0.0) ? 1.0 / sc.row_scale[i] : 1.0;
     }
-    float* lu = ctx.schur_lu + ctx.schur_offset[usz(m)];
+    float* lu = ctx.schur_lu + ctx.schur[usz(m)].matrix;
     for (std::size_t j = 0; j < usz(dim); ++j) {
         const double* re = dense + 2 * j * lds;
         const double* im = re + lds;
         double peak = 0.0;
-        for (std::size_t i = 0; i < usz(dim); ++i) {
-            peak = std::max(peak, sc.row_scale[i] * std::max(std::abs(re[i]), std::abs(im[i])));
+        std::size_t r = 0;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+        const auto mask = _mm256_set1_pd(-0.0);
+        __m256d pv = _mm256_setzero_pd();
+        for (; r + 4 <= usz(dim); r += 4) {
+            const auto ar = _mm256_andnot_pd(mask, _mm256_loadu_pd(re + r));
+            const auto ai = _mm256_andnot_pd(mask, _mm256_loadu_pd(im + r));
+            // The second operand wins on unordered input, matching std::max.
+            const auto ab = _mm256_max_pd(ai, ar);
+            pv = _mm256_max_pd(_mm256_mul_pd(ab, _mm256_loadu_pd(sc.row_scale + r)), pv);
+        }
+
+        peak = largest_lane(pv);
+#endif
+        for (; r < usz(dim); ++r) {
+            peak = std::max(peak, sc.row_scale[r] * std::max(std::abs(re[r]), std::abs(im[r])));
         }
         const double scale = (peak > 0.0) ? 1.0 / peak : 1.0;
         sc.col_scale[j] = scale;
@@ -479,12 +531,26 @@ void zonal_preconditioner_build_wavenumber(int m, const detail::ZonalBuildKernel
     // Release the transient FP64 dense scratch back to the pool before LU factorization.
     dense_guard.release();
     dense = nullptr;
-    const std::size_t scale_off = ctx.scale_offset[usz(m)];
+    const std::size_t scale_off = ctx.schur[usz(m)].scale;
     for (std::size_t i = 0; i < usz(dim); ++i) {
         ctx.schur_row[scale_off + i] = static_cast<float>(sc.row_scale[i]);
         ctx.schur_col[scale_off + i] = static_cast<float>(sc.col_scale[i]);
     }
-    split_lu_factor(dim, lu, lds, ctx.schur_perm + scale_off);
+    split_lu_factor(dim, lu, lds, ctx.schur_perm + scale_off, Ns);
+    if (dim >= kSchurMinDimension) {
+        // The dense FP64 buffer was returned before factorization. Reuse
+        // pool space for lossless packing of the existing float factors.
+        static_assert(sizeof(double) == 2 * sizeof(float));
+        ScopedDenseBuffer pack_guard{sc, sc.acquire_dense(sc.dense_pool, dense_elems / 2)};
+        // Try pairing only where SIMD can unpack it cheaply. The portable
+        // solver can still consume a table built by the vector kernel.
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+        const int span = Ns;
+#else
+        const int span = 0;
+#endif
+        ctx.schur[usz(m)].paired = pack_schur(dim, lu, lds, pack_guard.ptr, span);
+    }
 }
 
 void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ctx, const double* r,
@@ -517,11 +583,23 @@ void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ct
 
     // Narrow r / 2^e with 2^e close to max|r|, so that the magnitude of r does not matter
     double peak = 0.0;
-    for (int f = 0; f <= 3 * K; ++f) {
-        const double* src = r + usz(f) * nmodes + ridx;
-        for (int i = 0; i < 2 * Nm; ++i)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    __m256d pv = _mm256_setzero_pd();
+#endif
+    for (int fld = 0; fld <= 3 * K; ++fld) {
+        const double* src = r + usz(fld) * nmodes + ridx;
+        int i = 0;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+        // Keep the old maximum in the second operand to ignore NaNs as std::max does.
+        for (; i + 4 <= 2 * Nm; i += 4)
+            pv = _mm256_max_pd(_mm256_andnot_pd(_mm256_set1_pd(-0.), _mm256_loadu_pd(src + i)), pv);
+#endif
+        for (; i < 2 * Nm; ++i)
             peak = std::max(peak, std::abs(src[i]));
     }
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    peak = std::max(peak, largest_lane(pv));
+#endif
     int exponent = 0;
     if (std::isfinite(peak)) std::frexp(peak, &exponent);
     exponent = std::clamp(exponent, -1000, 1000);
@@ -553,14 +631,14 @@ void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ct
     // 1. Eliminate vor and T from the divergence equation
     solve_vor_temp(m, ctx, rhs_vor, rhs_temp, vor, temp, tmp);
     for (int k = 0; k < K; ++k) {
+        std::fill_n(tmp, 2 * ld, 0.0f);
+        accumulate_sources(K, ctx.hydro_G + usz(k) * usz(K), temp, 2 * ld, 2 * ld_i, tmp);
         for (int c = 0; c < 2; ++c) {
             const std::size_t part = usz(c) * ld;
-            std::fill_n(tmp, ld, 0.0f);
-            accumulate_sources(K, ctx.hydro_G + usz(k) * usz(K), temp + part, 2 * ld, ld_i, tmp);
             const float* OPENLBM_RESTRICT v = vor + usz(k) * 2 * ld + part;
             float* OPENLBM_RESTRICT d = div + usz(k) * 2 * ld + part;
             for (int i = 0; i < Nm; ++i)
-                d[i] += lap[i] * tmp[i];
+                d[i] += lap[i] * tmp[part + i];
             for (int i = 1; i < Nm; ++i)
                 d[i] -= cm[i] * v[i - 1];
             for (int i = 0; i + 1 < Nm; ++i)
@@ -628,8 +706,8 @@ void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ct
         const int Ns = ctx.n_schur - m + 1;
         const int dim = B * Ns;
         const std::size_t lds = usz(split_ld(dim));
-        const float* row = ctx.schur_row + ctx.scale_offset[usz(m)];
-        const float* col = ctx.schur_col + ctx.scale_offset[usz(m)];
+        const float* row = ctx.schur_row + ctx.schur[usz(m)].scale;
+        const float* col = ctx.schur_col + ctx.schur[usz(m)].scale;
         float* x = take(2 * lds);
         float* work = take(2 * lds);
         for (int c = 0; c < 2; ++c) {
@@ -640,8 +718,13 @@ void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ct
                     part[v * Ns + i] = row[v * Ns + i] * src[i];
             }
         }
-        split_lu_solve(dim, ctx.schur_lu + ctx.schur_offset[usz(m)], lds,
-                       ctx.schur_perm + ctx.scale_offset[usz(m)], x, x + lds, work, work + lds);
+        const float* lu = ctx.schur_lu + ctx.schur[usz(m)].matrix;
+        const int* perm = ctx.schur_perm + ctx.schur[usz(m)].scale;
+        if (dim >= kSchurMinDimension)
+            split_lu_solve<true>(dim, lu, lds, perm, x, x + lds, work, work + lds,
+                                 ctx.schur[usz(m)].paired ? Ns : 0);
+        else
+            split_lu_solve(dim, lu, lds, perm, x, x + lds, work, work + lds);
         for (int c = 0; c < 2; ++c) {
             const float* part = x + usz(c) * lds;
             for (int v = 0; v < B; ++v) {
@@ -673,15 +756,15 @@ void zonal_preconditioner_apply(int m, const detail::ZonalApplyKernelContext& ct
     // 3. Recover vor and T from the solved divergence
     for (int k = 0; k < K; ++k) {
         const std::size_t lev = usz(k) * 2 * ld;
+        std::fill_n(tmp, 2 * ld, 0.0f);
+        accumulate_sources(K, ctx.C_gw + usz(k) * usz(K), div, 2 * ld, 2 * ld_i, tmp);
         for (int c = 0; c < 2; ++c) {
             const std::size_t part = usz(c) * ld;
-            std::fill_n(tmp, ld, 0.0f);
-            accumulate_sources(K, ctx.C_gw + usz(k) * usz(K), div + part, 2 * ld, ld_i, tmp);
             const float* OPENLBM_RESTRICT d = div + lev + part;
             float* OPENLBM_RESTRICT rt = rhs_temp + lev + part;
             float* OPENLBM_RESTRICT rv = rhs_vor + lev + part;
             for (int i = 0; i < ld_i; ++i)
-                rt[i] -= tmp[i];
+                rt[i] -= tmp[part + i];
             for (int i = 1; i < Nm; ++i)
                 rv[i] += cm[i] * d[i - 1];
             for (int i = 0; i + 1 < Nm; ++i)

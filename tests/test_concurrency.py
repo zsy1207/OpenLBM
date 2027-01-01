@@ -779,12 +779,13 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
         mem_non_rest = reused.memory_bytes
         # Owned C API handle layout after releasing duplicate unpadded 3D BasicState buffers:
         # - BasicState retains only 4 2D buffers (ps, pi, dpi_dx, dpi_dy) = 4 * ngrid2d * 8.
-        # - LinearOperator allocates 7 cached 3D basic-state buffers (6*K + (K+1); bs_T_anom omitted)
-        #   + 6 pooled 3D scratch buffers (Fu/u_p, Fv/v_p, KE_p/vor_p, T_src/div_p, and
-        #   T_flux_x/T_p aliased in place) = (13K+1) * level_stride * 8.
-        # Subtract retained BasicState 2D allocations so they cannot mask workspace accounting.
+        # - The interleaved cache holds seven packed fields per level and
+        #   two 2D pressure gradients. Six level-strided grid buffers serve
+        #   both inputs and outputs of the column physics.
+        # Subtract retained BasicState 2D allocations before checking the pool.
         bs_non_rest_bytes = 4 * ngrid2d * 8
-        min_ws_3d_bytes = (13 * reused.nlev + 1) * level_stride * 8
+        cache_doubles = (7 * reused.nlev + 2) * ngrid2d
+        min_ws_3d_bytes = (cache_doubles + 6 * reused.nlev * level_stride) * 8
         assert (mem_non_rest - mem_rest) - bs_non_rest_bytes >= min_ws_3d_bytes
 
         # Separately verify lazy non-resting preconditioner warm growth on first steady solve.
@@ -1063,7 +1064,7 @@ with DryLBM(truncation=127, nlev=1, nlat=1024, nlon=2048, num_threads=1) as spec
 
 @pytest.mark.parametrize("headroom_kib", [64, 512, 1024])
 def test_multithreaded_spectral_scratch_allocation_failure_and_retry(headroom_kib: int) -> None:
-    """OpenMP worker get_scratch() bad_alloc returns C error instead of SIGABRT and recovers on retry."""
+    """Concurrent team scratch growth returns a C error on bad_alloc and recovers on retry."""
     script = f"""
 import concurrent.futures
 import ctypes
@@ -1075,10 +1076,17 @@ from openlbm import DryLBM
 
 rng = np.random.default_rng(6302)
 
-# Create T63/L2 (1024x128) with two workers (pre-seeds 2 ThreadScratch slots), plus a small T3/L2
-# two-worker handle to pre-warm both pool threads' OpenMP worker teams before tightening RLIMIT_AS.
-with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=2) as large, \\
-     DryLBM(truncation=3, nlev=2, num_threads=2) as small:
+# Create the automatic handle with one scratch slot. Each caller will
+# request two slots, forcing growth even if the two calls run serially.
+with (
+    DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=0) as large,
+    DryLBM(truncation=3, nlev=2, num_threads=2) as small,
+):
+    assert large.num_threads == 1
+    mem_before = large.memory_bytes
+    set_threads = large._lib.omp_set_num_threads
+    set_threads.argtypes = [ctypes.c_int]
+    set_threads.restype = None
     small_spec = rng.standard_normal((small.nlev, small.nmodes))
 
     spec_in = np.ascontiguousarray(
@@ -1094,6 +1102,8 @@ with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=2) as large,
     run_barrier = threading.Barrier(2, timeout=5.0)
 
     def warmup() -> None:
+        set_threads(2)
+        assert large.num_threads == 2
         warm_barrier.wait()
         assert np.all(np.isfinite(small.spec_to_grid_3d(small_spec)))
 
@@ -1119,13 +1129,16 @@ with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=2) as large,
             resource.setrlimit(resource.RLIMIT_AS, (soft_orig, hard_orig))
 
     failed = [(rc, err) for rc, err in res if rc != 0]
-    assert len(failed) > 0, f"expected std::bad_alloc under +{headroom_kib} KiB cap"
+    assert len(failed) == len(res) > 0, f"expected std::bad_alloc under +{headroom_kib} KiB cap"
     assert all("bad_alloc" in err for _, err in failed), (
         f"unexpected errors under +{headroom_kib} KiB cap: {{failed!r}}"
     )
 
-    # Retry on the active 2-worker OpenMP team after restoring RLIMIT_AS.
+    # Retry the same expansion after restoring RLIMIT_AS.
+    assert large.memory_bytes == mem_before
+    set_threads(2)
     grid_retry = large.spec_to_grid_3d(spec_in)
+    assert large.memory_bytes > mem_before
     assert np.all(np.isfinite(grid_retry))
     assert large._lib.openlbm_last_error(large._handle) == b""
 
@@ -1136,7 +1149,7 @@ with DryLBM(truncation=63, nlev=2, nlat=1024, nlon=128, num_threads=2) as large,
 """
     run_rlimit_as_subprocess(
         script,
-        env_overrides={"MALLOC_ARENA_MAX": "1"},
+        env_overrides={"OMP_NUM_THREADS": "1", "MALLOC_ARENA_MAX": "1"},
         failure_context=f"Multithreaded ThreadScratch retry subprocess failed for +{headroom_kib} KiB",
     )
 
@@ -1198,7 +1211,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
     sys.platform != "linux", reason="C++ operator new interposition test requires Linux"
 )
 def test_warmed_3d_apply_zero_alloc_and_tile_scratch_oom_retry(tmp_path: pathlib.Path) -> None:
-    """Warmed 3D apply() performs zero heap allocations and grows tile scratch transactionally on OOM."""
+    """Check 3D scratch rollback on OOM and zero allocations across warmed team sizes."""
     cpp_code = r"""
 #include "openlbm/grid.hpp"
 #include "openlbm/operator.hpp"
@@ -1369,11 +1382,11 @@ int main() {
     g_fail_countdown.store(-1, std::memory_order_seq_cst);
     ok &= require(spec_threw, "ensure_scratch_capacity threw bad_alloc under fault injection");
     ok &= require(spec.memory_bytes() == spec_mem_before, "spec.memory_bytes unchanged on transactional OOM");
-    spec.ensure_scratch_capacity(4);
-    ok &= require(spec.memory_bytes() > spec_mem_before, "spec.memory_bytes grew after retry");
 
 #ifdef _OPENMP
-    // 3. Raise thread count 1 -> 4 and inject OOM on each of the 4 tile vectors in ensure_tile_threads().
+    // 3. Raise the team size without reserving transform slots first.
+    // Inject OOM while the pooled ApplyScratch is leased. It must return
+    // to the pool unchanged even if the spectral team lease throws.
     const std::size_t op_mem_1thr = op.memory_bytes();
     for (int fail_idx = 0; fail_idx < 4; ++fail_idx) {
         omp_set_num_threads(4);
@@ -1385,7 +1398,7 @@ int main() {
             threw = true;
         }
         g_fail_countdown.store(-1, std::memory_order_seq_cst);
-        ok &= require(threw, "ensure_tile_threads threw bad_alloc on injected failure");
+        ok &= require(threw, "team scratch growth threw bad_alloc on injected failure");
         ok &= require(op.memory_bytes() == op_mem_1thr, "op.memory_bytes exact after transactional rollback");
 
         // Existing 1-thread scratch must remain usable with zero allocations.
@@ -1398,18 +1411,21 @@ int main() {
         ok &= require(rel_l2(y.data, y_ref.data) < 1e-12, "post-rollback 1-thread apply matches ref");
     }
 
-    // 4. Retry at 4 threads succeeds, accounts for all 4 tile buffers in memory_bytes(),
-    //    and subsequent warmed 4-thread apply() calls perform zero heap allocations.
+#endif
+    spec.ensure_scratch_capacity(4);
+    ok &= require(spec.memory_bytes() > spec_mem_before, "spec.memory_bytes grew after retry");
+
+#ifdef _OPENMP
+    // 4. Once spectral slots are available, even the first 4-thread apply
+    // must need no additional heap storage for the column physics.
     omp_set_num_threads(4);
+    g_alloc_count.store(0, std::memory_order_seq_cst);
+    g_count_allocs.store(true, std::memory_order_seq_cst);
     op.apply(x, y);
+    g_count_allocs.store(false, std::memory_order_seq_cst);
+    ok &= require(g_alloc_count.load(std::memory_order_seq_cst) == 0, "first 4-thread apply zero allocs");
     ok &= require(rel_l2(y.data, y_ref.data) < 1e-12, "4-thread retry apply matches ref");
-    const std::size_t K_sz = static_cast<std::size_t>(grid.nlev);
-    const std::size_t expected_tile_delta =
-        (4U - 1U) * (3U * K_sz + (K_sz + 1U)) * 64U * sizeof(double);
-    ok &= require(
-        op.memory_bytes() >= op_mem_1thr + expected_tile_delta,
-        "op.memory_bytes accounts for grown per-worker tile scratch"
-    );
+    ok &= require(op.memory_bytes() == op_mem_1thr, "no per-worker tile scratch retained");
 
     g_alloc_count.store(0, std::memory_order_seq_cst);
     g_count_allocs.store(true, std::memory_order_seq_cst);

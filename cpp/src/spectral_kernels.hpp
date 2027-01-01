@@ -2,26 +2,27 @@
 #define OPENLBM_SPECTRAL_KERNELS_HPP
 
 #include <cstddef>
+#include <memory>
 #include <vector>
 
 #include "cpu_dispatch.hpp"
+#include "latitude_batch.hpp"
 #include "openlbm/spectral.hpp"
 
 namespace openlbm {
 
 struct SpectralTransform::ThreadScratch {
-    std::vector<double> sA_re, sA_im, aA_re, aA_im; // [kVectorBatch * ((T+1) * nh + 8)]
-    std::vector<double> sB_re, sB_im, aB_re, aB_im; // [kVectorBatch * ((T+1) * nh + 8)]
-    std::vector<double> fft_buf0_re, fft_buf0_im;   // [nlon * kFftBatch]
-    std::vector<double> fft_buf1_re, fft_buf1_im;   // [nlon * kFftBatch]
-    std::vector<double> g_sym, g_asym;              // [nh]
-    std::vector<double> c_pack;                     // [8 * ((T+2)/2 + 1) * kVectorBatch]
+    static constexpr std::size_t kAlignment = 64;
+    // One aligned workspace for two sets of four Legendre panels, four FFT
+    // buffers, the symmetric/antisymmetric latitude vectors and packed modes.
+    std::vector<double> storage;
+    std::size_t panel_stride = 0, fft_stride = 0, lat_stride = 0;
 };
 
 namespace detail {
 
 struct SpectralKernelContext {
-    static constexpr int kFftBatch = 4;
+    static constexpr int kFftBatch = kLatitudeBatch;
     static constexpr int kVectorBatch = SpectralTransform::kVectorBatch;
     static constexpr int kScalarBatch = SpectralTransform::kScalarBatch;
 
@@ -49,6 +50,7 @@ struct SpectralKernelContext {
     const double* inv_a_cos_nh;
     const int* m_real_offset;
     const double* inv_lap;
+    bool interleaved = false;
 };
 
 struct SpectralScratchView {
@@ -70,11 +72,32 @@ struct SpectralScratchView {
 };
 
 inline SpectralScratchView make_scratch_view(SpectralTransform::ThreadScratch& sc) noexcept {
+    // init_scratch reserves one less than a cache line of alignment slack.
+    std::size_t space = sc.storage.size() * sizeof(double);
+    void* raw = sc.storage.data();
+    double* panels = static_cast<double*>(
+        std::align(SpectralTransform::ThreadScratch::kAlignment, sizeof(double), raw, space));
+    const auto p = sc.panel_stride;
+    const auto f = sc.fft_stride;
+    const auto l = sc.lat_stride;
+    double* fft = panels + 8 * p;
+    double* sym = fft + 4 * f;
     return SpectralScratchView{
-        sc.sA_re.data(),       sc.sA_im.data(),       sc.aA_re.data(),       sc.aA_im.data(),
-        sc.sB_re.data(),       sc.sB_im.data(),       sc.aB_re.data(),       sc.aB_im.data(),
-        sc.fft_buf0_re.data(), sc.fft_buf0_im.data(), sc.fft_buf1_re.data(), sc.fft_buf1_im.data(),
-        sc.g_sym.data(),       sc.g_asym.data(),      sc.c_pack.data(),
+        panels,
+        panels + p,
+        panels + 2 * p,
+        panels + 3 * p,
+        panels + 4 * p,
+        panels + 5 * p,
+        panels + 6 * p,
+        panels + 7 * p,
+        fft,
+        fft + f,
+        fft + 2 * f,
+        fft + 3 * f,
+        sym,
+        sym + l,
+        sym + 2 * l,
     };
 }
 

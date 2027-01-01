@@ -16,6 +16,9 @@
 #include "cpu_dispatch.hpp"
 #include "slab_basis.hpp"
 #include "solver_kernels.hpp"
+#if defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+bool test_schur_updates_avx2();
+#endif
 #endif
 
 namespace {
@@ -747,6 +750,38 @@ void test_float_basis_tile_kernel_parity() {
     }
 }
 
+void test_norm2_magnitudes() {
+    using openlbm::detail::dispatch_norm2;
+    using openlbm::detail::set_force_baseline_for_testing;
+
+    for (bool force_baseline : {true, false}) {
+        set_force_baseline_for_testing(force_baseline);
+        CHECK(dispatch_norm2(nullptr, 0) == 0.0);
+        for (int n : {2, 15, 16, 17, 31, 32, 33, 47, 64, 65}) {
+            std::vector<double> storage(n + 2, -0.0);
+            double* a = storage.data() + 1;
+            CHECK(dispatch_norm2(a, n) == 0.0);
+            CHECK(!std::signbit(dispatch_norm2(a, n)));
+            // The same 3-4-5 triangle exercises normal, overflow and underflow
+            // paths with the largest magnitude in every possible lane or tail.
+            for (int i = 0; i < n; ++i) {
+                const int j = (i + 1) % n;
+                for (const double scale : {1., std::ldexp(1., 700), std::ldexp(1., -700)}) {
+                    a[i] = -4 * scale;
+                    a[j] = 3 * scale;
+                    CHECK(dispatch_norm2(a, n) == 5 * scale);
+                }
+                a[i] = -std::numeric_limits<double>::infinity();
+                CHECK(dispatch_norm2(a, n) == std::numeric_limits<double>::infinity());
+                a[j] = std::numeric_limits<double>::quiet_NaN();
+                CHECK(std::isnan(dispatch_norm2(a, n)));
+                a[i] = a[j] = 0.0;
+            }
+        }
+    }
+    set_force_baseline_for_testing(false);
+}
+
 void test_double_basis_tile_kernel_parity() {
     using openlbm::detail::alloc_aligned_doubles;
     using openlbm::detail::dispatch_dot_basis_tile_s;
@@ -755,7 +790,7 @@ void test_double_basis_tile_kernel_parity() {
     using openlbm::detail::set_force_baseline_for_testing;
     using openlbm::detail::SlabBasis;
 
-    const std::size_t lengths[] = {1, 7, 17, 64, 65, 512, 513, 1029};
+    const std::size_t lengths[] = {1, 7, 17, 64, 65, 150, 512, 513, 1029};
     const int col_counts[] = {1, 2, 3, 4, 5, 7, 11, 12, 16, 23};
     constexpr int kMaxCols = 24;
     constexpr int kMaxS = 4;
@@ -876,10 +911,119 @@ void test_double_basis_tile_kernel_parity() {
                     CHECK(rel_l2_diff(out_def, W_ref[static_cast<std::size_t>(p)]) < 1e-13);
                     CHECK(rel_l2_diff(out_base, W_ref[static_cast<std::size_t>(p)]) < 1e-13);
                     CHECK(rel_l2_diff(out_def, out_base) < 1e-13);
+#if defined(__clang__) && !defined(_MSC_VER)
+                    if (openlbm::detail::use_avx2_fma()) {
+                        // Clang's scalar remainder in a four-column update rounds
+                        // each product. A norm check can miss changes in these lanes.
+                        for (std::size_t t = n - n % 4; t < n; ++t) {
+                            double expected = W_init[static_cast<std::size_t>(p)][t];
+                            for (int q = 0; q < count; ++q) {
+                                const double c = C_ref[static_cast<std::size_t>(p) * ncols +
+                                                       static_cast<std::size_t>(q)];
+                                if (q < count - count % 4) {
+                                    volatile double term = c * V.col(q)[t];
+                                    expected -= term;
+                                } else {
+                                    expected = std::fma(-c, V.col(q)[t], expected);
+                                }
+                            }
+                            CHECK(out_def[t] == expected);
+                        }
+                    }
+#endif
                 }
             }
         }
     }
+}
+
+void test_resting_btd_pairs() {
+    using namespace openlbm;
+    using detail::set_force_baseline_for_testing;
+    // Odd and even parity chains, including a lone degree, different LU
+    // row tails, and the real-only m=0 projection on recovery.
+    struct Case {
+        int t, k;
+    };
+    for (const auto [t, k] :
+         {Case{1, 1}, Case{2, 2}, Case{3, 5}, Case{8, 7}, Case{15, 12}, Case{21, 20}}) {
+        Config cfg = Config::make_default(t, k);
+        cfg.num_threads = 2;
+        const auto g = Grid::create(t, cfg.nlat, cfg.nlon, k, cfg.sigma.data(), cfg.radius,
+                                    cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+        SpectralTransform spec(g);
+        BasicState bs;
+        bs.allocate(g);
+        bs.is_rest = true;
+        bs.ps0 = g.p_ref;
+        bs.T0 = default_temperature_profile(g.sigma);
+        LinearOperator op(g, spec, cfg);
+        op.set_basic_state(bs);
+        const auto n = static_cast<std::size_t>(g.state_size);
+        std::vector<double> rhs(n), ref(n), result(n);
+        for (std::size_t i = 0; i < n; ++i)
+            rhs[i] = 1e-10 * std::sin(0.047 * static_cast<double>(i + 3));
+        set_force_baseline_for_testing(true);
+        op.apply_preconditioner(rhs.data(), ref.data());
+        set_force_baseline_for_testing(false);
+        op.apply_preconditioner(rhs.data(), result.data());
+        CHECK(std::memcmp(ref.data(), result.data(), n * sizeof(double)) == 0);
+        auto in_place = rhs;
+        op.apply_preconditioner(in_place.data(), in_place.data());
+        CHECK(std::memcmp(ref.data(), in_place.data(), n * sizeof(double)) == 0);
+    }
+}
+
+void test_cached_zonal_dispatch() {
+    using namespace openlbm;
+    using detail::set_force_baseline_for_testing;
+    // The first Schur block has 315 rows. Exercise multiple full panels, the
+    // partial last panel and different choices of packing for smaller orders.
+    Config cfg = Config::make_default(21, 14);
+    cfg.num_threads = 2;
+    cfg.pi_damping = 1e-6;
+    cfg.precond_max_bytes = std::size_t{64} << 20;
+    const Grid g = Grid::create(cfg.truncation, cfg.nlat, cfg.nlon, cfg.nlev, cfg.sigma.data(),
+                                cfg.radius, cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+    SpectralTransform spec(g);
+    BasicState bs;
+    bs.allocate(g);
+    bs.is_rest = false;
+    bs.ps0 = g.p_ref;
+    bs.T0 = default_temperature_profile(g.sigma);
+    for (int j = 0; j < g.nlat; ++j) {
+        for (int i = 0; i < g.nlon; ++i) {
+            const auto xy = static_cast<std::size_t>(j * g.nlon + i);
+            bs.ps[xy] = g.p_ref;
+            for (int k = 0; k < g.nlev; ++k) {
+                const auto idx = static_cast<std::size_t>(k * g.nlat * g.nlon) + xy;
+                bs.u[idx] = (10. + k) * g.coslat[j];
+                bs.abs_vor[idx] = g.coriolis[j];
+                bs.T[idx] = bs.T0[k];
+            }
+        }
+    }
+    const auto n = static_cast<std::size_t>(g.state_size);
+    std::vector<double> rhs(n), first(n), other(n), again(n);
+    for (std::size_t i = 0; i < n; ++i)
+        rhs[i] = 1e-10 * std::sin(0.047 * static_cast<double>(i + 1));
+    for (bool force : {true, false}) {
+        set_force_baseline_for_testing(force);
+        LinearOperator op(g, spec, cfg);
+        op.set_basic_state(bs);
+        op.apply_preconditioner(rhs.data(), first.data());
+        set_force_baseline_for_testing(!force);
+        op.apply_preconditioner(rhs.data(), other.data());
+        set_force_baseline_for_testing(force);
+        op.apply_preconditioner(rhs.data(), again.data());
+        auto in_place = rhs;
+        op.apply_preconditioner(in_place.data(), in_place.data());
+        CHECK(std::memcmp(first.data(), in_place.data(), n * sizeof(double)) == 0);
+        CHECK(std::memcmp(first.data(), again.data(), n * sizeof(double)) == 0);
+        // Both kernels apply the very same cached FP32 factors.
+        CHECK(rel_l2_diff(first, other) < 64 * std::numeric_limits<float>::epsilon());
+    }
+    set_force_baseline_for_testing(false);
 }
 
 void test_imex_schur_kernel_parity() {
@@ -892,7 +1036,7 @@ void test_imex_schur_kernel_parity() {
         VerticalScheme scheme;
     };
     // Cover single partial tile (T10: 2n+1 <= 21 < 64) and multi-tile batching
-    // (T42: 2n+1 = 85 > 64, exercising has_m0==true with B=63 and tail tiles B < 64)
+    // (T42: 2n+1 = 85 > 64, 63 active columns in the first tile and a partial tail)
     // across both SimmonsBurridge and ArakawaSuarez vertical schemes.
     const ImexCase cases[] = {
         {10, 5, VerticalScheme::SimmonsBurridge},
@@ -941,6 +1085,26 @@ void test_imex_schur_kernel_parity() {
         for (std::size_t m = 0; m < nm; ++m) {
             const std::size_t ip = 3 * K * nm + m;
             rhs[ip] = 1e-3 * std::sin(0.023 * static_cast<double>(ip + 1));
+        }
+
+        // Exercise Coriolis coupling across the 64-coefficient tile boundary
+        // and the short final orders. Compare fields separately so temperature
+        // cannot mask a wrong sign or lane swap in vorticity or divergence.
+        std::vector<double> tendency(N), reference(N);
+        op.apply(rhs.data(), tendency.data());
+        set_force_baseline_for_testing(true);
+        op.apply(rhs.data(), reference.data());
+        set_force_baseline_for_testing(false);
+        for (std::size_t field = 0; field < 4; ++field) {
+            const auto begin = field * K * nm;
+            const auto end = field == 3 ? N : begin + K * nm;
+            double diff = 0.0, norm = 0.0;
+            for (std::size_t i = begin; i < end; ++i) {
+                const double delta = tendency[i] - reference[i];
+                diff += delta * delta;
+                norm += reference[i] * reference[i];
+            }
+            CHECK(std::sqrt(diff) < 1e-12 * std::sqrt(norm));
         }
 
         // Standard positive alpha (Schur path) plus near-pole negative alphas that trigger
@@ -1117,6 +1281,9 @@ void test_legendre_analysis_level_slices() {
 } // namespace
 
 int main() {
+#if defined(OPENLBM_STATIC) && defined(OPENLBM_ENABLE_AVX2_DISPATCH)
+    if (openlbm::detail::use_avx2_fma()) CHECK(test_schur_updates_avx2());
+#endif
     test_legendre_analysis_level_slices();
 
     const bool env_requests_panels = env_requests_avx2_fma_analysis_panels();
@@ -1309,7 +1476,10 @@ int main() {
 
     test_gcrodr_restart_tile_kernel_parity();
     test_float_basis_tile_kernel_parity();
+    test_norm2_magnitudes();
     test_double_basis_tile_kernel_parity();
+    test_resting_btd_pairs();
+    test_cached_zonal_dispatch();
     test_imex_schur_kernel_parity();
 
     // Exercise the opted-in AVX2+FMA horizontal-reduction analysis panels and verify

@@ -100,27 +100,26 @@ int SpectralTransform::active_team_size(int work_items, int requested_threads) n
 }
 
 void SpectralTransform::init_scratch(ThreadScratch& sc) const {
+    static_assert(kFftBatch == detail::SpectralKernelContext::kFftBatch);
     const std::size_t level_stride =
         static_cast<std::size_t>(T_ + 1) * static_cast<std::size_t>(nh_) + 8;
     const std::size_t panel_sz = static_cast<std::size_t>(kVectorBatch) * level_stride;
-    sc.sA_re.assign(panel_sz, 0.0);
-    sc.sA_im.assign(panel_sz, 0.0);
-    sc.aA_re.assign(panel_sz, 0.0);
-    sc.aA_im.assign(panel_sz, 0.0);
-    sc.sB_re.assign(panel_sz, 0.0);
-    sc.sB_im.assign(panel_sz, 0.0);
-    sc.aB_re.assign(panel_sz, 0.0);
-    sc.aB_im.assign(panel_sz, 0.0);
     const std::size_t fft_buf_sz =
         static_cast<std::size_t>(nlon_) * static_cast<std::size_t>(kFftBatch);
-    sc.fft_buf0_re.assign(fft_buf_sz, 0.0);
-    sc.fft_buf0_im.assign(fft_buf_sz, 0.0);
-    sc.fft_buf1_re.assign(fft_buf_sz, 0.0);
-    sc.fft_buf1_im.assign(fft_buf_sz, 0.0);
-    sc.g_sym.assign(static_cast<std::size_t>(nh_), 0.0);
-    sc.g_asym.assign(static_cast<std::size_t>(nh_), 0.0);
     const std::size_t max_modes_per_parity = static_cast<std::size_t>((T_ + 2) / 2 + 1);
-    sc.c_pack.assign(8U * max_modes_per_parity * static_cast<std::size_t>(kVectorBatch), 0.0);
+    const std::size_t pack_sz = 8U * max_modes_per_parity * static_cast<std::size_t>(kVectorBatch);
+
+    // Power-of-two grids otherwise map corresponding lanes of each buffer
+    // onto the same cache sets. Stagger the aligned panels by one cache line
+    // and the four frequently exchanged FFT buffers by eight.
+    constexpr std::size_t line = ThreadScratch::kAlignment / sizeof(double);
+    const auto round_up = [](std::size_t n) { return (n + line - 1) / line * line; };
+    sc.panel_stride = round_up(panel_sz) + line;
+    sc.fft_stride = round_up(fft_buf_sz) + 8 * line;
+    sc.lat_stride = round_up(static_cast<std::size_t>(nh_));
+    const std::size_t elements =
+        8 * sc.panel_stride + 4 * sc.fft_stride + 2 * sc.lat_stride + pack_sz;
+    sc.storage.assign(elements + line - 1, 0.0);
 }
 
 void SpectralTransform::ensure_scratch_capacity(int num_threads) const {
@@ -556,17 +555,18 @@ make_kernel_ctx(const Grid& grid, int T, int nlat, int nh, int nlon, bool is_pow
     };
 }
 
-#define OPENLBM_SPECTRAL_CTX()                                                                     \
-    make_kernel_ctx(grid_, T_, nlat_, nh_, nlon_, is_pow2_nlon_, fft_stages_, stage_tw_re_,        \
-                    stage_tw_im_, even_offset_, odd_offset_, even_count_, odd_count_, P_even_,     \
-                    P_odd_, H_even_, H_odd_, w_half_nh_, w_vec_nh_, inv_a_cos_nh_)
-
 } // namespace
+
+detail::SpectralKernelContext SpectralTransform::kernel_context() const noexcept {
+    return make_kernel_ctx(grid_, T_, nlat_, nh_, nlon_, is_pow2_nlon_, fft_stages_, stage_tw_re_,
+                           stage_tw_im_, even_offset_, odd_offset_, even_count_, odd_count_,
+                           P_even_, P_odd_, H_even_, H_odd_, w_half_nh_, w_vec_nh_, inv_a_cos_nh_);
+}
 
 void SpectralTransform::g2s_2d_impl(const double* OPENLBM_RESTRICT grid_in,
                                     double* OPENLBM_RESTRICT spec_out,
                                     ThreadScratch& sc) const noexcept {
-    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto ctx = kernel_context();
     const auto sv = detail::make_scratch_view(sc);
     detail::dispatch_g2s_2d(ctx, grid_in, spec_out, sv);
 }
@@ -574,14 +574,14 @@ void SpectralTransform::g2s_2d_impl(const double* OPENLBM_RESTRICT grid_in,
 void SpectralTransform::s2g_2d_impl(const double* OPENLBM_RESTRICT spec_in,
                                     double* OPENLBM_RESTRICT grid_out,
                                     ThreadScratch& sc) const noexcept {
-    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto ctx = kernel_context();
     const auto sv = detail::make_scratch_view(sc);
     detail::dispatch_s2g_2d(ctx, spec_in, grid_out, sv);
 }
 
 void SpectralTransform::g2s_batch_impl(const double* grid_in, double* spec_out, int nlev,
                                        std::size_t grid_stride, ThreadScratch& sc) const noexcept {
-    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto ctx = kernel_context();
     const auto sv = detail::make_scratch_view(sc);
     detail::dispatch_g2s_batch(ctx, grid_in, spec_out, nlev, grid_stride, sv);
 }
@@ -589,14 +589,14 @@ void SpectralTransform::g2s_batch_impl(const double* grid_in, double* spec_out, 
 void SpectralTransform::g2s_batch_multi_impl(const double* const* grid_in, double* const* spec_out,
                                              int nfields, int nlev, std::size_t grid_stride,
                                              ThreadScratch& sc) const noexcept {
-    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto ctx = kernel_context();
     const auto sv = detail::make_scratch_view(sc);
     detail::dispatch_g2s_batch_multi(ctx, grid_in, spec_out, nfields, nlev, grid_stride, sv);
 }
 
 void SpectralTransform::s2g_batch_impl(const double* spec_in, double* grid_out, int nlev,
                                        std::size_t grid_stride, ThreadScratch& sc) const noexcept {
-    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto ctx = kernel_context();
     const auto sv = detail::make_scratch_view(sc);
     detail::dispatch_s2g_batch(ctx, spec_in, grid_out, nlev, grid_stride, sv);
 }
@@ -613,7 +613,7 @@ template <typename Fn> void SpectralTransform::with_scratch(Fn&& fn) const {
 void SpectralTransform::s2g_batch_multi_impl(const double* const* spec_in, double* const* grid_out,
                                              int nfields, int nlev, std::size_t grid_stride,
                                              ThreadScratch& sc) const noexcept {
-    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto ctx = kernel_context();
     const auto sv = detail::make_scratch_view(sc);
     detail::dispatch_s2g_batch_multi(ctx, spec_in, grid_out, nfields, nlev, grid_stride, sv);
 }
@@ -621,7 +621,7 @@ void SpectralTransform::s2g_batch_multi_impl(const double* const* spec_in, doubl
 void SpectralTransform::grad_2d_impl(const double* OPENLBM_RESTRICT f_spec,
                                      double* OPENLBM_RESTRICT df_dx, double* OPENLBM_RESTRICT df_dy,
                                      ThreadScratch& sc) const noexcept {
-    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto ctx = kernel_context();
     const auto sv = detail::make_scratch_view(sc);
     detail::dispatch_grad_2d(ctx, f_spec, df_dx, df_dy, sv);
 }
@@ -631,7 +631,7 @@ void SpectralTransform::vordiv_to_uv_2d_impl(const double* OPENLBM_RESTRICT vor_
                                              double* OPENLBM_RESTRICT u_grid,
                                              double* OPENLBM_RESTRICT v_grid,
                                              ThreadScratch& sc) const noexcept {
-    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto ctx = kernel_context();
     const auto sv = detail::make_scratch_view(sc);
     detail::dispatch_vordiv_to_uv_2d(ctx, vor_spec, div_spec, u_grid, v_grid, sv);
 }
@@ -640,7 +640,7 @@ void SpectralTransform::vordiv_to_uv_batch_impl(const double* vor_spec, const do
                                                 double* u_grid, double* v_grid, int nlev,
                                                 std::size_t grid_stride,
                                                 ThreadScratch& sc) const noexcept {
-    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto ctx = kernel_context();
     const auto sv = detail::make_scratch_view(sc);
     detail::dispatch_vordiv_to_uv_batch(ctx, vor_spec, div_spec, u_grid, v_grid, nlev, grid_stride,
                                         sv);
@@ -651,7 +651,7 @@ void SpectralTransform::curl_div_2d_impl(const double* OPENLBM_RESTRICT A_grid,
                                          double* OPENLBM_RESTRICT curl_spec,
                                          double* OPENLBM_RESTRICT div_spec,
                                          ThreadScratch& sc) const noexcept {
-    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto ctx = kernel_context();
     const auto sv = detail::make_scratch_view(sc);
     detail::dispatch_curl_div_2d(ctx, A_grid, B_grid, curl_spec, div_spec, sv);
 }
@@ -660,7 +660,7 @@ void SpectralTransform::curl_div_batch_impl(const double* A_grid, const double* 
                                             double* curl_spec, double* div_spec, int nlev,
                                             std::size_t grid_stride,
                                             ThreadScratch& sc) const noexcept {
-    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto ctx = kernel_context();
     const auto sv = detail::make_scratch_view(sc);
     detail::dispatch_curl_div_batch(ctx, A_grid, B_grid, curl_spec, div_spec, nlev, grid_stride,
                                     sv);
@@ -668,12 +668,10 @@ void SpectralTransform::curl_div_batch_impl(const double* A_grid, const double* 
 
 void SpectralTransform::zonal_projection_matrix_impl(int m, const double* g_lat, double* M_out,
                                                      ThreadScratch& sc) const noexcept {
-    const auto ctx = OPENLBM_SPECTRAL_CTX();
+    const auto ctx = kernel_context();
     const auto sv = detail::make_scratch_view(sc);
     detail::dispatch_zonal_projection_matrix(ctx, m, g_lat, M_out, sv);
 }
-
-#undef OPENLBM_SPECTRAL_CTX
 
 void SpectralTransform::g2s_2d(const double* OPENLBM_RESTRICT grid_in,
                                double* OPENLBM_RESTRICT spec_out) const {
@@ -866,11 +864,7 @@ std::size_t SpectralTransform::memory_bytes() const noexcept {
         bytes += vbytes(free_scratch_) + vbytes(owned_scratch_);
         for (const auto& sc_ptr : owned_scratch_) {
             const ThreadScratch& sc = *sc_ptr;
-            bytes += sizeof(ThreadScratch) + vbytes(sc.sA_re) + vbytes(sc.sA_im) +
-                     vbytes(sc.aA_re) + vbytes(sc.aA_im) + vbytes(sc.sB_re) + vbytes(sc.sB_im) +
-                     vbytes(sc.aB_re) + vbytes(sc.aB_im) + vbytes(sc.fft_buf0_re) +
-                     vbytes(sc.fft_buf0_im) + vbytes(sc.fft_buf1_re) + vbytes(sc.fft_buf1_im) +
-                     vbytes(sc.g_sym) + vbytes(sc.g_asym) + vbytes(sc.c_pack);
+            bytes += sizeof(ThreadScratch) + vbytes(sc.storage);
         }
     } catch (...) {
         // Maintain noexcept guarantee

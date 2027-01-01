@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -202,6 +203,60 @@ void verify_solve_imex_residual(const Grid& grid, const LinearOperator& op, doub
     CHECK(alias_err < 1e-14);
 }
 
+// Independent full-vector RK4 with four separate tendencies. Exercise both
+// the general stage fusion and the pipeline over neighbouring degrees.
+// Degree zero is advanced separately in a resting atmosphere. Each field
+// needs its own scale, since a missing vorticity mean can be invisible in
+// a whole-state norm dominated by temperature.
+void verify_means(const Grid& grid, const std::vector<double>& result,
+                  const std::vector<double>& expected) {
+    constexpr double tol = 64.0 * std::numeric_limits<double>::epsilon();
+    for (std::size_t i = 0; i < result.size(); i += grid.nmodes) {
+        CHECK(std::abs(result[i] - expected[i]) <= tol * std::abs(expected[i]));
+    }
+}
+
+void verify_rk4(const Grid& grid, const LinearOperator& op, const double* input,
+                const double* source, int steps) {
+    const auto n = static_cast<std::size_t>(grid.state_size);
+    constexpr double dt = 120.0;
+    std::vector<double> x(n), forcing(n), expected(n), tmp(n), k1(n), k2(n), k3(n), k4(n);
+    if (input) std::copy_n(input, n, x.begin());
+    if (source) std::copy_n(source, n, forcing.begin());
+    expected = x;
+    auto tendency = [&](const std::vector<double>& state, std::vector<double>& k) {
+        op.apply(state.data(), k.data());
+        for (std::size_t i = 0; i < n; ++i)
+            k[i] += forcing[i];
+    };
+    for (int step = 0; step < steps; ++step) {
+        tendency(expected, k1);
+        for (std::size_t i = 0; i < n; ++i)
+            tmp[i] = expected[i] + 0.5 * dt * k1[i];
+        tendency(tmp, k2);
+        for (std::size_t i = 0; i < n; ++i)
+            tmp[i] = expected[i] + 0.5 * dt * k2[i];
+        tendency(tmp, k3);
+        for (std::size_t i = 0; i < n; ++i)
+            tmp[i] = expected[i] + dt * k3[i];
+        tendency(tmp, k4);
+        for (std::size_t i = 0; i < n; ++i)
+            expected[i] += (dt / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+    }
+    tendency(expected, tmp);
+    auto& result = input ? x : forcing;
+    OpenLBMSolveInfo info{};
+    integrate_time(grid, op, input ? x.data() : nullptr, source ? forcing.data() : nullptr, dt,
+                   steps, OPENLBM_SCHEME_RK4, result.data(), &info);
+    CHECK(info.converged == 1);
+    CHECK(info.iterations == steps);
+    CHECK(info.matvecs == 4 * steps + 1);
+    CHECK(l2_rel_err(result, expected) < 1e-14);
+    verify_means(grid, result, expected);
+    const double residual = l2_norm(tmp);
+    CHECK(std::abs(info.abs_residual - residual) <= 1e-13 * std::max(residual, 1e-30));
+}
+
 void verify_case(int truncation, int nlev, bool is_3d, bool zero_rayleigh, bool also_test_null_x0,
                  const std::string& label,
                  VerticalScheme scheme = VerticalScheme::SimmonsBurridge) {
@@ -227,6 +282,8 @@ void verify_case(int truncation, int nlev, bool is_3d, bool zero_rayleigh, bool 
     const std::vector<double> rhs = make_synthetic_state(grid, 1.0, 0.013);
     const std::vector<double> x0 = make_synthetic_state(grid, 0.5, 0.017);
     const std::vector<double> f = make_synthetic_state(grid, 1e-4, 0.011);
+
+    if (is_3d) verify_rk4(grid, op, x0.data(), f.data(), 3);
 
     // 1. Direct residual check against apply_linear_gw
     verify_solve_imex_residual(grid, op, half_dt, rhs, label);
@@ -268,6 +325,102 @@ void verify_case(int truncation, int nlev, bool is_3d, bool zero_rayleigh, bool 
     run_traj_checks(x0.data(), label);
     if (also_test_null_x0) {
         run_traj_checks(nullptr, label + "-null-x0");
+    }
+}
+
+// Exercise the first and last valid order of every packed row, including
+// one-row blocks and missing predictor neighbours at both ends of the stencil.
+// At rest only neighbouring degrees at *the same order* can couple.
+// Excite alternating orders to test both sides of each order boundary,
+// including tiles starting inside an order and short final tiles.
+void verify_order_boundaries() {
+    constexpr int K = 5;
+    for (int T : {2, 3, 18, 19, 20, 23, 42, 47, 65}) {
+        Config cfg = Config::make_default(T, K);
+        const Grid grid = Grid::create(T, cfg.nlat, cfg.nlon, K, cfg.sigma.data(), cfg.radius,
+                                       cfg.omega, cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref);
+        SpectralTransform spec(grid);
+        const auto bs = make_rest_basic_state(grid);
+        const auto x = make_synthetic_state(grid, 0.5, 0.017);
+        std::vector<double> reference(x.size()), y(x.size());
+        for (int nt : {1, 4}) {
+            cfg.num_threads = nt;
+            LinearOperator op(grid, spec, cfg);
+            op.set_basic_state(bs);
+            op.apply(x.data(), y.data());
+            if (nt == 1) reference = y;
+            CHECK(reference == y);
+            for (int parity : {0, 1}) {
+                auto sparse = x;
+                auto expected = y;
+                for (int m = parity; m <= T; m += 2) {
+                    for (int level = 0; level < 3 * K + 1; ++level) {
+                        const int offset = level * grid.nmodes;
+                        const int begin = offset + grid.m_real_offset[m];
+                        const int end = offset + grid.m_real_offset[m + 1];
+                        std::fill(sparse.begin() + begin, sparse.begin() + end, 0.0);
+                        std::fill(expected.begin() + begin, expected.begin() + end, 0.0);
+                    }
+                }
+                std::vector<double> result(x.size());
+                op.apply(sparse.data(), result.data());
+                CHECK(result == expected);
+            }
+        }
+    }
+}
+
+void verify_rest_order_blocks() {
+    // Vary the final order block and the remaining lanes of the 3*K+1 means.
+    constexpr int cases[][2] = {{1, 1}, {2, 2},  {3, 3},  {4, 6},  {5, 5},  {6, 7},  {7, 6}, {8, 6},
+                                {9, 6}, {15, 6}, {16, 6}, {17, 6}, {19, 4}, {33, 6}, {34, 8}};
+    for (const auto& [truncation, K] : cases) {
+        Config cfg = Config::make_default(truncation, K);
+        if (truncation % 2 == 0) std::reverse(cfg.sigma.begin(), cfg.sigma.end());
+        if (truncation == 9) cfg.omega = 0.0;
+        if (truncation == 16) cfg.omega = -cfg.omega;
+        if (K == 1 || K == 6) {
+            std::fill(cfg.newtonian_T.begin(), cfg.newtonian_T.end(), 0.0);
+        } else {
+            cfg.rayleigh_vor.front() = cfg.rayleigh_div.back() = 0.0;
+            cfg.pi_damping = 3e-7;
+        }
+        const auto scheme =
+            truncation % 2 == 0 ? VerticalScheme::ArakawaSuarez : VerticalScheme::LegacyMidpoint;
+        Grid grid =
+            Grid::create(truncation, cfg.nlat, cfg.nlon, K, cfg.sigma.data(), cfg.radius, cfg.omega,
+                         cfg.gravity, cfg.r_gas, cfg.cp, cfg.p_ref, nullptr, scheme);
+        const auto bs = make_rest_basic_state(grid);
+        const auto x0 = make_synthetic_state(grid, 0.5, 0.017);
+        const auto f = make_synthetic_state(grid, 1e-4, 0.011);
+        SpectralTransform spec(grid);
+        for (int nt : {1, 4}) {
+            cfg.num_threads = nt;
+            LinearOperator op(grid, spec, cfg);
+            op.set_basic_state(bs);
+            for (int mode = 0; mode < 3; ++mode) {
+                auto initial = x0;
+                auto forcing = f;
+                const double* input = mode == 0 ? nullptr : initial.data();
+                const double* source = mode == 1 ? nullptr : forcing.data();
+                verify_rk4(grid, op, input, source, 1 + mode);
+                const int steps = 2 + mode;
+                std::vector<double> reference;
+                reference_integrate_semi_implicit(grid, op, input, source, 300.0, steps, reference);
+                // Publication must wait until the final read, even for aliased inputs.
+                auto& result = mode == 0 ? forcing : initial;
+                OpenLBMSolveInfo info{};
+                integrate_time(grid, op, input, source, 300.0, steps, OPENLBM_SCHEME_SEMI_IMPLICIT,
+                               result.data(), &info);
+                CHECK(info.converged == 1);
+                CHECK(info.iterations == steps);
+                CHECK(info.matvecs == 2 * steps + 1);
+                CHECK(l2_rel_err(result, reference) < 1e-13);
+                verify_means(grid, result, reference);
+                CHECK(std::isfinite(info.abs_residual));
+                CHECK(std::isfinite(info.rel_residual));
+            }
+        }
     }
 }
 
@@ -947,6 +1100,9 @@ int main() {
     // f_spec == nullptr, x0_spec == nullptr, and in-place aliasing
     verify_multithread_and_edge_parity(VerticalScheme::SimmonsBurridge, "SB-T42L20-mt");
     verify_multithread_and_edge_parity(VerticalScheme::ArakawaSuarez, "AS-T42L20-mt");
+
+    verify_order_boundaries();
+    verify_rest_order_blocks();
 
     // Memory footprint, alpha invalidation, and OpenMP thread resizing
     verify_memory_and_dynamic_resizing();
