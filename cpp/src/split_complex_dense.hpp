@@ -11,7 +11,6 @@
 // ld is a multiple of kPad; padding rows must hold zeros and may be swept freely.
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -908,6 +907,16 @@ inline __m256 schur_lane_mask(std::uint32_t bits, int h) noexcept {
 }
 #endif
 
+// GCC 10 in manylinux2014 has no std::bit_cast. Copy the representation
+// without type punning or floating-point conversion, including signed zeros.
+template <typename To, typename From> inline To schur_bits(const From& src) noexcept {
+    static_assert(sizeof(To) == sizeof(From));
+    static_assert(std::is_trivially_copyable_v<To> && std::is_trivially_copyable_v<From>);
+    To dst;
+    std::memcpy(&dst, &src, sizeof(dst));
+    return dst;
+}
+
 // Try combining two adjacent columns of a split-complex block. This is
 // lossless only if the omitted lanes are exact zeros. In a lower block
 // also require bit 30 of each retained float to be free (|L| < 2 for
@@ -951,8 +960,8 @@ bool try_pair_schur_tile(const float* a, std::size_t ld, std::byte*& dst, std::u
             }
 #else
             for (int h = 0; h < 32; ++h) {
-                auto v = std::bit_cast<std::uint32_t>(((lanes >> h) & 1U) ? y[h] : x[h]);
-                const auto z = std::bit_cast<std::uint32_t>(((lanes >> h) & 1U) ? x[h] : y[h]);
+                auto v = schur_bits<std::uint32_t>(((lanes >> h) & 1U) ? y[h] : x[h]);
+                const auto z = schur_bits<std::uint32_t>(((lanes >> h) & 1U) ? x[h] : y[h]);
                 if constexpr (Lower) {
                     if ((z & 0x7fffffffU) || (v & 0x40000000U)) return false;
                     v |= z >> 1;
@@ -1066,9 +1075,9 @@ inline const float* apply_paired_schur_tile(const float* OPENLBM_RESTRICT data, 
                     odd, (Even ? _mm256_blend_ps(z, a, 0xaa) : _mm256_blendv_ps(z, a, mask8)));
 #else
                 for (int u = 0; u < 8; ++u) {
-                    const auto v = std::bit_cast<std::uint32_t>(src[u]);
-                    const float a = std::bit_cast<float>(Lower ? v & ~0x40000000U : v);
-                    const float z = std::bit_cast<float>(Lower ? (v << 1) & 0x80000000U : 0U);
+                    const auto v = schur_bits<std::uint32_t>(src[u]);
+                    const float a = schur_bits<float>(Lower ? v & ~0x40000000U : v);
+                    const float z = schur_bits<float>(Lower ? (v << 1) & 0x80000000U : 0U);
                     const bool swap = (lanes >> (t + u)) & 1U;
                     even[u] = swap ? z : a;
                     odd[u] = swap ? a : z;
