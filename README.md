@@ -10,10 +10,10 @@ The spectral core provides GMRES and BiCGSTAB steady solvers, semi-implicit and 
 
 ## Installation
 
-Install [OpenLBM 1.1.0 from PyPI](https://pypi.org/project/openlbm/1.1.0/) in a Python virtual environment.
+If [PyPI](https://pypi.org/project/openlbm/) lists 1.1.1, install it in a Python virtual environment as shown below. Otherwise, use the matching verified wheel from the v1.1.1 GitHub Release when available (see direct installation below).
 
 ```bash
-python -m pip install openlbm
+python -m pip install "openlbm==1.1.1"
 openlbm info -T 7 -L 5
 ```
 
@@ -29,26 +29,26 @@ On **CentOS 7**, use a clean virtual environment with a compatible Python interp
 pip selects the `manylinux2014` wheel automatically. To require prebuilt packages for all dependencies, run the following commands.
 
 ```bash
-python -m pip install --only-binary=:all: "openlbm==1.1.0"
+python -m pip install --only-binary=:all: "openlbm==1.1.1"
 python -m pip check
 openlbm info -T 7 -L 5
 ```
 
-See the [offline installation guide](https://github.com/zsy1207/OpenLBM/blob/v1.1.0/docs/building-from-source.md#centos-7-x86-64-glibc-217) for machines without PyPI access. On macOS and Linux `aarch64`, pip builds from source using a C++20 compiler, OpenMP and CMake.
+See the [offline installation guide](https://github.com/zsy1207/OpenLBM/blob/v1.1.1/docs/building-from-source.md#centos-7-x86-64-glibc-217) for machines without PyPI access. On macOS and Linux `aarch64`, pip builds from source using a C++20 compiler, OpenMP and CMake.
 
 **Upgrading from 1.0.x?** Run `python -m pip install --upgrade openlbm`. Version 1.1.0 uses NetCDF for model files and removes GRIB support and the ecCodes dependency. See [Core I/O](#core-io) for the updated Python API.
 
-For direct installation, download and [verify the release files](https://github.com/zsy1207/OpenLBM/blob/v1.1.0/docs/release-verification.md) for your platform. Run the matching command in the download directory.
+For direct installation, download and [verify the release files](https://github.com/zsy1207/OpenLBM/blob/v1.1.1/docs/release-verification.md) for your platform. Run the matching command in the download directory.
 
 ```bash
 # Linux (x86_64, glibc >= 2.28)
-python3 -m pip install ./openlbm-1.1.0-py3-none-manylinux_2_28_x86_64.whl
+python3 -m pip install ./openlbm-1.1.1-py3-none-manylinux_2_28_x86_64.whl
 
 # CentOS 7 and Linux x86_64 with glibc 2.17–2.27 (CPython 3.10–3.13)
-python3 -m pip install ./openlbm-1.1.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+python3 -m pip install ./openlbm-1.1.1-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 
 # Windows (64-bit)
-python -m pip install ./openlbm-1.1.0-py3-none-win_amd64.whl
+python -m pip install ./openlbm-1.1.1-py3-none-win_amd64.whl
 ```
 
 For editable development from a local checkout (adding test, lint, and formatting tools):

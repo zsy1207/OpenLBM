@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "openlbm"
-version = "1.1.0"
+version = "1.1.1"
 description = "High-performance C++20/Python Dry Linear Baroclinic Model (LBM) with matrix-free Krylov solver and NetCDF I/O"
 readme = "README.md"
 license = {file = "LICENSE"}

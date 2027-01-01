@@ -4,7 +4,7 @@ Starting with 1.0.1, [the release workflow](../.github/workflows/release.yml) pu
 
 | Platform | Python | Wheel platform tag |
 | --- | --- | --- |
-| CentOS 7 and Linux x86-64 with glibc 2.17–2.27 | CPython 3.10–3.13 in 1.1.0, 3.10–3.12 in 1.0.1 | `manylinux_2_17_x86_64.manylinux2014_x86_64` |
+| CentOS 7 and Linux x86-64 with glibc 2.17–2.27 | CPython 3.10–3.13 since 1.1.0, 3.10–3.12 in 1.0.1 | `manylinux_2_17_x86_64.manylinux2014_x86_64` |
 | Linux x86-64 with glibc 2.28+ | 3.10+ | `manylinux_2_28_x86_64` |
 | Windows x86-64 | 3.10+ | `win_amd64` |
 

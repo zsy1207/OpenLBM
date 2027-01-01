@@ -32,19 +32,19 @@ You can also invoke CMake directly (`cmake -S . -B build && cmake --build build 
 
 #### Install from PyPI
 
-For OpenLBM 1.1.0, use a glibc 2.17-compatible **CPython 3.10–3.13**.
-For example, with Python 3.12 installed on the target machine, run
+For OpenLBM 1.1.1, use a glibc 2.17-compatible **CPython 3.10–3.13**.
+If 1.1.1 is not yet on PyPI, [verify and install the matching wheel](release-verification.md) from the v1.1.1 GitHub Release when available. Once 1.1.1 is on PyPI, run the following with Python 3.12 on the target machine:
 
 ```bash
 python3.12 -m venv "$HOME/openlbm-venv"
 . "$HOME/openlbm-venv/bin/activate"
-python -m pip install --only-binary=:all: "openlbm==1.1.0"
+python -m pip install --only-binary=:all: "openlbm==1.1.1"
 python -m pip check
 openlbm info -T 7 -L 5
 ```
 
 pip selects a `manylinux_2_17_x86_64.manylinux2014_x86_64` wheel for glibc
-2.17–2.27. Use `openlbm[aim]==1.1.0` for the optional SciPy solver.
+2.17–2.27. Use `openlbm[aim]==1.1.1` for the optional SciPy solver.
 Linux x86-64 systems with glibc 2.28+ prefer the modern wheel.
 
 #### Build the manylinux2014 wheel
