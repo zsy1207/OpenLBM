@@ -318,6 +318,21 @@ void advance_rest_impl(const detail::RestOrderBlock& block, double* scratch, con
         sweep.advance<false>(scratch, nullptr, initial_gw, dt, nsteps, factors);
 }
 
+#if defined(_MSC_VER) && defined(OPENLBM_ENABLE_AVX2_DISPATCH) && defined(__AVX2__)
+// MSVC emits out-of-line complex arithmetic helpers in .text$mn even
+// under code_seg. Its BTD solver already uses the scalar complex path.
+// Keep a single copy in the baseline object so that no code built with
+// /arch:AVX2 can escape .lbmavx2. The order sweep above remains dispatched.
+void factor_btd_impl(int K, Complex* block, int* piv, const detail::BtdPrevious& prev,
+                     const Complex* sub, double* scratch) noexcept {
+    baseline::factor_btd_impl(K, block, piv, prev, sub, scratch);
+}
+
+void solve_btd_blocks_impl(int n, int count, const Complex* lu, const int* piv, const Complex* rhs,
+                           Complex* out) noexcept {
+    baseline::solve_btd_blocks_impl(n, count, lu, piv, rhs, out);
+}
+#else
 namespace {
 // With K levels, B=K+1. The pressure row and column of the two off-diagonal
 // blocks vanish. Solve B_prev * W = diag(sup) in independent column tiles,
@@ -518,5 +533,7 @@ void solve_btd_blocks_impl(int n, int count, const Complex* lu, const int* piv, 
     for (int i = 0; i < count; ++i)
         solve_blocks<SingleBlock, 4>(n, lu + i * n * n, piv + i * n, rhs + i * n, out + i * n);
 }
+
+#endif
 
 } // namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE

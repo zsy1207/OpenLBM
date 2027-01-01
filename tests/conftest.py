@@ -262,14 +262,3 @@ class SessionCMakeBuild:
 def session_cmake_build(tmp_path_factory: pytest.TempPathFactory) -> SessionCMakeBuild:
     """Shared lazily-configured CMake build directory for C/C++ fallback tests."""
     return SessionCMakeBuild(tmp_path_factory.mktemp("openlbm_cmake_session"))
-
-
-def pytest_terminal_summary(terminalreporter) -> None:
-    """Expose failed assertions to the GitHub check even when logs are unavailable."""
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        return
-    for outcome in ("failed", "error"):
-        for report in terminalreporter.stats.get(outcome, ()):
-            detail = f"{report.nodeid}\n{report.longreprtext[-3000:]}"
-            escaped = detail.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-            terminalreporter.write_line(f"::error::{escaped}")

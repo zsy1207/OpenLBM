@@ -7,6 +7,3 @@
 #endif
 #define OPENLBM_KERNEL_NAMESPACE avx2
 #include "ordered_kernels.cpp"
-#if defined(_MSC_VER)
-#pragma code_seg()
-#endif
