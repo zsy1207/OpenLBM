@@ -33,13 +33,6 @@ endif()
 
 project(openlbm VERSION ${_openlbm_cmake_version} LANGUAGES CXX)
 
-# Surface Windows compiler diagnostics as build annotations on GitHub.
-if(MSVC AND DEFINED ENV{GITHUB_ACTIONS} AND PROJECT_IS_TOP_LEVEL AND NOT SKBUILD)
-    set(_annotations "${CMAKE_CURRENT_BINARY_DIR}/cpp-diagnostics.json")
-    file(WRITE "${_annotations}" [=[{"problemMatcher": [{"owner": "openlbm-cpp-build", "severity": "error", "pattern": [{"regexp": "^\\s*(.{0,380}?(?:fatal error|error C\\d{4}|error LNK\\d{4}|error:|error :|warning C\\d{4}|warning:|LNK\\d{4}:|CMake Error).{1,520})", "message": 1}]}]}]=])
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E echo "::add-matcher::${_annotations}")
-endif()
-
 # OpenLBM uses standard headers rather than C++20 modules. Disabling CMake's
 # automatic C++20 module dependency scanning avoids unnecessary scan steps and
 # prevents Ninja + GCC 14+/Clang from passing -fmodules-ts flags that make

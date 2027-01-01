@@ -310,15 +310,18 @@ public:
             return (sq > 0.0 && std::isfinite(sq)) ? std::sqrt(sq) : norm2(x, n_);
         };
         const auto project = [&](bool correction) {
+            // MSVC resolves OpenMP clauses outside the lambda's implicit this capture.
+            const auto size = n_;
+            const auto blocks = nblk_;
             [[maybe_unused]] const int team = detail::omp_capped_team_size(num_threads_);
             double alpha = 0.0;
             for (int q = 0; q <= count; ++q) {
                 const bool copy = q == 0 && source && !correction;
-#pragma omp parallel for num_threads(team) schedule(static) if (team > 1 && n_ >= 4096)
-                for (std::ptrdiff_t blk = 0; blk < nblk_; ++blk) {
+#pragma omp parallel for num_threads(team) schedule(static) if (team > 1 && size >= 4096)
+                for (std::ptrdiff_t blk = 0; blk < blocks; ++blk) {
                     const auto t = static_cast<std::size_t>(blk);
                     const std::size_t off = t * kBasisTileSize;
-                    const std::size_t len = std::min(kBasisTileSize, n_ - off);
+                    const std::size_t len = std::min(kBasisTileSize, size - off);
                     double* dst = x + off;
                     if (copy) {
                         std::copy_n(source + off, len, dst);
@@ -1999,10 +2002,10 @@ void integrate_time_ex(const Grid& grid, const LinearOperator& op, const double*
     } else if (nsteps > 0 && rk4) {
         // Store only the current tendency, the RK4 sum and the next input.
         // Consume f while forming each stage to avoid a separate axpy pass.
-        const auto size = static_cast<std::ptrdiff_t>(N);
         const int team = detail::omp_capped_team_size(op.num_threads());
         std::vector<double> sum(N), tmp(N);
         auto stage = [&]<int Stage>([[maybe_unused]] int nthreads) {
+            const auto size = static_cast<std::ptrdiff_t>(N);
             op.apply(Stage == 0 ? x.data() : tmp.data(), Lx.data());
             double* next = Stage == 3 ? x.data() : tmp.data();
 #pragma omp parallel for num_threads(nthreads) schedule(static) if (nthreads > 1 && size >= 16384)
