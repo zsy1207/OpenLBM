@@ -1149,6 +1149,7 @@ def test_windows_cmake_portable_x86_64_elevated_cxxflags(tmp_path: Path):
         "spectral_packed_avx2",
         "zonal_preconditioner_kernels_avx2",
         "operator_kernels_avx2",
+        "ordered_kernels_avx2",
         "solver_kernels_avx2",
     }
     assert sorted(obj.stem.removesuffix(".cpp") for obj in avx2_objs) == sorted(expected)

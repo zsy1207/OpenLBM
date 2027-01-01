@@ -114,11 +114,7 @@ struct OrderSweep : detail::RestOrderBlock {
             jobs[job] = {first_n + r, rhs + off, state + off};
         };
         auto solve = [&](int count) {
-#if defined(_MSC_VER)
-            detail::dispatch_solve_rest_orders(factors, width, m0, jobs, count, work);
-#else
             solve_rest_orders_impl(factors, width, m0, jobs, count, work);
-#endif
         };
         for (int step = 0; step < nsteps; ++step) {
             for (int r = 0; r < rows; ++r) {
@@ -296,11 +292,7 @@ struct OrderSweep : detail::RestOrderBlock {
                                  src,
                                  dst,
                                  levels};
-#if defined(_MSC_VER)
-            detail::dispatch_apply_rest_orders(op.physics, tile);
-#else
             apply_rest_orders_impl(op.physics, tile);
-#endif
         };
 
         if (factors) {
