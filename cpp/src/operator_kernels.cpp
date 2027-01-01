@@ -918,6 +918,16 @@ void lu_solve_multi_impl(int n, int B, const double* OPENLBM_RESTRICT LU,
     // Fixed row strides let the compiler keep a whole row of RHS values
     // in registers across elimination steps. The pivoted fallback
     // can still use arbitrary widths.
+#if defined(_MSC_VER) && !defined(__clang__)
+    // MSVC can emit the switch's jump table in the executable PE section.
+    // Keep the targets in read-only data so the ISA audit can decode every
+    // byte of both the baseline and AVX2 sections as instructions.
+    static constexpr decltype(&solve_tile<8>) by_width[] = {
+        &solve_tile<8>,  &solve_tile<16>, &solve_tile<24>, &solve_tile<32>,
+        &solve_tile<40>, &solve_tile<48>, &solve_tile<56>, &solve_tile<64>};
+    if (B >= 8 && B <= 64 && B % 8 == 0) return by_width[B / 8 - 1](n, B, LU, piv, rhs, x);
+    return solve_tile<0>(n, B, LU, piv, rhs, x);
+#else
     switch (B) {
     case 8:
         return solve_tile<8>(n, B, LU, piv, rhs, x);
@@ -938,6 +948,7 @@ void lu_solve_multi_impl(int n, int B, const double* OPENLBM_RESTRICT LU,
     default:
         return solve_tile<0>(n, B, LU, piv, rhs, x);
     }
+#endif
 }
 
 void add_hydrostatic_tile_impl(const Grid& grid, int B, double scale,
