@@ -3661,13 +3661,15 @@ void fft_inverse_batch(const detail::SpectralKernelContext& ctx, int jh0,
     } else {
         const int q = N / 4;
         const auto load = [&]<bool Active>(int m, int b) noexcept -> Pair {
-            if constexpr (Active) {
-                if constexpr (fused) return signs(m, b);
+            if constexpr (!Active) {
+                return {{V{}, V{}}, {V{}, V{}}};
+            } else if constexpr (fused) {
+                return signs(m, b);
+            } else {
                 return {{Lanes::load(buf0_re + m * B + b), Lanes::load(buf0_im + m * B + b)},
                         {Lanes::load(buf0_re + (N - m) * B + b),
                          Lanes::load(buf0_im + (N - m) * B + b)}};
             }
-            return {{V{}, V{}}, {V{}, V{}}};
         };
         // For p in the first quarter, bit j marks the retained mode p+j*q.
         // Elide inactive inputs while preserving the original operation and

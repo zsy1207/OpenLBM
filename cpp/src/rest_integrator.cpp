@@ -39,7 +39,8 @@ bool RestIntegrator::run(const LinearOperator& op, double* x, const double* forc
         const int k = grid.top_to_bot[p];
         const auto h = make_hydrostatic_level(grid, p, k, ctx.physics.T0[k]);
         levels[p] = {
-            k, grid.dsigma_tb[p], h.diag, h.full, h.c_pi, cfg.rayleigh_vor[k], cfg.rayleigh_div[k]};
+            k, grid.dsigma_tb[p], h.diag, h.full, h.c_pi, cfg.rayleigh_vor[k], cfg.rayleigh_div[k],
+            {}};
     }
 
     auto integrate = [&](const RestImexFactors* factors) {

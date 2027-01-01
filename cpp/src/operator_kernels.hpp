@@ -99,6 +99,7 @@ struct alignas(64) RestLevel {
     double ds;
     double diag, full, c_pi;
     double rayleigh_vor, rayleigh_div;
+    std::byte padding[sizeof(double)]; // complete the cache line explicitly
 };
 
 // A horizontal slice through all levels. The public state holds contiguous

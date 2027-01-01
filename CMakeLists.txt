@@ -205,10 +205,7 @@ if(_openlbm_enable_avx2_dispatch)
     endif()
     # Match the separate products and sums of the portable BTD and
     # time-stepping code. Other dispatched kernels keep contraction enabled.
-    if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        set_property(SOURCE cpp/src/ordered_kernels_avx2.cpp APPEND PROPERTY
-            COMPILE_OPTIONS "/clang:-ffp-contract=off")
-    elseif(NOT MSVC)
+    if(NOT MSVC)
         set_property(SOURCE cpp/src/ordered_kernels_avx2.cpp APPEND PROPERTY
             COMPILE_OPTIONS "-ffp-contract=off")
     endif()
