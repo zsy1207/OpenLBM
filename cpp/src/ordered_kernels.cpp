@@ -114,7 +114,11 @@ struct OrderSweep : detail::RestOrderBlock {
             jobs[job] = {first_n + r, rhs + off, state + off};
         };
         auto solve = [&](int count) {
+#if defined(_MSC_VER)
+            detail::dispatch_solve_rest_orders(factors, width, m0, jobs, count, work);
+#else
             solve_rest_orders_impl(factors, width, m0, jobs, count, work);
+#endif
         };
         for (int step = 0; step < nsteps; ++step) {
             for (int r = 0; r < rows; ++r) {
@@ -292,7 +296,11 @@ struct OrderSweep : detail::RestOrderBlock {
                                  src,
                                  dst,
                                  levels};
+#if defined(_MSC_VER)
+            detail::dispatch_apply_rest_orders(op.physics, tile);
+#else
             apply_rest_orders_impl(op.physics, tile);
+#endif
         };
 
         if (factors) {
@@ -318,21 +326,6 @@ void advance_rest_impl(const detail::RestOrderBlock& block, double* scratch, con
         sweep.advance<false>(scratch, nullptr, initial_gw, dt, nsteps, factors);
 }
 
-#if defined(_MSC_VER) && defined(OPENLBM_ENABLE_AVX2_DISPATCH) && defined(__AVX2__)
-// MSVC emits out-of-line complex arithmetic helpers in .text$mn even
-// under code_seg. Its BTD solver already uses the scalar complex path.
-// Keep a single copy in the baseline object so that no code built with
-// /arch:AVX2 can escape .lbmavx2. The order sweep above remains dispatched.
-void factor_btd_impl(int K, Complex* block, int* piv, const detail::BtdPrevious& prev,
-                     const Complex* sub, double* scratch) noexcept {
-    baseline::factor_btd_impl(K, block, piv, prev, sub, scratch);
-}
-
-void solve_btd_blocks_impl(int n, int count, const Complex* lu, const int* piv, const Complex* rhs,
-                           Complex* out) noexcept {
-    baseline::solve_btd_blocks_impl(n, count, lu, piv, rhs, out);
-}
-#else
 namespace {
 // With K levels, B=K+1. The pressure row and column of the two off-diagonal
 // blocks vanish. Solve B_prev * W = diag(sup) in independent column tiles,
@@ -533,7 +526,5 @@ void solve_btd_blocks_impl(int n, int count, const Complex* lu, const int* piv, 
     for (int i = 0; i < count; ++i)
         solve_blocks<SingleBlock, 4>(n, lu + i * n * n, piv + i * n, rhs + i * n, out + i * n);
 }
-
-#endif
 
 } // namespace openlbm::kernels::OPENLBM_KERNEL_NAMESPACE

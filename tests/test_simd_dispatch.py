@@ -1138,12 +1138,20 @@ def test_windows_cmake_portable_x86_64_elevated_cxxflags(tmp_path: Path):
     built_dll = next((p for p in candidates if p.is_file()), None)
     assert built_dll is not None, f"Missing built openlbm.dll in {candidates}"
 
-    # Verify all 7 AVX2 COFF object files emit executable bytes strictly in .lbmavx2
+    # Verify all AVX2 COFF object files emit executable bytes strictly in .lbmavx2
     # (zero executable bytes leaked into .text/.text$*).
     avx2_objs = sorted(build_dir.rglob("*_avx2.cpp.obj"))
     if not avx2_objs:
         avx2_objs = sorted(build_dir.rglob("*_avx2.obj"))
-    assert len(avx2_objs) == 7, f"Expected 7 AVX2 COFF objects, found {avx2_objs}"
+    expected = {
+        "spectral_kernels_avx2",
+        "spectral_panels_avx2",
+        "spectral_packed_avx2",
+        "zonal_preconditioner_kernels_avx2",
+        "operator_kernels_avx2",
+        "solver_kernels_avx2",
+    }
+    assert sorted(obj.stem.removesuffix(".cpp") for obj in avx2_objs) == sorted(expected)
     for obj_path in avx2_objs:
         sec_sizes = _coff_exec_section_sizes(obj_path)
         avx2_bytes = sum(

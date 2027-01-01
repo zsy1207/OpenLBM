@@ -132,9 +132,11 @@ if(_openlbm_enable_avx2_dispatch)
         cpp/src/spectral_packed_avx2.cpp
         cpp/src/zonal_preconditioner_kernels_avx2.cpp
         cpp/src/operator_kernels_avx2.cpp
-        cpp/src/ordered_kernels_avx2.cpp
-        cpp/src/solver_kernels_avx2.cpp
     )
+    if(NOT MSVC)
+        list(APPEND _openlbm_avx2_sources cpp/src/ordered_kernels_avx2.cpp)
+    endif()
+    list(APPEND _openlbm_avx2_sources cpp/src/solver_kernels_avx2.cpp)
     list(APPEND _openlbm_sources ${_openlbm_avx2_sources})
     set_property(SOURCE ${_openlbm_baseline_sources} APPEND PROPERTY
         COMPILE_DEFINITIONS "OPENLBM_PORTABLE_BASELINE_TU=1"
