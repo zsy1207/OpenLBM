@@ -468,9 +468,16 @@ void solve_blocks(int n, const Complex* OPENLBM_RESTRICT lu, const int* OPENLBM_
     // the small triangle. Each row still visits increasing j.
     int first = 0;
     for (; first + Rows <= n; first += Rows) {
+#if defined(_MSC_VER)
+        // Directly initialize the four complex entries. Default construction
+        // emits an MSVC array helper outside the selected code section.
+        static_assert(Rows == 4);
+        Value y[Rows] = {start(first), start(first + 1), start(first + 2), start(first + 3)};
+#else
         Value y[Rows];
         for (int i = 0; i < Rows; ++i)
             y[i] = start(first + i);
+#endif
         for (int j = 0; j < first; ++j) {
             const Value v = get(j);
             for (int i = 0; i < Rows; ++i)

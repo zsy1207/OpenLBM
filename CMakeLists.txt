@@ -971,34 +971,3 @@ else()
         )
     endif()
 endif()
-
-if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND DEFINED ENV{GITHUB_ACTIONS} AND PROJECT_IS_TOP_LEVEL AND NOT SKBUILD)
-    set(_coff_report "${CMAKE_CURRENT_BINARY_DIR}/report_coff.py")
-    file(WRITE "${_coff_report}" [=[
-from pathlib import Path
-from struct import unpack_from
-
-for p in Path("CMakeFiles/openlbm.dir").rglob("*_avx2.cpp.obj"):
-    data = p.read_bytes()
-    machine, nsec, _, off, count, opt, _ = unpack_from("<HHIIIHH", data)
-    if machine != 0x8664:
-        continue
-    extra = {}
-    for k in range(nsec):
-        name, _, _, size, ptr, _, _, _, _, flags = unpack_from("<8sIIIIIIHHI", data, 20 + opt + 40*k)
-        if size and flags & 0x20000000 and not name.startswith(b".lbmavx2"):
-            extra[k+1] = [name.rstrip(b"\0").decode(), size, data[ptr:ptr+min(size,84)].hex()]
-    i = 0
-    while i < count:
-        raw, value, section, typ, cls, aux = unpack_from("<8sIhHBB", data, off+18*i)
-        if section in extra and (typ or cls == 2):
-            if raw.startswith(b"\0\0\0\0"):
-                start = off + 18*count + unpack_from("<I", raw, 4)[0]
-                raw = data[start:data.index(b"\0", start)]
-            extra[section].append(raw.rstrip(b"\0").decode("utf8", "replace")[:450])
-        i += 1 + aux
-    print(f"::warning::{p.name} extra sections {str(extra)[:1700]}")
-]=])
-    add_custom_command(TARGET openlbm POST_BUILD
-        COMMAND python "${_coff_report}" VERBATIM)
-endif()

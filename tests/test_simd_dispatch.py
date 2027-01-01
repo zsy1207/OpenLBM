@@ -1153,6 +1153,7 @@ def test_windows_cmake_portable_x86_64_elevated_cxxflags(tmp_path: Path):
         "solver_kernels_avx2",
     }
     assert sorted(obj.stem.removesuffix(".cpp") for obj in avx2_objs) == sorted(expected)
+    misplaced = {}
     for obj_path in avx2_objs:
         sec_sizes = _coff_exec_section_sizes(obj_path)
         avx2_bytes = sum(
@@ -1166,10 +1167,9 @@ def test_windows_cmake_portable_x86_64_elevated_cxxflags(tmp_path: Path):
             if sz > 0 and not (name == ".lbmavx2" or name.startswith(".lbmavx2$"))
         }
         assert avx2_bytes > 0, f"Expected .lbmavx2 code in {obj_path}, got {sec_sizes}"
-        assert not non_avx2_bytes, (
-            f"AVX2 object {obj_path.name} emitted executable bytes outside .lbmavx2: "
-            f"{non_avx2_bytes}"
-        )
+        if non_avx2_bytes:
+            misplaced[obj_path.name] = non_avx2_bytes
+    assert not misplaced, f"AVX2 objects emitted executable bytes outside .lbmavx2: {misplaced}"
 
     # Standalone -DSKBUILD=OFF builds use dynamic CRT (/MD), where MSVC still
     # statically links msvcrt/msvcprt vectorized_algorithms into .text while

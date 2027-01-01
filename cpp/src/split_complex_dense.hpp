@@ -720,7 +720,12 @@ bool split_lu_factor(int n, R* a, std::size_t ld, int* perm,
         }
     };
     bool ok = true;
-    std::pair<int, int> swaps[kSplitBlock];
+    // Only the first 'touched' swaps are read. A trivial record also keeps
+    // MSVC from emitting an array constructor outside the AVX2 code section.
+    struct RowSwap {
+        int left, right;
+    };
+    RowSwap swaps[kSplitBlock];
     R tr[kSplitBlock], ti[kSplitBlock];
     const int nrow = static_cast<int>(ld);
     for (int i = 0; i < n; ++i)
