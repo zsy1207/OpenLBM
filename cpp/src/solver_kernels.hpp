@@ -2,12 +2,65 @@
 #define OPENLBM_SOLVER_KERNELS_HPP
 
 #include <cstddef>
+#include <vector>
 
 #include "cpu_dispatch.hpp"
 #include "openlbm/operator.hpp"
 #include "slab_basis.hpp"
 
 namespace openlbm::detail {
+
+// Momentum weights depend on level, degree and whether m is zero. At
+// positive order, each row is a suffix of the m=1 row of (Re, Im) pairs.
+// T and pi have only one weight per order class.
+struct EquationWeights {
+    struct OrderWeights {
+        double zonal, nonzonal;
+    };
+    const Grid& grid;
+    const std::size_t pitch;
+    std::vector<double> momentum;
+    std::vector<OrderWeights> scalar; // K temperature levels followed by pi
+
+    explicit EquationWeights(const Grid& g)
+        : grid(g), pitch(static_cast<std::size_t>(3 * g.T + 1)), momentum(g.nlev * pitch),
+          scalar(static_cast<std::size_t>(g.nlev + 1)) {}
+};
+
+// Only pointwise operations. In the residual case subtract may be out itself.
+template <bool Residual>
+static inline void scale_field(const EquationWeights& weights, int field, const double* in,
+                               double* out, const double* subtract = nullptr) noexcept {
+    const auto& grid = weights.grid;
+    const int K = grid.nlev;
+    const int T = grid.T;
+    const auto off = static_cast<std::size_t>(field) * grid.nmodes;
+    auto value = [&](int i) {
+        if constexpr (Residual)
+            return in[off + i] - subtract[off + i];
+        else
+            return in[off + i];
+    };
+    if (field < 2 * K) {
+        const int k = field < K ? field : field - K;
+        const double* row = weights.momentum.data() + static_cast<std::size_t>(k) * weights.pitch;
+        for (int i = 0; i <= T; ++i)
+            out[off + i] = row[i] * value(i);
+        for (int m = 1; m <= T; ++m) {
+            const int i0 = grid.m_real_offset[m];
+            const int count = 2 * (T - m + 1);
+            const double* pair = row + T + 1 + 2 * (m - 1);
+            for (int i = 0; i < count; ++i)
+                out[off + i0 + i] = pair[i] * value(i0 + i);
+        }
+    } else {
+        const auto w = weights.scalar[field - 2 * K];
+        for (int i = 0; i <= T; ++i)
+            out[off + i] = w.zonal * value(i);
+        for (int i = T + 1; i < grid.nmodes; ++i)
+            out[off + i] = w.nonzonal * value(i);
+    }
+}
 
 struct BicgstabKernelArgs {
     const LinearOperator& op;
@@ -20,8 +73,8 @@ struct BicgstabKernelArgs {
     double pin_rate;
     double b_norm;
     double b_sc_norm;
-    const double* eq_w;
-    const double* eq_inv_w;
+    const EquationWeights& eq_w;
+    const EquationWeights& eq_inv_w;
     const double* b;
     const double* r_hat;
     double* r;
@@ -49,10 +102,10 @@ struct BicgstabKernelResult {
 // Internal linkage (static inline) keeps baseline SSE2 and AVX2+FMA instantiations isolated.
 template <typename Norm2Fn>
 static inline void eval_physical_and_pinned_residuals(
-    const double* eq_w, const LinearOperator& op, const double* x, const double* b, double b_norm,
-    double b_sc_norm, bool use_unscaled, std::size_t pi0_off, double pin_rate, double* work,
-    double* res_out, std::size_t N, int& matvecs, double& phys_abs_res, double& phys_rel_res,
-    double& pinned_abs_res, double& pinned_rel_res, Norm2Fn&& norm2_fn) {
+    const EquationWeights& eq_w, const LinearOperator& op, const double* x, const double* b,
+    double b_norm, double b_sc_norm, bool use_unscaled, std::size_t pi0_off, double pin_rate,
+    double* work, double* res_out, std::size_t N, int& matvecs, double& phys_abs_res,
+    double& phys_rel_res, double& pinned_abs_res, double& pinned_rel_res, Norm2Fn&& norm2_fn) {
     op.apply(x, work);
     ++matvecs;
     if (use_unscaled) {
@@ -74,13 +127,12 @@ static inline void eval_physical_and_pinned_residuals(
         // alias) so the gauge-pin cancellation happens in raw units before energy scaling.
         const double pi0_raw_phys =
             (pin_rate > 0.0 && pi0_off < N) ? (b[pi0_off] - work[pi0_off]) : 0.0;
-        for (std::size_t i = 0; i < N; ++i) {
-            res_out[i] = eq_w[i] * (b[i] - work[i]);
-        }
+        for (int field = 0; field <= 3 * eq_w.grid.nlev; ++field)
+            scale_field<true>(eq_w, field, b, res_out, work);
         phys_abs_res = norm2_fn(res_out, N);
         phys_rel_res = phys_abs_res / b_sc_norm;
         if (pin_rate > 0.0) {
-            res_out[pi0_off] = eq_w[pi0_off] * (pi0_raw_phys + pin_rate * x[pi0_off]);
+            res_out[pi0_off] = eq_w.scalar.back().zonal * (pi0_raw_phys + pin_rate * x[pi0_off]);
             pinned_abs_res = norm2_fn(res_out, N);
             pinned_rel_res = pinned_abs_res / b_sc_norm;
         } else {
@@ -100,9 +152,9 @@ OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_axpy, axpy_impl,
                                  (alpha, x, y, n));
 
 OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(void, dispatch_scale_vec, scale_vec_impl,
-                                 (const double* in, const double* weights, double* out,
-                                  std::size_t n, int num_threads = 0),
-                                 (in, weights, out, n, num_threads));
+                                 (const double* in, const detail::EquationWeights& weights,
+                                  double* out, int num_threads = 0),
+                                 (in, weights, out, num_threads));
 
 OPENLBM_DUAL_ISA_KERNEL_NOEXCEPT(double, dispatch_norm2_sq_tile, norm2_sq_tile_impl,
                                  (const double* a, std::size_t n), (a, n));

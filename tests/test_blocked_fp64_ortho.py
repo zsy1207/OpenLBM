@@ -199,3 +199,48 @@ print(json.dumps({
     assert out["finite"]
     assert out["rel_residual"] <= 1e-9
     assert out["lowmem_diff"] < 1e-7
+
+
+def test_partial_arnoldi_block_reproducible_across_threads():
+    """Each storage mode must reproduce its own partial blocks and physical residual."""
+    # Give each worker full 4-level panels. This isolates the Arnoldi
+    # reductions from batch-size differences in the wind transforms.
+    code = r"""
+import hashlib
+import json
+import numpy as np
+import openlbm
+
+model = openlbm.DryLBM(truncation=21, nlev=16, pi_damping=1e-6)
+lat = np.deg2rad(model.lat)[None, :, None]
+lon = np.deg2rad(model.lon)[None, None, :]
+vert = np.sin(np.pi * model.sigma[:, None, None])
+u = 25.0 * vert * np.sin(2 * lat) ** 2 * (1.0 + 0.15 * np.cos(2 * lon))
+v = 2.5 * vert * np.sin(lat) * np.sin(2 * lon)
+T = np.broadcast_to(260.0 - 15.0 * np.sin(lat) ** 2, u.shape).copy()
+ps = np.full(u.shape[1:], 100000.0)
+model.set_basic_state(u=u, v=v, T=T, ps=ps, spectral_truncate=True)
+forcing = 1e-5 * vert * np.exp(
+    -(lat / np.deg2rad(15.0)) ** 2 - ((lon - np.pi) / np.deg2rad(30.0)) ** 2
+)
+
+rhs = model.state_grid_to_spec(T=forcing)
+output = {}
+for solver in ("gmres", "gmres_lowmem"):
+    for restart, steps in ((30, 19), (12, 23)):
+        x, info = model.solve_steady_spec(
+            rhs, solver=solver, restart=restart, max_iter=steps, tol=1e-15,
+            residual_norm="unscaled",
+        )
+        residual = np.linalg.norm(model.apply_operator(x) + rhs) / np.linalg.norm(rhs)
+        assert info.iterations == steps and np.isfinite(x).all(), (solver, steps, info)
+        np.testing.assert_allclose(info.rel_residual, residual, rtol=1e-11, atol=0.0)
+        output[f"{solver}_{steps}"] = [
+            hashlib.sha256(x.tobytes()).hexdigest(),
+            info.iterations, info.matvecs, info.rel_residual, info.abs_residual,
+        ]
+print(json.dumps(output))
+"""
+    serial = _run_py_worker(code, {"OMP_NUM_THREADS": "1"})
+    parallel = _run_py_worker(code, {"OMP_NUM_THREADS": "2"})
+    assert serial == parallel

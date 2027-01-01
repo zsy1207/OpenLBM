@@ -2,9 +2,11 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 #include "split_complex_dense.hpp"
@@ -54,6 +56,19 @@ template <typename R> void test_size(int n) {
     x = b;
     split_lu_solve(n, lu.data(), ld, perm.data(), x.data(), x.data() + ld, work.data(),
                    work.data() + ld);
+    if constexpr (std::is_same_v<R, float>) {
+        // Packing is a permutation. Verify the solution, including untouched
+        // padding, against the column-major factors with a different RHS copy.
+        std::vector<float> packed = lu;
+        std::vector<float> solved = b;
+        std::vector<double> scratch(packed.size() / 2);
+        pack_schur(n, packed.data(), ld, scratch.data());
+        std::fill(work.begin(), work.end(), R(71));
+        split_lu_solve<true>(n, packed.data(), ld, perm.data(), solved.data(), solved.data() + ld,
+                             work.data(), work.data() + ld);
+        check(std::memcmp(solved.data(), x.data(), x.size() * sizeof(R)) == 0,
+              "packed solve parity", n, 0.);
+    }
     double err = 0.0, ref = 0.0;
     for (std::size_t i = 0; i < N; ++i) {
         C s(-static_cast<double>(b[i]), -static_cast<double>(b[ld + i]));
@@ -123,6 +138,86 @@ template <typename R> void test_size(int n) {
     }
     check(worst < tol, "inverse", n, worst);
     check(padding == 0.0, "padding", n, padding);
+}
+
+// Exercise both wrap directions of the meridional parity pattern. Include
+// negative lower zeros, a padded final panel and signed-zero right hand sides.
+void test_paired_schur(int n, int span) {
+    const auto ld = static_cast<std::size_t>(split_ld(n));
+    const auto N = static_cast<std::size_t>(n);
+    const auto period = static_cast<std::size_t>(span);
+    std::vector<float> lu(split_size(n, n)), rhs(2 * ld), work(2 * ld);
+    std::vector<double> scratch(lu.size() / 2);
+    std::vector<int> perm(N);
+    std::mt19937 gen(static_cast<unsigned>(n));
+    std::uniform_real_distribution<float> random(-0.01F, 0.01F);
+    for (std::size_t j = 0; j < N; ++j) {
+        perm[j] = static_cast<int>(N - 1 - j);
+        rhs[j] = random(gen);
+        rhs[ld + j] = (j % 2 == 0) ? -0.0F : random(gen);
+        for (std::size_t i = 0; i < N; ++i) {
+            const bool active = (((i % period) ^ (j % period)) & 1U) == 0;
+            float& re = lu[2 * j * ld + i];
+            float& im = lu[(2 * j + 1) * ld + i];
+            if (active) {
+                re = i == j ? 1.0F : random(gen);
+                im = random(gen);
+            } else if (i > j) {
+                re = (i & 2U) ? -0.0F : 0.0F;
+                im = (j & 2U) ? -0.0F : 0.0F;
+            }
+        }
+    }
+    auto packed = lu;
+    const bool paired = pack_schur(n, packed.data(), ld, scratch.data(), span);
+    check(paired, "lossless column pairing", n, span);
+    for (bool zeros : {false, true}) {
+        if (zeros) {
+            std::fill_n(rhs.data(), ld, -0.0F);
+            std::fill_n(rhs.data() + ld, ld, 0.0F);
+        }
+        auto plain = rhs;
+        split_lu_solve(n, lu.data(), ld, perm.data(), plain.data(), plain.data() + ld, work.data(),
+                       work.data() + ld);
+        auto solved = rhs;
+        split_lu_solve<true>(n, packed.data(), ld, perm.data(), solved.data(), solved.data() + ld,
+                             work.data(), work.data() + ld, paired ? span : 0);
+        check(std::memcmp(solved.data(), plain.data(), solved.size() * sizeof(float)) == 0,
+              "paired solve parity", n, span);
+    }
+
+    if (n != 256) return;
+    const auto reject = [&](std::size_t i, std::size_t j, float value) {
+        auto changed = lu;
+        changed[2 * j * ld + i] = value;
+        auto expected = changed;
+        pack_schur(n, expected.data(), ld, scratch.data());
+        check(!pack_schur(n, changed.data(), ld, scratch.data(), span),
+              "reject non-reversible pair", n, value);
+        check(std::memcmp(expected.data(), changed.data(), expected.size() * sizeof(float)) == 0,
+              "restore ordinary factors", n, value);
+    };
+    reject(193, 0, std::numeric_limits<float>::denorm_min());
+    reject(192, 0, 2.0F);
+    reject(33, 224, -0.0F);
+}
+
+// Maxima in adjacent SIMD groups occur in reverse lane order.
+// Preserve the first maximum, also when a scalar tail ties a vector.
+void test_pivot_ties() {
+    constexpr int n = 73;
+    const auto ld = static_cast<std::size_t>(split_ld(n));
+    std::vector<float> a(split_size(n, n));
+    std::vector<int> perm(n);
+    for (int tied : {8, 15, 72}) {
+        std::fill(a.begin(), a.end(), 0.0F);
+        for (std::size_t i = 0; i < n; ++i)
+            a[2 * i * ld + i] = 1.0F;
+        a[7] = -4.0F;
+        a[ld + static_cast<std::size_t>(tied)] = 4.0F;
+        check(split_lu_factor(n, a.data(), ld, perm.data()), "tied pivot factorization", n, tied);
+        check(perm[0] == 7, "first equal pivot", n, tied);
+    }
 }
 
 void test_singular() {
@@ -261,12 +356,20 @@ template <typename R> void test_gemm_suite() {
 } // namespace
 
 int main() {
-    for (int n : {1, 2, 3, 4, 5, 7, 8, 9, 31, 32, 33, 63, 64, 65, 97, 150}) {
+    for (int n : {1,  2,  3,  4,  5,  7,   8,   9,   17,  29,  31, 32,
+                  33, 63, 64, 65, 97, 127, 128, 129, 150, 190, 257}) {
         test_size<float>(n);
         test_size<double>(n);
     }
     test_gemm_suite<float>();
     test_gemm_suite<double>();
+    test_paired_schur(256, 16);
+    test_paired_schur(255, 15);
+    test_paired_schur(259, 7);
+    test_paired_schur(273, 13);
+    test_paired_schur(286, 22);
+    test_paired_schur(333, 37);
+    test_pivot_ties();
     test_singular();
     if (g_failures != 0) return 1;
     std::cout << "All split-complex dense tests passed.\n";

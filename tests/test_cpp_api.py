@@ -290,7 +290,6 @@ int main() {
         const std::size_t Bm = Km + 1;
         const std::size_t Tm = static_cast<std::size_t>(grid_mem.T);
         const std::size_t n_schur_m = std::min<std::size_t>(Tm, 20);
-        const std::size_t max_len_m = Tm / 2 + 2;
         for (int m = 1; m <= grid_mem.T; ++m) {
             const std::size_t Nm = static_cast<std::size_t>(grid_mem.T - m + 1);
             mat_tot_m += Km * Nm * Nm;
@@ -311,12 +310,13 @@ int main() {
         const std::size_t apply_ws_base =
             ((13 * Km + 1) * stride_m + stagger_doubles + 3 * n2d_m
              + 2 * Km * static_cast<std::size_t>(grid_mem.nmodes)) * sizeof(double);
-        const std::size_t per_thread_extra =
-            (3 * Km * 64 + (Km + 1) * 64) * sizeof(double)
-            + (2 * max_len_m * Bm + 6 * Bm) * 8
-            + (2 * Km * (Tm + 1) + (Tm + 1)) * 16
-            + 2 * Bm * n_schur_m * 8;
-        const std::size_t max_threads_est = 16;
+        // Only the master retains a BTD chain in the zonal case. The
+        // additional per-worker allocation is the padded float workspace.
+        auto ld = [](std::size_t n) { return (n + 7) / 8 * 8; };
+        const std::size_t per_thread_extra = sizeof(float) * (
+            (5 * Km + 2) * 2 * ld(Tm) + 4 * ld(Bm * n_schur_m)
+            + (2 * (Tm / 4 + 2) + 2) * 2 * ld(2 * Bm));
+        const std::size_t max_threads_est = Tm + 1;
         // Slack for tail tables at n = 21; there are none at the default cutoff.
         const std::size_t p2_tables_upper =
             Tm * (4 * Bm * Bm * 8 + 2 * Bm * sizeof(int) + 64);
@@ -899,8 +899,8 @@ void verify_growth_failure_recovery(
         // Transactional rollback: failed growth must leave the 1-thread workspace memory intact.
         CHECK(op.memory_bytes() == mem_1t);
 
-        // 3. Verify intact warm 1-thread workspace on early and late (thread-1) failure points
-        if (fail_at == 2 || fail_at == expected_allocs - 2) {
+        // 3. Verify the warm workspace after every injected failure.
+        {
             omp_set_num_threads(1);
             g_alloc_count.store(0, std::memory_order_relaxed);
             g_track_allocs.store(true, std::memory_order_relaxed);
@@ -1057,7 +1057,7 @@ int main() {
     Forcing f(grid);
     for (int k = 0; k < grid.nlev; ++k) {
         const double amp = 1e-5 * std::sin(3.14159265358979323846 * (k + 0.5) / grid.nlev);
-        // m=0 modes (Coriolis BTD: y_chain/tmp_x/rhs/n_list)
+        // m=0 modes exercise both parity chains in the Coriolis solve.
         for (int n = 1; n <= 4; ++n) {
             f.temp(k)[grid.real_idx(0, n)] = amp / static_cast<double>(n);
         }
@@ -1087,23 +1087,21 @@ int main() {
     const std::size_t K_sz = static_cast<std::size_t>(grid.nlev);
     const std::size_t B_sz = K_sz + 1;
     const std::size_t T_sz = static_cast<std::size_t>(grid.T);
-    const std::size_t max_nm = T_sz + 1;
-    const std::size_t max_len = T_sz / 2 + 2;
     const std::size_t n_schur = std::min<std::size_t>(T_sz, 20);
-    const std::size_t rest_per_thread_bytes =
-        (max_len * B_sz + 2 * B_sz) * 16 + max_len * sizeof(int);
-    // Lower bound of the zonal scratch: five K-level fields and two work vectors of max_nm
-    // complex<float> plus the dense right-hand side and its work vector.
+    const std::size_t rest_per_thread_bytes = (T_sz + 4) * B_sz * 2 * sizeof(double);
+    // Only the master solves m=0. The second thread needs the zonal
+    // scratch alone, including the two tail work vectors.
+    auto ld = [](std::size_t n) { return (n + 7) / 8 * 8; };
     const std::size_t zonal_per_thread_bytes =
-        rest_per_thread_bytes
-        + (5 * K_sz + 2) * max_nm * 8
-        + (2 * B_sz * n_schur) * 8;
+        sizeof(float) * ((5 * K_sz + 2) * 2 * ld(T_sz)
+            + 4 * ld(B_sz * n_schur)
+            + (2 * (T_sz / 4 + 2) + 2) * 2 * ld(2 * B_sz));
 
-    // Resting: 1 threads vector + 2 * 4 per-thread vectors = 9 allocations
-    verify_growth_failure_recovery(grid, op, bs_rest, f, 9, rest_per_thread_bytes);
+    // Resting uses one threads vector and one BTD workspace per worker.
+    verify_growth_failure_recovery(grid, op, bs_rest, f, 3, rest_per_thread_bytes);
 
-    // Zonal-jet: 1 threads vector + 2 * 5 per-thread vectors (incl. the zonal scratch) = 11 allocations
-    verify_growth_failure_recovery(grid, op, bs_zonal, f, 11, zonal_per_thread_bytes);
+    // Zonal uses one threads vector, one BTD workspace and two zonal workspaces.
+    verify_growth_failure_recovery(grid, op, bs_zonal, f, 4, zonal_per_thread_bytes);
 
     verify_set_basic_state_failure_recovery(grid, op, make_zonal_jet(grid, spec, 20.0), bs_zonal, f);
     verify_set_precond_max_bytes_failure_recovery(grid, op, bs_zonal, 1024, f);
@@ -2159,22 +2157,18 @@ int main() {
             const std::size_t stride = ((n2d * sizeof(double)) % 4096 == 0) ? (n2d + 8) : n2d;
             const std::size_t delta = nonrest_bytes - rest_bytes;
 
-            const std::size_t tile_threads = static_cast<std::size_t>(
-                SpectralTransform::active_team_size(0, cfg.num_threads));
-            const std::size_t non_3d_scratch =
-                3 * n2d * sizeof(double) +
-                2 * K * static_cast<std::size_t>(grid.nmodes) * sizeof(double) +
-                tile_threads * (4 * K + 1) * 64 * sizeof(double);
-
-            const std::size_t ntiles = (n2d + 63) / 64;
-            const std::size_t packed_bs_bytes = ntiles * K * 7 * 64 * sizeof(double);
-            // 1 tile-major packed PaddedBasicStateCache buffer [ntiles][K][7][64] +
-            // 6 ApplyScratch 3D buffers (6*K*stride) plus non-3D scratch (2D, spectral,
-            // per-thread tile buffers), strictly below +1 extra K*stride buffer.
-            const std::size_t min_expected =
-                packed_bs_bytes + 6 * K * stride * sizeof(double) + non_3d_scratch;
-            const std::size_t max_expected =
-                packed_bs_bytes + 7 * K * stride * sizeof(double) + non_3d_scratch + 64 * 1024;
+            // T21L10 uses complete four-latitude batches. The basic state
+            // holds two packed pressure gradients and seven fields per level.
+            // There are three other 2D fields, two spectral fields and six
+            // padded 3D fields. No K-dependent scratch is retained per worker.
+            CHECK(grid.nlat % 8 == 0);
+            CHECK(n2d % 128 == 0);
+            const std::size_t min_expected = sizeof(double) * (
+                5 * n2d + 7 * K * n2d + 6 * K * stride +
+                2 * K * static_cast<std::size_t>(grid.nmodes)
+            );
+            // Allow for object metadata, cache-line alignment and staggering.
+            const std::size_t max_expected = min_expected + 64 * 1024;
             CHECK(delta >= min_expected);
             CHECK(delta < max_expected);
 

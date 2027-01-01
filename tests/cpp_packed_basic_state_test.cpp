@@ -121,12 +121,12 @@ double max_rel_diff(const std::vector<double>& a, const std::vector<double>& b) 
 }
 
 void verify_grid_case(int T, int nlat, int nlon, int nlev, openlbm::VerticalScheme scheme,
-                      bool reverse_sigma) {
+                      bool reverse_sigma, int workers) {
     openlbm::Config cfg = openlbm::Config::make_default(T, nlev);
     cfg.nlat = nlat;
     cfg.nlon = nlon;
     cfg.vertical_scheme = scheme;
-    cfg.num_threads = 2;
+    cfg.num_threads = workers;
     cfg.precond_max_bytes = std::size_t{64} << 20;
     if (reverse_sigma) {
         std::reverse(cfg.sigma.begin(), cfg.sigma.end());
@@ -336,7 +336,7 @@ void verify_sigma_order_invariance(int T, int nlat, int nlon, int nlev,
 }
 
 void verify_reverse_sigma_tail_bitwise(openlbm::VerticalScheme scheme) {
-    // Legal T5L7 10x16 tail grid (n2d = 160 = 2 * 64 + 32) in descending-sigma
+    // Legal T5L7 10x16 tail grid (n2d = 160 = 128 + 32) in descending-sigma
     // ("reverse-sigma", surface-to-top) order where top_to_bot[p] = K - 1 - p.
     openlbm::Config cfg = openlbm::Config::make_default(5, 7);
     cfg.nlat = 10;
@@ -353,7 +353,7 @@ void verify_reverse_sigma_tail_bitwise(openlbm::VerticalScheme scheme) {
         static_cast<std::size_t>(grid.nlat) * static_cast<std::size_t>(grid.nlon);
     const std::size_t nm = static_cast<std::size_t>(grid.nmodes);
     CHECK(n2d == 160);
-    CHECK(n2d % 64 != 0);
+    CHECK(n2d % 128 != 0);
 
     openlbm::SpectralTransform spec(grid);
 
@@ -440,21 +440,25 @@ int main() {
         openlbm::VerticalScheme::ArakawaSuarez,
     };
 
-    // Test non-divisible n2d % 64 tail tiles (48 % 64 == 48, 160 % 64 == 32) and
-    // divisible tiles (2048 % 64 == 0).
+    // Full and partial tiles in both public row order and interleaved FFT order.
     struct GridSpec {
         int T, nlat, nlon, nlev;
+        int workers = 2;
     };
-    const GridSpec grids[3] = {
-        {3, 6, 8, 5},    // n2d = 48 -> single partial tile len = 48
-        {5, 10, 16, 7},  // n2d = 160 -> 2 full tiles + tail len = 32
-        {21, 32, 64, 5}, // n2d = 2048 -> exact multiple of 64
+    const GridSpec grids[] = {
+        {3, 6, 8, 5},         // n2d = 48 -> single partial tile len = 48
+        {5, 10, 16, 7},       // n2d = 160 -> 1 full tile + tail len = 32
+        {5, 8, 18, 5},        // interleaved mixed-radix FFT with a partial tile
+        {7, 16, 24, 7},       // interleaved mixed-radix FFT with three full tiles
+        {21, 32, 64, 5},      // interleaved power-of-two FFT
+        {21, 48, 100, 14, 4}, // ten wide tiles split across four workers, last 64 columns
+        {21, 50, 90, 15},     // ordinary rows, last wide tile has 404 columns
     };
 
     for (const auto& gs : grids) {
         for (openlbm::VerticalScheme scheme : schemes) {
-            verify_grid_case(gs.T, gs.nlat, gs.nlon, gs.nlev, scheme, false);
-            verify_grid_case(gs.T, gs.nlat, gs.nlon, gs.nlev, scheme, true);
+            verify_grid_case(gs.T, gs.nlat, gs.nlon, gs.nlev, scheme, false, gs.workers);
+            verify_grid_case(gs.T, gs.nlat, gs.nlon, gs.nlev, scheme, true, gs.workers);
             verify_sigma_order_invariance(gs.T, gs.nlat, gs.nlon, gs.nlev, scheme);
         }
     }

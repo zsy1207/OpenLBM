@@ -11,6 +11,9 @@
 #include "openlbm/portability.hpp"
 
 namespace openlbm {
+namespace detail {
+struct SpectralKernelContext;
+}
 
 /**
  * High-performance spherical harmonic transform engine:
@@ -148,6 +151,7 @@ public:
 
     private:
         friend class SpectralTransform;
+        friend class LinearOperator;
         friend class ScopedWorkerScratch;
         static constexpr std::size_t kInlineSlots = 64;
         void release() noexcept;
@@ -180,6 +184,8 @@ public:
     };
 
 private:
+    friend class LinearOperator;
+    detail::SpectralKernelContext kernel_context() const noexcept;
     const Grid& grid_;
     int T_ = 0;
     int nlat_ = 0;

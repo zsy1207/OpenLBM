@@ -1110,103 +1110,6 @@ inline void scalar_analysis_four(const double* table, int count, int nh, const d
     if (i < count) rows.template operator()<1>(i);
 }
 #endif
-
-template <bool Accumulate, bool Quad>
-inline void gemm_anal_level4(const double* OPENLBM_RESTRICT table, int count, int nh, double a0,
-                             double a1, [[maybe_unused]] double a2, [[maybe_unused]] double a3,
-                             const double* in0, const double* in1,
-                             [[maybe_unused]] const double* in2, [[maybe_unused]] const double* in3,
-                             std::size_t stride, double* OPENLBM_RESTRICT out0,
-                             double* OPENLBM_RESTRICT out1,
-                             [[maybe_unused]] double* OPENLBM_RESTRICT out2,
-                             [[maybe_unused]] double* OPENLBM_RESTRICT out3,
-                             const detail::SpectralScratchView& sc) noexcept {
-    // FFTs for this batch have finished; borrow the thread-exclusive work arrays.
-    // Each has 4*nlon doubles, and the caller has checked nh <= nlon.
-    static_assert(detail::SpectralKernelContext::kFftBatch >= 4);
-    // Both optional-output and dual-output panels use the same FMA accumulation
-    // and alpha/store sequence per component, so requesting a second output
-    // never changes the requested output's rounding. The single-output form
-    // instantiates only two vectors and never touches the other two buffers.
-    double* OPENLBM_RESTRICT p0 = sc.fft_buf0_re;
-    double* OPENLBM_RESTRICT p1 = sc.fft_buf0_im;
-    [[maybe_unused]] double* OPENLBM_RESTRICT p2 = sc.fft_buf1_re;
-    [[maybe_unused]] double* OPENLBM_RESTRICT p3 = sc.fft_buf1_im;
-    pack_anal_level4(p0, in0, stride, nh);
-    pack_anal_level4(p1, in1, stride, nh);
-    if constexpr (Quad) {
-        pack_anal_level4(p2, in2, stride, nh);
-        pack_anal_level4(p3, in3, stride, nh);
-    }
-    const __m256d va0 = _mm256_set1_pd(a0), va1 = _mm256_set1_pd(a1);
-    [[maybe_unused]] const __m256d va2 = _mm256_set1_pd(a2), va3 = _mm256_set1_pd(a3);
-    for (int i = 0; i < count;) {
-        const double* row = table + static_cast<std::size_t>(i) * nh;
-        __m256d v0 = _mm256_setzero_pd(), v1 = _mm256_setzero_pd();
-        __m256d v2 = _mm256_setzero_pd(), v3 = _mm256_setzero_pd();
-        __m256d w0 = _mm256_setzero_pd(), w1 = _mm256_setzero_pd();
-        __m256d w2 = _mm256_setzero_pd(), w3 = _mm256_setzero_pd();
-        // Two mode rows share the same packed inputs and provide independent accumulation chains.
-        const bool two = i + 1 < count;
-        if (two) {
-            for (int j = 0; j < nh; ++j) {
-                const __m256d t = _mm256_set1_pd(row[j]), u = _mm256_set1_pd(row[nh + j]);
-                const __m256d x0 = _mm256_loadu_pd(p0 + 4 * j);
-                const __m256d x1 = _mm256_loadu_pd(p1 + 4 * j);
-                v0 = _mm256_fmadd_pd(t, x0, v0);
-                w0 = _mm256_fmadd_pd(u, x0, w0);
-                v1 = _mm256_fmadd_pd(t, x1, v1);
-                w1 = _mm256_fmadd_pd(u, x1, w1);
-                if constexpr (Quad) {
-                    const __m256d x2 = _mm256_loadu_pd(p2 + 4 * j);
-                    const __m256d x3 = _mm256_loadu_pd(p3 + 4 * j);
-                    v2 = _mm256_fmadd_pd(t, x2, v2);
-                    w2 = _mm256_fmadd_pd(u, x2, w2);
-                    v3 = _mm256_fmadd_pd(t, x3, v3);
-                    w3 = _mm256_fmadd_pd(u, x3, w3);
-                }
-            }
-        } else {
-            for (int j = 0; j < nh; ++j) {
-                const __m256d t = _mm256_set1_pd(row[j]);
-                v0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(p0 + 4 * j), v0);
-                v1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(p1 + 4 * j), v1);
-                if constexpr (Quad) {
-                    v2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(p2 + 4 * j), v2);
-                    v3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(p3 + 4 * j), v3);
-                }
-            }
-        }
-        auto store = [&](int r, __m256d y0, __m256d y1, [[maybe_unused]] __m256d y2,
-                         [[maybe_unused]] __m256d y3) {
-            const auto off = static_cast<std::size_t>(r) * 4;
-            if constexpr (Accumulate) {
-                y0 = _mm256_fmadd_pd(va0, y0, _mm256_loadu_pd(out0 + off));
-                y1 = _mm256_fmadd_pd(va1, y1, _mm256_loadu_pd(out1 + off));
-                if constexpr (Quad) {
-                    y2 = _mm256_fmadd_pd(va2, y2, _mm256_loadu_pd(out2 + off));
-                    y3 = _mm256_fmadd_pd(va3, y3, _mm256_loadu_pd(out3 + off));
-                }
-            } else {
-                y0 = _mm256_mul_pd(va0, y0);
-                y1 = _mm256_mul_pd(va1, y1);
-                if constexpr (Quad) {
-                    y2 = _mm256_mul_pd(va2, y2);
-                    y3 = _mm256_mul_pd(va3, y3);
-                }
-            }
-            _mm256_storeu_pd(out0 + off, y0);
-            _mm256_storeu_pd(out1 + off, y1);
-            if constexpr (Quad) {
-                _mm256_storeu_pd(out2 + off, y2);
-                _mm256_storeu_pd(out3 + off, y3);
-            }
-        };
-        store(i, v0, v1, v2, v3);
-        if (two) store(i + 1, w0, w1, w2, w3);
-        i += two ? 2 : 1;
-    }
-}
 #endif
 
 #if defined(OPENLBM_AVX2_ANALYSIS_PACKED_TU) && defined(__AVX2__) &&                               \
@@ -1691,90 +1594,6 @@ inline void store_anal_panel_row_avx2_fma(double* OPENLBM_RESTRICT dst, double a
     }
 }
 
-template <int NB>
-inline void reduce_anal_pair_row_avx2_fma(
-    const double* OPENLBM_RESTRICT T0, int nh, const double* OPENLBM_RESTRICT r0,
-    [[maybe_unused]] const double* OPENLBM_RESTRICT r1,
-    [[maybe_unused]] const double* OPENLBM_RESTRICT r2,
-    [[maybe_unused]] const double* OPENLBM_RESTRICT r3, const double* OPENLBM_RESTRICT i0,
-    [[maybe_unused]] const double* OPENLBM_RESTRICT i1,
-    [[maybe_unused]] const double* OPENLBM_RESTRICT i2,
-    [[maybe_unused]] const double* OPENLBM_RESTRICT i3, double& ar0, [[maybe_unused]] double& ar1,
-    [[maybe_unused]] double& ar2, [[maybe_unused]] double& ar3, double& ai0,
-    [[maybe_unused]] double& ai1, [[maybe_unused]] double& ai2,
-    [[maybe_unused]] double& ai3) noexcept {
-    int jh = 0;
-    __m256d vr0 = _mm256_setzero_pd(), vi0 = _mm256_setzero_pd();
-    [[maybe_unused]] __m256d vr1 = _mm256_setzero_pd(), vi1 = _mm256_setzero_pd();
-    [[maybe_unused]] __m256d vr2 = _mm256_setzero_pd(), vi2 = _mm256_setzero_pd();
-    [[maybe_unused]] __m256d vr3 = _mm256_setzero_pd(), vi3 = _mm256_setzero_pd();
-    for (; jh + 4 <= nh; jh += 4) {
-        const __m256d t = _mm256_loadu_pd(T0 + jh);
-        vr0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r0 + jh), vr0);
-        vi0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i0 + jh), vi0);
-        if constexpr (NB > 1) {
-            vr1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r1 + jh), vr1);
-            vi1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i1 + jh), vi1);
-        }
-        if constexpr (NB > 2) {
-            vr2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r2 + jh), vr2);
-            vi2 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i2 + jh), vi2);
-        }
-        if constexpr (NB > 3) {
-            vr3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(r3 + jh), vr3);
-            vi3 = _mm256_fmadd_pd(t, _mm256_loadu_pd(i3 + jh), vi3);
-        }
-    }
-    double sr0 = hsum256_pd(vr0);
-    double si0 = hsum256_pd(vi0);
-    [[maybe_unused]] double sr1 = 0.0, si1 = 0.0;
-    [[maybe_unused]] double sr2 = 0.0, si2 = 0.0;
-    [[maybe_unused]] double sr3 = 0.0, si3 = 0.0;
-    if constexpr (NB > 1) {
-        sr1 = hsum256_pd(vr1);
-        si1 = hsum256_pd(vi1);
-    }
-    if constexpr (NB > 2) {
-        sr2 = hsum256_pd(vr2);
-        si2 = hsum256_pd(vi2);
-    }
-    if constexpr (NB > 3) {
-        sr3 = hsum256_pd(vr3);
-        si3 = hsum256_pd(vi3);
-    }
-    for (; jh < nh; ++jh) {
-        const double t = T0[jh];
-        sr0 += t * r0[jh];
-        si0 += t * i0[jh];
-        if constexpr (NB > 1) {
-            sr1 += t * r1[jh];
-            si1 += t * i1[jh];
-        }
-        if constexpr (NB > 2) {
-            sr2 += t * r2[jh];
-            si2 += t * i2[jh];
-        }
-        if constexpr (NB > 3) {
-            sr3 += t * r3[jh];
-            si3 += t * i3[jh];
-        }
-    }
-    ar0 = sr0;
-    ai0 = si0;
-    if constexpr (NB > 1) {
-        ar1 = sr1;
-        ai1 = si1;
-    }
-    if constexpr (NB > 2) {
-        ar2 = sr2;
-        ai2 = si2;
-    }
-    if constexpr (NB > 3) {
-        ar3 = sr3;
-        ai3 = si3;
-    }
-}
-
 template <bool Accumulate, int NB>
 inline void gemm_anal_panel_impl_avx2_fma(const double* OPENLBM_RESTRICT T_table, int count, int nh,
                                           double alpha, const double* OPENLBM_RESTRICT in0,
@@ -1901,137 +1720,132 @@ inline void gemm_anal_panel_avx2_fma(const double* OPENLBM_RESTRICT T_table, int
         (NB > 3) ? (in_base + 3 * level_stride) : nullptr, out);
 }
 
+// Reduce four independent columns together. As in hsum256_pd, each
+// result is exactly (lane0 + lane2) + (lane1 + lane3).
+inline __m256d sum_columns(__m256d a, __m256d b, __m256d c, __m256d d) noexcept {
+    const auto pair = [](__m256d x, __m256d y) noexcept {
+        return _mm256_add_pd(_mm256_permute2f128_pd(x, y, 0x20),
+                             _mm256_permute2f128_pd(x, y, 0x31));
+    };
+    const auto ac = pair(a, c), bd = pair(b, d);
+    return _mm256_add_pd(_mm256_unpacklo_pd(ac, bd), _mm256_unpackhi_pd(ac, bd));
+}
+
 template <bool Accumulate, int NB>
-inline void gemm_anal_pair_panel_avx2_fma(const double* OPENLBM_RESTRICT T_table, int count, int nh,
-                                          double alphaR, double alphaI, const double* inR_base,
-                                          const double* inI_base, std::size_t level_stride,
+inline void gemm_anal_pair_panel_avx2_fma(const double* OPENLBM_RESTRICT table, int count, int nh,
+                                          double alphaR, double alphaI, const double* inR,
+                                          const double* inI, std::size_t stride,
                                           double* OPENLBM_RESTRICT outR,
                                           double* OPENLBM_RESTRICT outI) noexcept {
-    const double* OPENLBM_RESTRICT r0 = inR_base;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT r1 =
-        (NB > 1) ? (inR_base + level_stride) : nullptr;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT r2 =
-        (NB > 2) ? (inR_base + 2 * level_stride) : nullptr;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT r3 =
-        (NB > 3) ? (inR_base + 3 * level_stride) : nullptr;
-    const double* OPENLBM_RESTRICT i0 = inI_base;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT i1 =
-        (NB > 1) ? (inI_base + level_stride) : nullptr;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT i2 =
-        (NB > 2) ? (inI_base + 2 * level_stride) : nullptr;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT i3 =
-        (NB > 3) ? (inI_base + 3 * level_stride) : nullptr;
-
-    for (int i = 0; i < count; ++i) {
-        const double* OPENLBM_RESTRICT T0 = T_table + static_cast<std::size_t>(i) * nh;
-        double ar0 = 0.0, ai0 = 0.0;
-        [[maybe_unused]] double ar1 = 0.0, ai1 = 0.0;
-        [[maybe_unused]] double ar2 = 0.0, ai2 = 0.0;
-        [[maybe_unused]] double ar3 = 0.0, ai3 = 0.0;
-        reduce_anal_pair_row_avx2_fma<NB>(T0, nh, r0, r1, r2, r3, i0, i1, i2, i3, ar0, ar1, ar2,
-                                          ar3, ai0, ai1, ai2, ai3);
-        const std::size_t off = static_cast<std::size_t>(i) * NB;
-        store_anal_panel_row_avx2_fma<Accumulate, NB>(outR + off, alphaR, ar0, ar1, ar2, ar3);
-        store_anal_panel_row_avx2_fma<Accumulate, NB>(outI + off, alphaI, ai0, ai1, ai2, ai3);
+    static_assert(NB >= 1 && NB <= 4);
+    // With two or three levels, the table weights can feed two mode rows
+    // without spilling their real and imaginary accumulators.
+    constexpr int rows = NB == 4 ? 1 : 2;
+    const auto tile = [&]<int Rows, bool Full>(int i) noexcept {
+        __m256d re[Rows][NB] = {}, im[Rows][NB] = {};
+        int j = 0;
+        for (; j + 4 <= nh; j += 4) {
+            __m256d w[Rows];
+            for (int q = 0; q < Rows; ++q)
+                w[q] = _mm256_loadu_pd(table + static_cast<std::size_t>(i + q) * nh + j);
+            for (int b = 0; b < NB; ++b) {
+                const auto r = _mm256_loadu_pd(inR + b * stride + j);
+                for (int q = 0; q < Rows; ++q)
+                    re[q][b] = _mm256_fmadd_pd(w[q], r, re[q][b]);
+            }
+            for (int b = 0; b < NB; ++b) {
+                const auto z = _mm256_loadu_pd(inI + b * stride + j);
+                for (int q = 0; q < Rows; ++q)
+                    im[q][b] = _mm256_fmadd_pd(w[q], z, im[q][b]);
+            }
+        }
+        for (int q = 0; q < Rows; ++q) {
+            const auto off = static_cast<std::size_t>(i + q) * NB;
+            if constexpr (!Full) {
+                // Any trailing latitudes still contribute one at a time
+                // after the horizontal reduction, in increasing order.
+                const auto* p = table + static_cast<std::size_t>(i + q) * nh;
+                for (int b = 0; b < NB; ++b) {
+                    double r = hsum256_pd(re[q][b]), z = hsum256_pd(im[q][b]);
+                    for (int k = j; k < nh; ++k) {
+                        r += p[k] * inR[b * stride + k];
+                        z += p[k] * inI[b * stride + k];
+                    }
+                    if constexpr (Accumulate) {
+                        outR[off + b] += alphaR * r;
+                        outI[off + b] += alphaI * z;
+                    } else {
+                        outR[off + b] = alphaR * r;
+                        outI[off + b] = alphaI * z;
+                    }
+                }
+            } else if constexpr (NB == 2) {
+                auto v = sum_columns(re[q][0], re[q][1], im[q][0], im[q][1]);
+                const auto a = _mm256_setr_pd(alphaR, alphaR, alphaI, alphaI);
+                double* r = outR + off;
+                double* z = outI + off;
+                if constexpr (Accumulate)
+                    v = _mm256_fmadd_pd(a, v, _mm256_loadu2_m128d(z, r));
+                else
+                    v = _mm256_mul_pd(a, v);
+                _mm256_storeu2_m128d(z, r, v);
+            } else if constexpr (NB >= 3) {
+                const auto store = [&](const __m256d* x, double alpha, double* dst) noexcept {
+                    // A row of three levels has no padding. Keep the last lane local
+                    // and use only a two-wide store and a scalar store.
+                    const auto x3 = NB == 4 ? x[3] : _mm256_setzero_pd();
+                    auto v = sum_columns(x[0], x[1], x[2], x3);
+                    const auto a = _mm256_set1_pd(alpha);
+                    if constexpr (NB == 4) {
+                        if constexpr (Accumulate)
+                            v = _mm256_fmadd_pd(a, v, _mm256_loadu_pd(dst));
+                        else
+                            v = _mm256_mul_pd(a, v);
+                        _mm256_storeu_pd(dst, v);
+                    } else {
+                        if constexpr (Accumulate) {
+                            const auto old = _mm256_insertf128_pd(
+                                _mm256_castpd128_pd256(_mm_loadu_pd(dst)), _mm_load_sd(dst + 2), 1);
+                            v = _mm256_fmadd_pd(a, v, old);
+                        } else
+                            v = _mm256_mul_pd(a, v);
+                        _mm_storeu_pd(dst, _mm256_castpd256_pd128(v));
+                        _mm_store_sd(dst + 2, _mm256_extractf128_pd(v, 1));
+                    }
+                };
+                store(re[q], alphaR, outR + off);
+                store(im[q], alphaI, outI + off);
+            }
+        }
+    };
+    int i = 0;
+    if (nh % 4 != 0 || NB == 1) {
+        for (; i < count; ++i)
+            tile.template operator()<1, false>(i);
+        return;
+    }
+    if constexpr (NB > 1) {
+        if constexpr (rows > 1)
+            for (; i + rows <= count; i += rows)
+                tile.template operator()<rows, true>(i);
+        for (; i < count; ++i)
+            tile.template operator()<1, true>(i);
     }
 }
 
 template <bool Accumulate, int NB>
-inline void gemm_anal_quad_panel_avx2_fma(
-    const double* OPENLBM_RESTRICT T_table, int count, int nh, double alphaAR, double alphaAI,
-    double alphaBR, double alphaBI, const double* inAR_base, const double* inAI_base,
-    const double* inBR_base, const double* inBI_base, std::size_t level_stride,
-    double* OPENLBM_RESTRICT outAR, double* OPENLBM_RESTRICT outAI, double* OPENLBM_RESTRICT outBR,
-    double* OPENLBM_RESTRICT outBI) noexcept {
-    const double* OPENLBM_RESTRICT ar0p = inAR_base;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT ar1p =
-        (NB > 1) ? (inAR_base + level_stride) : nullptr;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT ar2p =
-        (NB > 2) ? (inAR_base + 2 * level_stride) : nullptr;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT ar3p =
-        (NB > 3) ? (inAR_base + 3 * level_stride) : nullptr;
-    const double* OPENLBM_RESTRICT ai0p = inAI_base;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT ai1p =
-        (NB > 1) ? (inAI_base + level_stride) : nullptr;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT ai2p =
-        (NB > 2) ? (inAI_base + 2 * level_stride) : nullptr;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT ai3p =
-        (NB > 3) ? (inAI_base + 3 * level_stride) : nullptr;
-    const double* OPENLBM_RESTRICT br0p = inBR_base;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT br1p =
-        (NB > 1) ? (inBR_base + level_stride) : nullptr;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT br2p =
-        (NB > 2) ? (inBR_base + 2 * level_stride) : nullptr;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT br3p =
-        (NB > 3) ? (inBR_base + 3 * level_stride) : nullptr;
-    const double* OPENLBM_RESTRICT bi0p = inBI_base;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT bi1p =
-        (NB > 1) ? (inBI_base + level_stride) : nullptr;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT bi2p =
-        (NB > 2) ? (inBI_base + 2 * level_stride) : nullptr;
-    [[maybe_unused]] const double* OPENLBM_RESTRICT bi3p =
-        (NB > 3) ? (inBI_base + 3 * level_stride) : nullptr;
-
-    for (int i = 0; i < count; ++i) {
-        const double* OPENLBM_RESTRICT T0 = T_table + static_cast<std::size_t>(i) * nh;
-        double ar0 = 0.0, ai0 = 0.0, br0 = 0.0, bi0 = 0.0;
-        [[maybe_unused]] double ar1 = 0.0, ai1 = 0.0, br1 = 0.0, bi1 = 0.0;
-        [[maybe_unused]] double ar2 = 0.0, ai2 = 0.0, br2 = 0.0, bi2 = 0.0;
-        [[maybe_unused]] double ar3 = 0.0, ai3 = 0.0, br3 = 0.0, bi3 = 0.0;
-        if constexpr (NB <= 2) {
-            int jh = 0;
-            __m256d var0 = _mm256_setzero_pd(), vai0 = _mm256_setzero_pd();
-            __m256d vbr0 = _mm256_setzero_pd(), vbi0 = _mm256_setzero_pd();
-            [[maybe_unused]] __m256d var1 = _mm256_setzero_pd(), vai1 = _mm256_setzero_pd();
-            [[maybe_unused]] __m256d vbr1 = _mm256_setzero_pd(), vbi1 = _mm256_setzero_pd();
-            for (; jh + 4 <= nh; jh += 4) {
-                const __m256d t = _mm256_loadu_pd(T0 + jh);
-                var0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar0p + jh), var0);
-                vai0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai0p + jh), vai0);
-                vbr0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br0p + jh), vbr0);
-                vbi0 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi0p + jh), vbi0);
-                if constexpr (NB > 1) {
-                    var1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ar1p + jh), var1);
-                    vai1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(ai1p + jh), vai1);
-                    vbr1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(br1p + jh), vbr1);
-                    vbi1 = _mm256_fmadd_pd(t, _mm256_loadu_pd(bi1p + jh), vbi1);
-                }
-            }
-            ar0 = hsum256_pd(var0);
-            ai0 = hsum256_pd(vai0);
-            br0 = hsum256_pd(vbr0);
-            bi0 = hsum256_pd(vbi0);
-            if constexpr (NB > 1) {
-                ar1 = hsum256_pd(var1);
-                ai1 = hsum256_pd(vai1);
-                br1 = hsum256_pd(vbr1);
-                bi1 = hsum256_pd(vbi1);
-            }
-            for (; jh < nh; ++jh) {
-                const double t = T0[jh];
-                ar0 += t * ar0p[jh];
-                ai0 += t * ai0p[jh];
-                br0 += t * br0p[jh];
-                bi0 += t * bi0p[jh];
-                if constexpr (NB > 1) {
-                    ar1 += t * ar1p[jh];
-                    ai1 += t * ai1p[jh];
-                    br1 += t * br1p[jh];
-                    bi1 += t * bi1p[jh];
-                }
-            }
-        } else {
-            reduce_anal_pair_row_avx2_fma<NB>(T0, nh, ar0p, ar1p, ar2p, ar3p, ai0p, ai1p, ai2p,
-                                              ai3p, ar0, ar1, ar2, ar3, ai0, ai1, ai2, ai3);
-            reduce_anal_pair_row_avx2_fma<NB>(T0, nh, br0p, br1p, br2p, br3p, bi0p, bi1p, bi2p,
-                                              bi3p, br0, br1, br2, br3, bi0, bi1, bi2, bi3);
-        }
-        const std::size_t off = static_cast<std::size_t>(i) * NB;
-        store_anal_panel_row_avx2_fma<Accumulate, NB>(outAR + off, alphaAR, ar0, ar1, ar2, ar3);
-        store_anal_panel_row_avx2_fma<Accumulate, NB>(outAI + off, alphaAI, ai0, ai1, ai2, ai3);
-        store_anal_panel_row_avx2_fma<Accumulate, NB>(outBR + off, alphaBR, br0, br1, br2, br3);
-        store_anal_panel_row_avx2_fma<Accumulate, NB>(outBI + off, alphaBI, bi0, bi1, bi2, bi3);
-    }
+inline void gemm_anal_quad_panel_avx2_fma(const double* OPENLBM_RESTRICT table, int count, int nh,
+                                          double alphaAR, double alphaAI, double alphaBR,
+                                          double alphaBI, const double* inAR, const double* inAI,
+                                          const double* inBR, const double* inBI,
+                                          std::size_t stride, double* OPENLBM_RESTRICT outAR,
+                                          double* OPENLBM_RESTRICT outAI,
+                                          double* OPENLBM_RESTRICT outBR,
+                                          double* OPENLBM_RESTRICT outBI) noexcept {
+    gemm_anal_pair_panel_avx2_fma<Accumulate, NB>(table, count, nh, alphaAR, alphaAI, inAR, inAI,
+                                                  stride, outAR, outAI);
+    gemm_anal_pair_panel_avx2_fma<Accumulate, NB>(table, count, nh, alphaBR, alphaBI, inBR, inBI,
+                                                  stride, outBR, outBI);
 }
 #endif
 
@@ -2184,67 +1998,131 @@ inline void accumulate_curl_div_batch_nonzonal_parity(
 
 #if defined(__AVX2__) && defined(__FMA__) && !defined(_MSC_VER) &&                                 \
     (defined(__GNUC__) || defined(__clang__)) && !defined(OPENLBM_AVX2_ANALYSIS_PACKED_TU)
-// Only complete four-level, nonzonal AVX2 panels use the packed microkernel.
-// Both requested output components and each optional output follow identical rounding;
-// the single-output form avoids packing/accumulating the unrequested pair.
-template <bool DoCurl, bool DoDiv>
-inline void accumulate_curl_div_batch_level4(
-    const double* OPENLBM_RESTRICT P_table, const double* OPENLBM_RESTRICT H_table, int offset,
-    int count, int nh, std::size_t level_stride, std::size_t nm, int rbase, int parity, double md,
-    const double* pAr, const double* pAi, const double* hAr, const double* hAi, const double* pBr,
-    const double* pBi, const double* hBr, const double* hBi, double* curl_spec, double* div_spec,
-    double* OPENLBM_RESTRICT c_pack, const detail::SpectralScratchView& sc, int nlon) noexcept {
-    static_assert(DoCurl || DoDiv);
-    // Very short panels cannot amortize the transpose. The capacity guard also protects
-    // custom grids whose half-latitude count exceeds their longitude count.
-    if (count < 5 || nh > nlon) {
-        accumulate_curl_div_batch_nonzonal_parity<DoCurl, DoDiv, 4>(
-            P_table, H_table, offset, count, nh, level_stride, nm, rbase, parity, md, pAr, pAi, hAr,
-            hAi, pBr, pBi, hBr, hBi, curl_spec, div_spec, c_pack);
-        return;
-    }
-    constexpr int NB = 4;
-    const std::size_t row0 = static_cast<std::size_t>(offset) * nh;
-    const std::size_t csz = static_cast<std::size_t>(count) * NB;
-    [[maybe_unused]] double* cr_buf = c_pack;
-    [[maybe_unused]] double* ci_buf = cr_buf + csz;
-    [[maybe_unused]] double* dr_buf = ci_buf + csz;
-    [[maybe_unused]] double* di_buf = dr_buf + csz;
-    if constexpr (DoCurl && DoDiv) {
-        gemm_anal_level4<false, true>(P_table + row0, count, nh, -md, md, -md, md, pBi, pBr, pAi,
-                                      pAr, level_stride, cr_buf, ci_buf, dr_buf, di_buf, sc);
-        gemm_anal_level4<true, true>(H_table + row0, count, nh, 1.0, 1.0, -1.0, -1.0, hAr, hAi, hBr,
-                                     hBi, level_stride, cr_buf, ci_buf, dr_buf, di_buf, sc);
-    } else if constexpr (DoCurl) {
-        gemm_anal_level4<false, false>(P_table + row0, count, nh, -md, md, 0.0, 0.0, pBi, pBr,
-                                       nullptr, nullptr, level_stride, cr_buf, ci_buf, nullptr,
-                                       nullptr, sc);
-        gemm_anal_level4<true, false>(H_table + row0, count, nh, 1.0, 1.0, 0.0, 0.0, hAr, hAi,
-                                      nullptr, nullptr, level_stride, cr_buf, ci_buf, nullptr,
-                                      nullptr, sc);
-    } else {
-        gemm_anal_level4<false, false>(P_table + row0, count, nh, -md, md, 0.0, 0.0, pAi, pAr,
-                                       nullptr, nullptr, level_stride, dr_buf, di_buf, nullptr,
-                                       nullptr, sc);
-        gemm_anal_level4<true, false>(H_table + row0, count, nh, -1.0, -1.0, 0.0, 0.0, hBr, hBi,
-                                      nullptr, nullptr, level_stride, dr_buf, di_buf, nullptr,
-                                      nullptr, sc);
-    }
-    for (int i = 0; i < count; ++i) {
-        const int ridx = rbase + 2 * (2 * i + parity);
-        for (int b = 0; b < NB; ++b) {
-            const std::size_t off = static_cast<std::size_t>(b) * nm + ridx;
-            if constexpr (DoCurl) {
-                curl_spec[off] = cr_buf[i * NB + b];
-                curl_spec[off + 1] = ci_buf[i * NB + b];
-            }
-            if constexpr (DoDiv) {
-                div_spec[off] = dr_buf[i * NB + b];
-                div_spec[off + 1] = di_buf[i * NB + b];
+inline void store_level4(double* dst, std::size_t nm, __m256d re, __m256d im) noexcept {
+    const auto lo = _mm256_unpacklo_pd(re, im), hi = _mm256_unpackhi_pd(re, im);
+    _mm_storeu_pd(dst, _mm256_castpd256_pd128(lo));
+    _mm_storeu_pd(dst + nm, _mm256_castpd256_pd128(hi));
+    _mm_storeu_pd(dst + 2 * nm, _mm256_extractf128_pd(lo, 1));
+    _mm_storeu_pd(dst + 3 * nm, _mm256_extractf128_pd(hi, 1));
+}
+
+// Each lane follows the original increasing-latitude sum for one level.
+// Mode rows share their packed input, with at most twelve accumulators.
+template <bool Accumulate, int C>
+inline void project_level4(const double* table, int count, int nh, const double* const* x,
+                           const double* alpha, double* work, std::size_t nm, int offset,
+                           double* const* outputs) noexcept {
+    static_assert(C == 2 || C == 4);
+    constexpr int Rows = C == 4 ? 3 : 5;
+    const auto tile = [&]<int N>(int i) {
+        const double* row = table + static_cast<std::size_t>(i) * nh;
+        __m256d acc[N][C] = {};
+        for (int j = 0; j < nh; ++j) {
+            __m256d w[N];
+            for (int q = 0; q < N; ++q)
+                w[q] = _mm256_set1_pd(row[static_cast<std::size_t>(q) * nh + j]);
+            for (int c = 0; c < C; ++c) {
+                const auto v = _mm256_loadu_pd(x[c] + 4 * j);
+                for (int q = 0; q < N; ++q)
+                    acc[q][c] = _mm256_fmadd_pd(w[q], v, acc[q][c]);
             }
         }
-    }
+        // Save the scaled P term. The H pass completes each coefficient
+        // and writes the complex pair directly to the four spectra.
+        for (int q = 0; q < N; ++q) {
+            __m256d result[C];
+            for (int c = 0; c < C; ++c) {
+                auto* dst = work + 4 * (c * count + i + q);
+                const auto a = _mm256_set1_pd(alpha[c]);
+                if constexpr (Accumulate)
+                    result[c] = _mm256_fmadd_pd(a, acc[q][c], _mm256_loadu_pd(dst));
+                else
+                    _mm256_storeu_pd(dst, _mm256_mul_pd(a, acc[q][c]));
+            }
+            if constexpr (Accumulate)
+                for (int c = 0; c < C; c += 2)
+                    store_level4(outputs[c / 2] + offset + 4 * (i + q), nm, result[c],
+                                 result[c + 1]);
+        }
+    };
+    int i = 0;
+    for (; i + Rows <= count; i += Rows)
+        tile.template operator()<Rows>(i);
+    for (; i + 2 <= count; i += 2)
+        tile.template operator()<2>(i);
+    if (i < count) tile.template operator()<1>(i);
 }
+
+struct Level4Parity {
+    const double* P;
+    const double* H;
+    int offset, count;
+    const double* fields[4]; // A real, A imaginary, B real, B imaginary
+};
+
+template <bool DoCurl, bool DoDiv>
+inline void accumulate_curl_div_batch_level4(const Level4Parity (&panel)[2], int nh, int nlon,
+                                             std::size_t stride, std::size_t nm, int rbase,
+                                             double md, double* curl_spec, double* div_spec,
+                                             const detail::SpectralScratchView& sc) noexcept {
+    static_assert(DoCurl || DoDiv);
+    static_assert(detail::SpectralKernelContext::kFftBatch >= 4);
+    constexpr int C = DoCurl && DoDiv ? 4 : 2;
+    // In output order [curl_r, curl_i, div_r, div_i] the P pass uses
+    // [B_i, B_r, A_i, A_r] and the H pass uses [A_r, A_i, B_r, B_i].
+    // A single output selects just the required two columns.
+    constexpr int first = DoCurl ? 0 : 2;
+    const double pm[] = {-md, md, -md, md};
+    const double hm[] = {1.0, 1.0, -1.0, -1.0};
+    double* fft[] = {sc.fft_buf0_re, sc.fft_buf0_im, sc.fft_buf1_re, sc.fft_buf1_im};
+    double* work = sc.c_pack;
+    // For both outputs, the P inputs of one parity become the H inputs
+    // of the other, in reverse order. Reuse each transpose when the two
+    // sets fit in the four idle FFT buffers of at least 4*nlon doubles.
+    constexpr int min_rows = 5;
+    const bool shared =
+        C == 4 && panel[0].count >= min_rows && panel[1].count >= min_rows && nh <= nlon / 2;
+    if (shared) {
+        for (int t = 0; t < 2; ++t)
+            for (int c = 0; c < 4; ++c)
+                pack_anal_level4(fft[c] + 4 * t * nh, panel[t].fields[c], stride, nh);
+    }
+
+    const auto apply = [&]<int t>() {
+        const auto& part = panel[t];
+        const auto& p = part.fields;
+        const auto& h = panel[1 - t].fields;
+        const int count = part.count;
+        // Retain the original reduction of short panels and custom grids.
+        if (count < min_rows || nh > nlon) {
+            accumulate_curl_div_batch_nonzonal_parity<DoCurl, DoDiv, 4>(
+                part.P, part.H, part.offset, count, nh, stride, nm, rbase, t, md, p[0], p[1], h[0],
+                h[1], p[2], p[3], h[2], h[3], curl_spec, div_spec, work);
+            return;
+        }
+        double* outputs[] = {DoCurl ? curl_spec : div_spec, div_spec};
+        const auto pass = [&]<bool H>(const double* table, int source, const double* alpha) {
+            const double* x[C];
+            for (int c = 0; c < C; ++c) {
+                const int field = H ? first + c : 3 - first - c;
+                if (shared)
+                    x[c] = fft[field] + 4 * source * nh;
+                else {
+                    pack_anal_level4(fft[c], panel[source].fields[field], stride, nh);
+                    x[c] = fft[c];
+                }
+            }
+            const auto offset = static_cast<std::size_t>(part.offset) * nh;
+            project_level4<H, C>(table + offset, count, nh, x, alpha, work, nm, rbase + 2 * t,
+                                 outputs);
+        };
+        pass.template operator()<false>(part.P, t, pm);
+        pass.template operator()<true>(part.H, 1 - t, hm + first);
+    };
+    apply.template operator()<0>();
+    apply.template operator()<1>();
+}
+
 #endif
 
 #if defined(OPENLBM_AVX2_ANALYSIS_PACKED_TU) && defined(__AVX2__) &&                               \
@@ -2429,6 +2307,114 @@ template <int BatchWidth, typename Fn> inline void dispatch_fft_batches(int nh, 
         fn.template operator()<1>(jh);
     }
 }
+
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+// Synthesize a few complex columns at once. A coefficient pair advances
+// by four doubles (one skipped degree in a scalar spectrum, or one U/V
+// pair in the packed wind coefficients). Latitude lanes remain independent.
+template <int Pairs>
+inline void synth_complex_columns(int nh, const double* table, int count, const double* const* in,
+                                  double* const* out, const double* next = nullptr,
+                                  int extra = 0) noexcept {
+    static_assert(Pairs >= 1 && Pairs <= 3);
+    constexpr int columns = 2 * Pairs;
+    const auto tile = [&]<int N>(int jh) {
+        __m256d acc[columns][N] = {};
+        const auto legendre = [&](const double* p, int offset, int n) {
+            for (int k = 0; k < n; ++k) {
+                const double* row = p + static_cast<std::size_t>(k) * nh + jh;
+                __m256d values[N];
+                for (int j = 0; j < N; ++j)
+                    values[j] = _mm256_loadu_pd(row + 4 * j);
+                for (int c = 0; c < columns; ++c) {
+                    const double* src = in[c / 2] + 4 * (k + offset) + c % 2;
+                    const auto coeff = _mm256_broadcast_sd(src);
+                    for (int j = 0; j < N; ++j)
+                        acc[c][j] = _mm256_fmadd_pd(coeff, values[j], acc[c][j]);
+                }
+            }
+        };
+        legendre(table, 0, count);
+        if (extra > 0) legendre(next, count, extra);
+        for (int c = 0; c < columns; ++c)
+            for (int j = 0; j < N; ++j)
+                _mm256_storeu_pd(out[c] + jh + 4 * j, acc[c][j]);
+    };
+    int jh = 0;
+    // Use at most twelve accumulators. The caller only selects this
+    // path for complete four-latitude groups.
+    for (; jh + 8 <= nh; jh += 8)
+        tile.template operator()<2>(jh);
+    if (jh < nh) tile.template operator()<1>(jh);
+}
+
+// Read Re/Im directly from the input spectra, including across field
+// boundaries. A zero count writes the required all-zero odd outputs.
+template <int NB>
+inline void synth_scalar_batch(const double* table, int count, int nh, std::size_t stride,
+                               const double* const* spec, int offset, double* re,
+                               double* im) noexcept {
+    constexpr int pairs = NB == 4 ? 2 : NB;
+    for (int b = 0; b < NB; b += pairs) {
+        const double* in[pairs];
+        double* out[2 * pairs];
+        for (int j = 0; j < pairs; ++j) {
+            in[j] = spec[b + j] + offset;
+            out[2 * j] = re + (b + j) * stride;
+            out[2 * j + 1] = im + (b + j) * stride;
+        }
+        synth_complex_columns<pairs>(nh, table, count, in, out);
+    }
+}
+
+// In m>0 wind synthesis the even and odd degrees contribute to the
+// same four outputs, with P and H exchanging roles. Carry the even sum
+// through the odd terms in registers, retaining the original FMA order.
+template <int NB>
+inline void synth_wind_batch(const double* Pe, const double* He, const double* Po, const double* Ho,
+                             int ne, int no, int nh, std::size_t stride, std::size_t nm, int m,
+                             int rbase, const double* inv_lap, const double* vor_base,
+                             const double* div_base, double* const* sym, double* const* anti,
+                             double* scratch) noexcept {
+    const auto md = static_cast<double>(m);
+    const auto m_signed = _mm256_setr_pd(-md, md, -md, md);
+    const auto signs = _mm256_setr_pd(-0.0, -0.0, 0.0, 0.0);
+    // One level at a time, using 8*(ne+no) <= 8*T doubles of c_pack.
+    double* symmetric = scratch;
+    double* antisymmetric = scratch + 4 * (ne + no);
+    for (int b = 0; b < NB; ++b) {
+        const auto pack = [&]<bool Odd>(int count) {
+            double* for_p = Odd ? antisymmetric : symmetric;
+            double* for_h = Odd ? symmetric : antisymmetric;
+            for (int i = 0; i < count; ++i) {
+                const int n = m + 2 * i + Odd;
+                const auto idx = b * nm + rbase + 2 * (2 * i + Odd);
+                const auto v = _mm_loadu_pd(vor_base + idx);
+                const auto d = _mm_loadu_pd(div_base + idx);
+                const auto fields = _mm256_insertf128_pd(_mm256_castpd128_pd256(v), d, 1);
+                const auto data = _mm256_mul_pd(_mm256_set1_pd(inv_lap[n]), fields);
+                // [psi_r, psi_i, chi_r, chi_i] -> [u_r, u_i, v_r, v_i].
+                const int off = 4 * (Odd ? ne + i : i);
+                _mm256_storeu_pd(for_h + off, _mm256_xor_pd(data, signs));
+                _mm256_storeu_pd(for_p + off,
+                                 _mm256_mul_pd(m_signed, _mm256_permute4x64_pd(data, 0x1b)));
+            }
+        };
+        pack.template operator()<false>(ne);
+        pack.template operator()<true>(no);
+        const double* sc[] = {symmetric, symmetric + 2};
+        const double* ac[] = {antisymmetric, antisymmetric + 2};
+        double* so[4];
+        double* ao[4];
+        for (int j = 0; j < 4; ++j) {
+            so[j] = sym[j] + b * stride;
+            ao[j] = anti[j] + b * stride;
+        }
+        synth_complex_columns<2>(nh, Pe, ne, sc, so, Ho, no);
+        synth_complex_columns<2>(nh, He, ne, ac, ao, Po, no);
+    }
+}
+#endif
 
 template <bool Accumulate, int NB>
 inline void accumulate_vordiv_to_uv_batch_nonzonal_parity(
@@ -2662,12 +2648,103 @@ accumulate_curl_div_nonzonal_parity(const double* OPENLBM_RESTRICT P_table,
     }
 }
 
+// Each vector holds the same Fourier sample at adjacent latitudes. Explicit
+// loads keep short complex butterflies vectorized on both GCC and Clang.
+// Unaligned accesses also support partial batches and padded level strides.
+// The scalar specialization uses the same expressions on other targets.
+template <int B> struct FftLanes {
+    static constexpr int step = 1;
+    using Value = double;
+    static Value load(const double* p) noexcept { return *p; }
+    static void store(double* p, Value v) noexcept { *p = v; }
+    static Value madd(Value x, double y, Value z) noexcept {
+#if defined(__AVX2__) && defined(__FMA__) && !defined(_MSC_VER)
+        return std::fma(x, y, z);
+#else
+        return x * y + z;
+#endif
+    }
+};
+#if defined(__SSE2__) && !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__))
+template <> struct FftLanes<2> {
+    static constexpr int step = 2;
+    using Value = __m128d;
+    static Value load(const double* p) noexcept { return _mm_loadu_pd(p); }
+    static void store(double* p, Value v) noexcept { _mm_storeu_pd(p, v); }
+    static Value madd(Value x, double y, Value z) noexcept {
+#if defined(__AVX2__) && defined(__FMA__)
+        return _mm_fmadd_pd(x, _mm_set1_pd(y), z);
+#else
+        return x * y + z;
+#endif
+    }
+};
+#if defined(__AVX2__) && defined(__FMA__)
+template <> struct FftLanes<4> {
+    static constexpr int step = 4;
+    using Value = __m256d;
+    static Value load(const double* p) noexcept { return _mm256_loadu_pd(p); }
+    static void store(double* p, Value v) noexcept { _mm256_storeu_pd(p, v); }
+    static Value madd(Value x, double y, Value z) noexcept {
+        return _mm256_fmadd_pd(x, _mm256_set1_pd(y), z);
+    }
+};
+#else
+template <> struct FftLanes<4> : FftLanes<2> {};
+#endif
+#endif
+
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+// A quartet of adjacent samples from four grid rows becomes four FFT
+// vectors of adjacent latitudes. The same transpose inverts this layout.
+inline void transpose4x4(const double* OPENLBM_RESTRICT src, std::ptrdiff_t in_stride,
+                         double* OPENLBM_RESTRICT dst, std::ptrdiff_t out_stride) noexcept {
+    const auto a = _mm256_loadu_pd(src), b = _mm256_loadu_pd(src + in_stride);
+    const auto c = _mm256_loadu_pd(src + 2 * in_stride), d = _mm256_loadu_pd(src + 3 * in_stride);
+    const auto p = _mm256_unpacklo_pd(a, b), q = _mm256_unpackhi_pd(a, b);
+    const auto r = _mm256_unpacklo_pd(c, d), s = _mm256_unpackhi_pd(c, d);
+    _mm256_storeu_pd(dst, _mm256_permute2f128_pd(p, r, 0x20));
+    _mm256_storeu_pd(dst + out_stride, _mm256_permute2f128_pd(q, s, 0x20));
+    _mm256_storeu_pd(dst + 2 * out_stride, _mm256_permute2f128_pd(p, r, 0x31));
+    _mm256_storeu_pd(dst + 3 * out_stride, _mm256_permute2f128_pd(q, s, 0x31));
+}
+template <bool Pack>
+inline void transpose_latitudes4(const double* OPENLBM_RESTRICT in_n,
+                                 const double* OPENLBM_RESTRICT in_s,
+                                 double* OPENLBM_RESTRICT out_n, double* OPENLBM_RESTRICT out_s,
+                                 std::ptrdiff_t N) noexcept {
+    // Northern latitudes run in the opposite direction to the southern
+    // ones. Keep the two row indices paired across the equator.
+    const std::ptrdiff_t in_step = Pack ? 1 : 4, out_step = Pack ? 4 : 1;
+    const std::ptrdiff_t south_in = Pack ? N : 4, south_out = Pack ? 4 : N;
+    const std::ptrdiff_t north_in = Pack ? -N : 4, north_out = Pack ? 4 : -N;
+    std::ptrdiff_t i = 0;
+    for (; i + 4 <= N; i += 4) {
+        transpose4x4(in_n + i * in_step, north_in, out_n + i * out_step, north_out);
+        transpose4x4(in_s + i * in_step, south_in, out_s + i * out_step, south_out);
+    }
+    // Mixed radices need not fill the last four-longitude tile.
+    for (; i < N; ++i) {
+        for (int b = 0; b < 4; ++b) {
+            if constexpr (Pack) {
+                out_n[i * 4 + b] = in_n[i - b * N];
+                out_s[i * 4 + b] = in_s[i + b * N];
+            } else {
+                out_n[i - b * N] = in_n[i * 4 + b];
+                out_s[i + b * N] = in_s[i * 4 + b];
+            }
+        }
+    }
+}
+#endif
+
 template <bool Need0, bool Need3, int B>
 inline void
 fwd_final_r4_range(int k_begin, int k_end, std::size_t q_stride4, std::size_t sB3,
                    const double* OPENLBM_RESTRICT tw_r, const double* OPENLBM_RESTRICT tw_i,
                    const double* OPENLBM_RESTRICT src_re, const double* OPENLBM_RESTRICT src_im,
                    double* OPENLBM_RESTRICT dst_re, double* OPENLBM_RESTRICT dst_im) noexcept {
+    using Lanes = FftLanes<B>;
     if constexpr (!Need0 && !Need3) {
         return;
     }
@@ -2689,42 +2766,41 @@ fwd_final_r4_range(int k_begin, int k_end, std::size_t q_stride4, std::size_t sB
         const std::size_t i2 = i0 + q_stride4_2;
         const std::size_t i3 = i0 + q_stride4_3;
 
-        OPENLBM_OMP_SIMD
-        for (int b = 0; b < B; ++b) {
+        for (int b = 0; b < B; b += Lanes::step) {
             const std::size_t bu = static_cast<std::size_t>(b);
-            const double b0r = src_re[i0 + bu];
-            const double b0i = src_im[i0 + bu];
+            const auto b0r = Lanes::load(src_re + i0 + bu);
+            const auto b0i = Lanes::load(src_im + i0 + bu);
 
-            const double a1r = src_re[i1 + bu];
-            const double a1i = src_im[i1 + bu];
-            const double b1r = a1r * w1r - a1i * w1i;
-            const double b1i = a1r * w1i + a1i * w1r;
+            const auto a1r = Lanes::load(src_re + i1 + bu);
+            const auto a1i = Lanes::load(src_im + i1 + bu);
+            const auto b1r = a1r * w1r - a1i * w1i;
+            const auto b1i = a1r * w1i + a1i * w1r;
 
-            const double a2r = src_re[i2 + bu];
-            const double a2i = src_im[i2 + bu];
-            const double b2r = a2r * w2r - a2i * w2i;
-            const double b2i = a2r * w2i + a2i * w2r;
+            const auto a2r = Lanes::load(src_re + i2 + bu);
+            const auto a2i = Lanes::load(src_im + i2 + bu);
+            const auto b2r = a2r * w2r - a2i * w2i;
+            const auto b2i = a2r * w2i + a2i * w2r;
 
-            const double a3r = src_re[i3 + bu];
-            const double a3i = src_im[i3 + bu];
-            const double b3r = a3r * w3r - a3i * w3i;
-            const double b3i = a3r * w3i + a3i * w3r;
+            const auto a3r = Lanes::load(src_re + i3 + bu);
+            const auto a3i = Lanes::load(src_im + i3 + bu);
+            const auto b3r = a3r * w3r - a3i * w3i;
+            const auto b3i = a3r * w3i + a3i * w3r;
 
             if constexpr (Need0) {
-                const double t0r = b0r + b2r;
-                const double t0i = b0i + b2i;
-                const double t2r = b1r + b3r;
-                const double t2i = b1i + b3i;
-                dst_re[i0 + bu] = t0r + t2r;
-                dst_im[i0 + bu] = t0i + t2i;
+                const auto t0r = b0r + b2r;
+                const auto t0i = b0i + b2i;
+                const auto t2r = b1r + b3r;
+                const auto t2i = b1i + b3i;
+                Lanes::store(dst_re + i0 + bu, t0r + t2r);
+                Lanes::store(dst_im + i0 + bu, t0i + t2i);
             }
             if constexpr (Need3) {
-                const double t1r = b0r - b2r;
-                const double t1i = b0i - b2i;
-                const double t3r = b1r - b3r;
-                const double t3i = b1i - b3i;
-                dst_re[i0 + sB3 + bu] = t1r - t3i;
-                dst_im[i0 + sB3 + bu] = t1i + t3r;
+                const auto t1r = b0r - b2r;
+                const auto t1i = b0i - b2i;
+                const auto t3r = b1r - b3r;
+                const auto t3i = b1i - b3i;
+                Lanes::store(dst_re + i0 + sB3 + bu, t1r - t3i);
+                Lanes::store(dst_im + i0 + sB3 + bu, t1i + t3r);
             }
         }
     }
@@ -2785,11 +2861,16 @@ void fwd_final_r4_stage(int T, int s, std::size_t q_stride4, const double* OPENL
     }
 }
 
+// Both Stockham routines return true only when a final forward radix-2
+// stage remains. In that case the two output pointers refer to its input.
+// For an inverse transform they can initially point into the interleaved
+// grid so that the last stage can write the result there directly.
 template <bool Inverse, int B>
-void fft_stockham_from_s4(const detail::SpectralKernelContext& ctx, double* OPENLBM_RESTRICT in_re,
+bool fft_stockham_from_s4(const detail::SpectralKernelContext& ctx, double* OPENLBM_RESTRICT in_re,
                           double* OPENLBM_RESTRICT in_im, double* OPENLBM_RESTRICT alt_re,
                           double* OPENLBM_RESTRICT alt_im, double*& out_re,
                           double*& out_im) noexcept {
+    using Lanes = FftLanes<B>;
     const int N = ctx.nlon;
     const std::size_t q_stride4 = static_cast<std::size_t>(N >> 2) * static_cast<std::size_t>(B);
     const std::size_t q_stride2 = static_cast<std::size_t>(N >> 1) * static_cast<std::size_t>(B);
@@ -2801,13 +2882,18 @@ void fft_stockham_from_s4(const detail::SpectralKernelContext& ctx, double* OPEN
     double* OPENLBM_RESTRICT dst_re = alt_re;
     double* OPENLBM_RESTRICT dst_im = alt_im;
 
-    // Restrict forward final radix-4 pruning to sparse inactive-band regimes (4 * ctx.T < N,
-    // i.e., ctx.T < s = N / 4, where >50% of output bins are inactive). Dense grids
-    // (4 * ctx.T >= N, e.g., T85/N256, T21/N64) execute the established full radix-4 loop
-    // directly with zero added branches or call overhead.
+    // Prune the final forward radix-4 stage only if over half its bins
+    // are inactive. Dense grids keep the full radix-4 loop.
     const int r4_end = (!Inverse && 4 * ctx.T < N) ? (N - 1) : N;
-    int s = 4;
-    while (s * 4 <= r4_end) {
+    int next_span = 4;
+    const auto stage = [&]<int fixed>() noexcept {
+        const int s = fixed ? fixed : next_span;
+        if constexpr (Inverse && B == 4) {
+            if (4 * s == N && out_re != nullptr) {
+                dst_re = out_re;
+                dst_im = out_im;
+            }
+        }
         const int q = N / (4 * s);
         const std::size_t sB = static_cast<std::size_t>(s) * static_cast<std::size_t>(B);
         const std::size_t s4B = 4U * sB;
@@ -2835,50 +2921,49 @@ void fft_stockham_from_s4(const detail::SpectralKernelContext& ctx, double* OPEN
                 const std::size_t o2 = o1 + sB;
                 const std::size_t o3 = o2 + sB;
 
-                OPENLBM_OMP_SIMD
-                for (int b = 0; b < B; ++b) {
+                for (int b = 0; b < B; b += Lanes::step) {
                     const std::size_t bu = static_cast<std::size_t>(b);
-                    const double b0r = src_re[i0 + bu];
-                    const double b0i = src_im[i0 + bu];
+                    const auto b0r = Lanes::load(src_re + i0 + bu);
+                    const auto b0i = Lanes::load(src_im + i0 + bu);
 
-                    const double a1r = src_re[i1 + bu];
-                    const double a1i = src_im[i1 + bu];
-                    const double b1r = a1r * w1r - a1i * w1i;
-                    const double b1i = a1r * w1i + a1i * w1r;
+                    const auto a1r = Lanes::load(src_re + i1 + bu);
+                    const auto a1i = Lanes::load(src_im + i1 + bu);
+                    const auto b1r = a1r * w1r - a1i * w1i;
+                    const auto b1i = a1r * w1i + a1i * w1r;
 
-                    const double a2r = src_re[i2 + bu];
-                    const double a2i = src_im[i2 + bu];
-                    const double b2r = a2r * w2r - a2i * w2i;
-                    const double b2i = a2r * w2i + a2i * w2r;
+                    const auto a2r = Lanes::load(src_re + i2 + bu);
+                    const auto a2i = Lanes::load(src_im + i2 + bu);
+                    const auto b2r = a2r * w2r - a2i * w2i;
+                    const auto b2i = a2r * w2i + a2i * w2r;
 
-                    const double a3r = src_re[i3 + bu];
-                    const double a3i = src_im[i3 + bu];
-                    const double b3r = a3r * w3r - a3i * w3i;
-                    const double b3i = a3r * w3i + a3i * w3r;
+                    const auto a3r = Lanes::load(src_re + i3 + bu);
+                    const auto a3i = Lanes::load(src_im + i3 + bu);
+                    const auto b3r = a3r * w3r - a3i * w3i;
+                    const auto b3i = a3r * w3i + a3i * w3r;
 
-                    const double t0r = b0r + b2r;
-                    const double t0i = b0i + b2i;
-                    const double t1r = b0r - b2r;
-                    const double t1i = b0i - b2i;
-                    const double t2r = b1r + b3r;
-                    const double t2i = b1i + b3i;
-                    const double t3r = b1r - b3r;
-                    const double t3i = b1i - b3i;
+                    const auto t0r = b0r + b2r;
+                    const auto t0i = b0i + b2i;
+                    const auto t1r = b0r - b2r;
+                    const auto t1i = b0i - b2i;
+                    const auto t2r = b1r + b3r;
+                    const auto t2i = b1i + b3i;
+                    const auto t3r = b1r - b3r;
+                    const auto t3i = b1i - b3i;
 
-                    dst_re[o0 + bu] = t0r + t2r;
-                    dst_im[o0 + bu] = t0i + t2i;
-                    dst_re[o2 + bu] = t0r - t2r;
-                    dst_im[o2 + bu] = t0i - t2i;
+                    Lanes::store(dst_re + o0 + bu, t0r + t2r);
+                    Lanes::store(dst_im + o0 + bu, t0i + t2i);
+                    Lanes::store(dst_re + o2 + bu, t0r - t2r);
+                    Lanes::store(dst_im + o2 + bu, t0i - t2i);
                     if constexpr (Inverse) {
-                        dst_re[o1 + bu] = t1r - t3i;
-                        dst_im[o1 + bu] = t1i + t3r;
-                        dst_re[o3 + bu] = t1r + t3i;
-                        dst_im[o3 + bu] = t1i - t3r;
+                        Lanes::store(dst_re + o1 + bu, t1r - t3i);
+                        Lanes::store(dst_im + o1 + bu, t1i + t3r);
+                        Lanes::store(dst_re + o3 + bu, t1r + t3i);
+                        Lanes::store(dst_im + o3 + bu, t1i - t3r);
                     } else {
-                        dst_re[o1 + bu] = t1r + t3i;
-                        dst_im[o1 + bu] = t1i - t3r;
-                        dst_re[o3 + bu] = t1r - t3i;
-                        dst_im[o3 + bu] = t1i + t3r;
+                        Lanes::store(dst_re + o1 + bu, t1r + t3i);
+                        Lanes::store(dst_im + o1 + bu, t1i - t3r);
+                        Lanes::store(dst_re + o3 + bu, t1r - t3i);
+                        Lanes::store(dst_im + o3 + bu, t1i + t3r);
                     }
                 }
             }
@@ -2888,8 +2973,18 @@ void fft_stockham_from_s4(const detail::SpectralKernelContext& ctx, double* OPEN
         tw_i += 3 * s;
         std::swap(src_re, dst_re);
         std::swap(src_im, dst_im);
-        s *= 4;
+        next_span = s * 4;
+    };
+    // The first full-lane stages have fixed strides on every power-of-two
+    // grid. Leave the final sparse stage for fwd_final_r4_stage below.
+    if constexpr (B == 4 && Lanes::step == 4) {
+        if (16 <= r4_end) stage.template operator()<4>();
+        if (64 <= r4_end) stage.template operator()<16>();
+        if (256 <= r4_end) stage.template operator()<64>();
     }
+    while (next_span * 4 <= r4_end)
+        stage.template operator()<0>();
+    int s = next_span;
 
     if constexpr (!Inverse) {
         if (s * 4 == N) {
@@ -2900,117 +2995,59 @@ void fft_stockham_from_s4(const detail::SpectralKernelContext& ctx, double* OPEN
         }
     }
 
-    if (s < N) {
-        // Final radix-2 stage (s = N / 2, q = 1)
-        const std::size_t sB = static_cast<std::size_t>(s) * static_cast<std::size_t>(B);
-        auto run_r2_both = [&](int k_beg, int k_end) noexcept {
-            const double* OPENLBM_RESTRICT sr = src_re;
-            const double* OPENLBM_RESTRICT si = src_im;
-            double* OPENLBM_RESTRICT dr = dst_re;
-            double* OPENLBM_RESTRICT di = dst_im;
-            for (int k = k_beg; k < k_end; ++k) {
-                const double wr = tw_r[k];
-                const double wi = Inverse ? -tw_i[k] : tw_i[k];
-                const std::size_t kB = static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
-                OPENLBM_OMP_SIMD
-                for (int b = 0; b < B; ++b) {
-                    const std::size_t bu = static_cast<std::size_t>(b);
-                    const double a0r = sr[kB + bu];
-                    const double a0i = si[kB + bu];
-                    const double a1r = sr[kB + q_stride2 + bu];
-                    const double a1i = si[kB + q_stride2 + bu];
-                    const double vr = a1r * wr - a1i * wi;
-                    const double vi = a1r * wi + a1i * wr;
-                    dr[kB + bu] = a0r + vr;
-                    di[kB + bu] = a0i + vi;
-                    dr[kB + sB + bu] = a0r - vr;
-                    di[kB + sB + bu] = a0i - vi;
-                }
-            }
-        };
-
-        if constexpr (!Inverse) {
-            if (2 * ctx.T + 1 < N) {
-                // Forward callers only read output bins 0..T (d0) and N - T..N - 1 (d1).
-                auto run_r2_d0 = [&](int k_beg, int k_end) noexcept {
-                    const double* OPENLBM_RESTRICT sr = src_re;
-                    const double* OPENLBM_RESTRICT si = src_im;
-                    double* OPENLBM_RESTRICT dr = dst_re;
-                    double* OPENLBM_RESTRICT di = dst_im;
-                    for (int k = k_beg; k < k_end; ++k) {
-                        const double wr = tw_r[k];
-                        const double wi = tw_i[k];
-                        const std::size_t kB =
-                            static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
-                        OPENLBM_OMP_SIMD
-                        for (int b = 0; b < B; ++b) {
-                            const std::size_t bu = static_cast<std::size_t>(b);
-                            const double a0r = sr[kB + bu];
-                            const double a0i = si[kB + bu];
-                            const double a1r = sr[kB + q_stride2 + bu];
-                            const double a1i = si[kB + q_stride2 + bu];
-                            const double vr = a1r * wr - a1i * wi;
-                            const double vi = a1r * wi + a1i * wr;
-                            dr[kB + bu] = a0r + vr;
-                            di[kB + bu] = a0i + vi;
-                        }
-                    }
-                };
-                auto run_r2_d1 = [&](int k_beg, int k_end) noexcept {
-                    const double* OPENLBM_RESTRICT sr = src_re;
-                    const double* OPENLBM_RESTRICT si = src_im;
-                    double* OPENLBM_RESTRICT dr = dst_re;
-                    double* OPENLBM_RESTRICT di = dst_im;
-                    for (int k = k_beg; k < k_end; ++k) {
-                        const double wr = tw_r[k];
-                        const double wi = tw_i[k];
-                        const std::size_t kB =
-                            static_cast<std::size_t>(k) * static_cast<std::size_t>(B);
-                        OPENLBM_OMP_SIMD
-                        for (int b = 0; b < B; ++b) {
-                            const std::size_t bu = static_cast<std::size_t>(b);
-                            const double a0r = sr[kB + bu];
-                            const double a0i = si[kB + bu];
-                            const double a1r = sr[kB + q_stride2 + bu];
-                            const double a1i = si[kB + q_stride2 + bu];
-                            const double vr = a1r * wr - a1i * wi;
-                            const double vi = a1r * wi + a1i * wr;
-                            dr[kB + sB + bu] = a0r - vr;
-                            di[kB + sB + bu] = a0i - vi;
-                        }
-                    }
-                };
-
-                const int k_d0_end = ctx.T + 1;
-                const int k_d1_beg = s - ctx.T;
-                if (k_d0_end <= k_d1_beg) {
-                    run_r2_d0(0, k_d0_end);
-                    // Skip k in [k_d0_end, k_d1_beg) completely (unused middle bins).
-                    run_r2_d1(k_d1_beg, s);
-                } else {
-                    run_r2_d0(0, k_d1_beg);
-                    run_r2_both(k_d1_beg, k_d0_end);
-                    run_r2_d1(k_d0_end, s);
-                }
-            } else {
-                run_r2_both(0, s);
-            }
-        } else {
-            run_r2_both(0, s);
+    if constexpr (Inverse && B == 4) {
+        if (out_re != nullptr && s < N) {
+            dst_re = out_re;
+            dst_im = out_im;
         }
-        std::swap(src_re, dst_re);
-        std::swap(src_im, dst_im);
     }
-
     out_re = src_re;
     out_im = src_im;
+    if constexpr (!Inverse) {
+        // Fold a remaining radix-2 stage into Fourier coefficient extraction.
+        return s < N;
+    }
+    if (s < N) {
+        for (int k = 0; k < s; ++k) {
+            const double wr = tw_r[k], wi = -tw_i[k];
+            for (int b = 0; b < B; b += Lanes::step) {
+                const std::size_t i = static_cast<std::size_t>(k * B + b);
+                const std::size_t j = i + q_stride2;
+                const auto a0r = Lanes::load(src_re + i);
+                const auto a0i = Lanes::load(src_im + i);
+                const auto a1r = Lanes::load(src_re + j);
+                const auto a1i = Lanes::load(src_im + j);
+                const auto vr = a1r * wr - a1i * wi;
+                const auto vi = a1r * wi + a1i * wr;
+                Lanes::store(dst_re + i, a0r + vr);
+                Lanes::store(dst_im + i, a0i + vi);
+                Lanes::store(dst_re + j, a0r - vr);
+                Lanes::store(dst_im + j, a0i - vi);
+            }
+        }
+        out_re = dst_re;
+        out_im = dst_im;
+    }
+    return false;
 }
 
 template <bool Inverse, int B>
-void fft_stockham_mixed(const detail::SpectralKernelContext& ctx, double* OPENLBM_RESTRICT in_re,
+bool fft_stockham_mixed(const detail::SpectralKernelContext& ctx, double* OPENLBM_RESTRICT in_re,
                         double* OPENLBM_RESTRICT in_im, double* OPENLBM_RESTRICT alt_re,
-                        double* OPENLBM_RESTRICT alt_im, double*& out_re,
-                        double*& out_im) noexcept {
+                        double* OPENLBM_RESTRICT alt_im, double*& out_re, double*& out_im,
+                        const double* grid_re = nullptr, const double* grid_im = nullptr) noexcept {
+#if defined(__clang__) && defined(__AVX2__) && defined(__FMA__) && !defined(_MSC_VER)
+    // Packing an inverse pair changes which twiddle product Clang rounds
+    // first. With native AVX-512 this also affects groups of four. Let the
+    // compiler vectorize the original scalar expressions in those cases.
+#if defined(__AVX512F__)
+    using Lanes = FftLanes<Inverse ? 1 : B>;
+#else
+    using Lanes = FftLanes<B == 2 && Inverse ? 1 : B>;
+#endif
+#else
+    using Lanes = FftLanes<B>;
+#endif
     constexpr std::size_t kB = static_cast<std::size_t>(B);
     constexpr double kSin60 = 0.86602540378443864676372317075294;   // sqrt(3) / 2
     constexpr double kCos72 = 0.30901699437494742410229341718282;   // cos(2*pi/5)
@@ -3020,22 +3057,40 @@ void fft_stockham_mixed(const detail::SpectralKernelContext& ctx, double* OPENLB
     constexpr double kDir = Inverse ? 1.0 : -1.0;
 
     const int N = ctx.nlon;
-    double* OPENLBM_RESTRICT src_re = in_re;
-    double* OPENLBM_RESTRICT src_im = in_im;
+    double* OPENLBM_RESTRICT work_re = in_re;
+    double* OPENLBM_RESTRICT work_im = in_im;
     double* OPENLBM_RESTRICT dst_re = alt_re;
     double* OPENLBM_RESTRICT dst_im = alt_im;
 
     for (int st_idx = 0; st_idx < ctx.num_fft_stages; ++st_idx) {
         const SpectralTransform::FftStage& st = ctx.fft_stages[st_idx];
+        // Stage zero can read interleaved grid rows directly. Later stages
+        // ping-pong only between scratch buffers, leaving the grid untouched.
+        const bool direct = !Inverse && st_idx == 0 && grid_re != nullptr;
+        const double* OPENLBM_RESTRICT src_re = direct ? grid_re : work_re;
+        const double* OPENLBM_RESTRICT src_im = direct ? grid_im : work_im;
+        if constexpr (Inverse && B == 4) {
+            if (st_idx + 1 == ctx.num_fft_stages && out_re) {
+                dst_re = out_re;
+                dst_im = out_im;
+            }
+        }
         const int r = st.radix;
         const int s = st.s;
         const int q = st.q;
         const std::size_t sB = static_cast<std::size_t>(s) * kB;
         const std::size_t q_stride = static_cast<std::size_t>(N / r) * kB;
-        const double* OPENLBM_RESTRICT tw_r = ctx.stage_tw_re + st.tw_offset;
-        const double* OPENLBM_RESTRICT tw_i = ctx.stage_tw_im + st.tw_offset;
+        const double* OPENLBM_RESTRICT tw_r = s == 1 ? nullptr : ctx.stage_tw_re + st.tw_offset;
+        const double* OPENLBM_RESTRICT tw_i = s == 1 ? nullptr : ctx.stage_tw_im + st.tw_offset;
 
         if (r == 2) {
+            // The mixed plan places its sole radix-2 stage last.
+            if constexpr (!Inverse) {
+                out_re = work_re;
+                out_im = work_im;
+                return true;
+            }
+
             const std::size_t s2B = 2U * sB;
             for (int p = 0; p < q; ++p) {
                 const std::size_t in_p = static_cast<std::size_t>(p) * sB;
@@ -3048,19 +3103,18 @@ void fft_stockham_mixed(const detail::SpectralKernelContext& ctx, double* OPENLB
                     const std::size_t i1 = i0 + q_stride;
                     const std::size_t o0 = out_p + kB_off;
                     const std::size_t o1 = o0 + sB;
-                    OPENLBM_OMP_SIMD
-                    for (int b = 0; b < B; ++b) {
+                    for (int b = 0; b < B; b += Lanes::step) {
                         const std::size_t bu = static_cast<std::size_t>(b);
-                        const double a0r = src_re[i0 + bu];
-                        const double a0i = src_im[i0 + bu];
-                        const double a1r = src_re[i1 + bu];
-                        const double a1i = src_im[i1 + bu];
-                        const double b1r = (s == 1) ? a1r : (a1r * w1r - a1i * w1i);
-                        const double b1i = (s == 1) ? a1i : (a1r * w1i + a1i * w1r);
-                        dst_re[o0 + bu] = a0r + b1r;
-                        dst_im[o0 + bu] = a0i + b1i;
-                        dst_re[o1 + bu] = a0r - b1r;
-                        dst_im[o1 + bu] = a0i - b1i;
+                        const auto a0r = Lanes::load(src_re + i0 + bu);
+                        const auto a0i = Lanes::load(src_im + i0 + bu);
+                        const auto a1r = Lanes::load(src_re + i1 + bu);
+                        const auto a1i = Lanes::load(src_im + i1 + bu);
+                        const auto b1r = (s == 1) ? a1r : (a1r * w1r - a1i * w1i);
+                        const auto b1i = (s == 1) ? a1i : (a1r * w1i + a1i * w1r);
+                        Lanes::store(dst_re + o0 + bu, a0r + b1r);
+                        Lanes::store(dst_im + o0 + bu, a0i + b1i);
+                        Lanes::store(dst_re + o1 + bu, a0r - b1r);
+                        Lanes::store(dst_im + o1 + bu, a0i - b1i);
                     }
                 }
             }
@@ -3085,36 +3139,35 @@ void fft_stockham_mixed(const detail::SpectralKernelContext& ctx, double* OPENLB
                     const std::size_t o0 = out_p + kB_off;
                     const std::size_t o1 = o0 + sB;
                     const std::size_t o2 = o1 + sB;
-                    OPENLBM_OMP_SIMD
-                    for (int b = 0; b < B; ++b) {
+                    for (int b = 0; b < B; b += Lanes::step) {
                         const std::size_t bu = static_cast<std::size_t>(b);
-                        const double b0r = src_re[i0 + bu];
-                        const double b0i = src_im[i0 + bu];
-                        const double a1r = src_re[i1 + bu];
-                        const double a1i = src_im[i1 + bu];
-                        const double a2r = src_re[i2 + bu];
-                        const double a2i = src_im[i2 + bu];
-                        const double b1r = (s == 1) ? a1r : (a1r * w1r - a1i * w1i);
-                        const double b1i = (s == 1) ? a1i : (a1r * w1i + a1i * w1r);
-                        const double b2r = (s == 1) ? a2r : (a2r * w2r - a2i * w2i);
-                        const double b2i = (s == 1) ? a2i : (a2r * w2i + a2i * w2r);
+                        const auto b0r = Lanes::load(src_re + i0 + bu);
+                        const auto b0i = Lanes::load(src_im + i0 + bu);
+                        const auto a1r = Lanes::load(src_re + i1 + bu);
+                        const auto a1i = Lanes::load(src_im + i1 + bu);
+                        const auto a2r = Lanes::load(src_re + i2 + bu);
+                        const auto a2i = Lanes::load(src_im + i2 + bu);
+                        const auto b1r = (s == 1) ? a1r : (a1r * w1r - a1i * w1i);
+                        const auto b1i = (s == 1) ? a1i : (a1r * w1i + a1i * w1r);
+                        const auto b2r = (s == 1) ? a2r : (a2r * w2r - a2i * w2i);
+                        const auto b2i = (s == 1) ? a2i : (a2r * w2i + a2i * w2r);
 
-                        const double t1r = b1r + b2r;
-                        const double t1i = b1i + b2i;
-                        const double t2r = b1r - b2r;
-                        const double t2i = b1i - b2i;
+                        const auto t1r = b1r + b2r;
+                        const auto t1i = b1i + b2i;
+                        const auto t2r = b1r - b2r;
+                        const auto t2i = b1i - b2i;
 
-                        const double m1r = b0r - 0.5 * t1r;
-                        const double m1i = b0i - 0.5 * t1i;
-                        const double s2r = kS3 * t2r;
-                        const double s2i = kS3 * t2i;
+                        const auto m1r = b0r - 0.5 * t1r;
+                        const auto m1i = b0i - 0.5 * t1i;
+                        const auto s2r = kS3 * t2r;
+                        const auto s2i = kS3 * t2i;
 
-                        dst_re[o0 + bu] = b0r + t1r;
-                        dst_im[o0 + bu] = b0i + t1i;
-                        dst_re[o1 + bu] = m1r - s2i;
-                        dst_im[o1 + bu] = m1i + s2r;
-                        dst_re[o2 + bu] = m1r + s2i;
-                        dst_im[o2 + bu] = m1i - s2r;
+                        Lanes::store(dst_re + o0 + bu, b0r + t1r);
+                        Lanes::store(dst_im + o0 + bu, b0i + t1i);
+                        Lanes::store(dst_re + o1 + bu, m1r - s2i);
+                        Lanes::store(dst_im + o1 + bu, m1i + s2r);
+                        Lanes::store(dst_re + o2 + bu, m1r + s2i);
+                        Lanes::store(dst_im + o2 + bu, m1i - s2r);
                     }
                 }
             }
@@ -3144,47 +3197,46 @@ void fft_stockham_mixed(const detail::SpectralKernelContext& ctx, double* OPENLB
                     const std::size_t o1 = o0 + sB;
                     const std::size_t o2 = o1 + sB;
                     const std::size_t o3 = o2 + sB;
-                    OPENLBM_OMP_SIMD
-                    for (int b = 0; b < B; ++b) {
+                    for (int b = 0; b < B; b += Lanes::step) {
                         const std::size_t bu = static_cast<std::size_t>(b);
-                        const double b0r = src_re[i0 + bu];
-                        const double b0i = src_im[i0 + bu];
-                        const double a1r = src_re[i1 + bu];
-                        const double a1i = src_im[i1 + bu];
-                        const double a2r = src_re[i2 + bu];
-                        const double a2i = src_im[i2 + bu];
-                        const double a3r = src_re[i3 + bu];
-                        const double a3i = src_im[i3 + bu];
-                        const double b1r = (s == 1) ? a1r : (a1r * w1r - a1i * w1i);
-                        const double b1i = (s == 1) ? a1i : (a1r * w1i + a1i * w1r);
-                        const double b2r = (s == 1) ? a2r : (a2r * w2r - a2i * w2i);
-                        const double b2i = (s == 1) ? a2i : (a2r * w2i + a2i * w2r);
-                        const double b3r = (s == 1) ? a3r : (a3r * w3r - a3i * w3i);
-                        const double b3i = (s == 1) ? a3i : (a3r * w3i + a3i * w3r);
+                        const auto b0r = Lanes::load(src_re + i0 + bu);
+                        const auto b0i = Lanes::load(src_im + i0 + bu);
+                        const auto a1r = Lanes::load(src_re + i1 + bu);
+                        const auto a1i = Lanes::load(src_im + i1 + bu);
+                        const auto a2r = Lanes::load(src_re + i2 + bu);
+                        const auto a2i = Lanes::load(src_im + i2 + bu);
+                        const auto a3r = Lanes::load(src_re + i3 + bu);
+                        const auto a3i = Lanes::load(src_im + i3 + bu);
+                        const auto b1r = (s == 1) ? a1r : (a1r * w1r - a1i * w1i);
+                        const auto b1i = (s == 1) ? a1i : (a1r * w1i + a1i * w1r);
+                        const auto b2r = (s == 1) ? a2r : (a2r * w2r - a2i * w2i);
+                        const auto b2i = (s == 1) ? a2i : (a2r * w2i + a2i * w2r);
+                        const auto b3r = (s == 1) ? a3r : (a3r * w3r - a3i * w3i);
+                        const auto b3i = (s == 1) ? a3i : (a3r * w3i + a3i * w3r);
 
-                        const double t0r = b0r + b2r;
-                        const double t0i = b0i + b2i;
-                        const double t1r = b0r - b2r;
-                        const double t1i = b0i - b2i;
-                        const double t2r = b1r + b3r;
-                        const double t2i = b1i + b3i;
-                        const double t3r = b1r - b3r;
-                        const double t3i = b1i - b3i;
+                        const auto t0r = b0r + b2r;
+                        const auto t0i = b0i + b2i;
+                        const auto t1r = b0r - b2r;
+                        const auto t1i = b0i - b2i;
+                        const auto t2r = b1r + b3r;
+                        const auto t2i = b1i + b3i;
+                        const auto t3r = b1r - b3r;
+                        const auto t3i = b1i - b3i;
 
-                        dst_re[o0 + bu] = t0r + t2r;
-                        dst_im[o0 + bu] = t0i + t2i;
-                        dst_re[o2 + bu] = t0r - t2r;
-                        dst_im[o2 + bu] = t0i - t2i;
+                        Lanes::store(dst_re + o0 + bu, t0r + t2r);
+                        Lanes::store(dst_im + o0 + bu, t0i + t2i);
+                        Lanes::store(dst_re + o2 + bu, t0r - t2r);
+                        Lanes::store(dst_im + o2 + bu, t0i - t2i);
                         if constexpr (Inverse) {
-                            dst_re[o1 + bu] = t1r - t3i;
-                            dst_im[o1 + bu] = t1i + t3r;
-                            dst_re[o3 + bu] = t1r + t3i;
-                            dst_im[o3 + bu] = t1i - t3r;
+                            Lanes::store(dst_re + o1 + bu, t1r - t3i);
+                            Lanes::store(dst_im + o1 + bu, t1i + t3r);
+                            Lanes::store(dst_re + o3 + bu, t1r + t3i);
+                            Lanes::store(dst_im + o3 + bu, t1i - t3r);
                         } else {
-                            dst_re[o1 + bu] = t1r + t3i;
-                            dst_im[o1 + bu] = t1i - t3r;
-                            dst_re[o3 + bu] = t1r - t3i;
-                            dst_im[o3 + bu] = t1i + t3r;
+                            Lanes::store(dst_re + o1 + bu, t1r + t3i);
+                            Lanes::store(dst_im + o1 + bu, t1i - t3r);
+                            Lanes::store(dst_re + o3 + bu, t1r - t3i);
+                            Lanes::store(dst_im + o3 + bu, t1i + t3r);
                         }
                     }
                 }
@@ -3224,68 +3276,86 @@ void fft_stockham_mixed(const detail::SpectralKernelContext& ctx, double* OPENLB
                     const std::size_t o2 = o1 + sB;
                     const std::size_t o3 = o2 + sB;
                     const std::size_t o4 = o3 + sB;
-                    OPENLBM_OMP_SIMD
-                    for (int b = 0; b < B; ++b) {
+                    for (int b = 0; b < B; b += Lanes::step) {
                         const std::size_t bu = static_cast<std::size_t>(b);
-                        const double b0r = src_re[i0 + bu];
-                        const double b0i = src_im[i0 + bu];
-                        const double a1r = src_re[i1 + bu];
-                        const double a1i = src_im[i1 + bu];
-                        const double a2r = src_re[i2 + bu];
-                        const double a2i = src_im[i2 + bu];
-                        const double a3r = src_re[i3 + bu];
-                        const double a3i = src_im[i3 + bu];
-                        const double a4r = src_re[i4 + bu];
-                        const double a4i = src_im[i4 + bu];
-                        const double b1r = (s == 1) ? a1r : (a1r * w1r - a1i * w1i);
-                        const double b1i = (s == 1) ? a1i : (a1r * w1i + a1i * w1r);
-                        const double b2r = (s == 1) ? a2r : (a2r * w2r - a2i * w2i);
-                        const double b2i = (s == 1) ? a2i : (a2r * w2i + a2i * w2r);
-                        const double b3r = (s == 1) ? a3r : (a3r * w3r - a3i * w3i);
-                        const double b3i = (s == 1) ? a3i : (a3r * w3i + a3i * w3r);
-                        const double b4r = (s == 1) ? a4r : (a4r * w4r - a4i * w4i);
-                        const double b4i = (s == 1) ? a4i : (a4r * w4i + a4i * w4r);
+                        const auto b0r = Lanes::load(src_re + i0 + bu);
+                        const auto b0i = Lanes::load(src_im + i0 + bu);
+                        const auto a1r = Lanes::load(src_re + i1 + bu);
+                        const auto a1i = Lanes::load(src_im + i1 + bu);
+                        const auto a2r = Lanes::load(src_re + i2 + bu);
+                        const auto a2i = Lanes::load(src_im + i2 + bu);
+                        const auto a3r = Lanes::load(src_re + i3 + bu);
+                        const auto a3i = Lanes::load(src_im + i3 + bu);
+                        const auto a4r = Lanes::load(src_re + i4 + bu);
+                        const auto a4i = Lanes::load(src_im + i4 + bu);
+                        const auto b1r = (s == 1) ? a1r : (a1r * w1r - a1i * w1i);
+                        const auto b1i = (s == 1) ? a1i : (a1r * w1i + a1i * w1r);
+                        const auto b2r = (s == 1) ? a2r : (a2r * w2r - a2i * w2i);
+                        const auto b2i = (s == 1) ? a2i : (a2r * w2i + a2i * w2r);
+                        const auto b3r = (s == 1) ? a3r : (a3r * w3r - a3i * w3i);
+                        const auto b3i = (s == 1) ? a3i : (a3r * w3i + a3i * w3r);
+                        const auto b4r = (s == 1) ? a4r : (a4r * w4r - a4i * w4i);
+                        const auto b4i = (s == 1) ? a4i : (a4r * w4i + a4i * w4r);
 
-                        const double t1r = b1r + b4r;
-                        const double t1i = b1i + b4i;
-                        const double t2r = b2r + b3r;
-                        const double t2i = b2i + b3i;
-                        const double t3r = b1r - b4r;
-                        const double t3i = b1i - b4i;
-                        const double t4r = b2r - b3r;
-                        const double t4i = b2i - b3i;
+                        const auto t1r = b1r + b4r;
+                        const auto t1i = b1i + b4i;
+                        const auto t2r = b2r + b3r;
+                        const auto t2i = b2i + b3i;
+                        const auto t3r = b1r - b4r;
+                        const auto t3i = b1i - b4i;
+                        const auto t4r = b2r - b3r;
+                        const auto t4i = b2i - b3i;
 
-                        const double m1r = b0r + kCos72 * t1r + kCos144 * t2r;
-                        const double m1i = b0i + kCos72 * t1i + kCos144 * t2i;
-                        const double m2r = b0r + kCos144 * t1r + kCos72 * t2r;
-                        const double m2i = b0i + kCos144 * t1i + kCos72 * t2i;
+                        const auto m1r = b0r + kCos72 * t1r + kCos144 * t2r;
+                        const auto m1i = b0i + kCos72 * t1i + kCos144 * t2i;
+                        const auto m2r = b0r + kCos144 * t1r + kCos72 * t2r;
+                        const auto m2i = b0i + kCos144 * t1i + kCos72 * t2i;
 
-                        const double u1r = kS51 * t3r + kS52 * t4r;
-                        const double u1i = kS51 * t3i + kS52 * t4i;
-                        const double u2r = kS52 * t3r - kS51 * t4r;
-                        const double u2i = kS52 * t3i - kS51 * t4i;
+                        const auto u1r = kS51 * t3r + kS52 * t4r;
+                        const auto u1i = kS51 * t3i + kS52 * t4i;
+                        const auto u2r = kS52 * t3r - kS51 * t4r;
+                        const auto u2i = kS52 * t3i - kS51 * t4i;
 
-                        dst_re[o0 + bu] = b0r + t1r + t2r;
-                        dst_im[o0 + bu] = b0i + t1i + t2i;
-                        dst_re[o1 + bu] = m1r - u1i;
-                        dst_im[o1 + bu] = m1i + u1r;
-                        dst_re[o4 + bu] = m1r + u1i;
-                        dst_im[o4 + bu] = m1i - u1r;
-                        dst_re[o2 + bu] = m2r - u2i;
-                        dst_im[o2 + bu] = m2i + u2r;
-                        dst_re[o3 + bu] = m2r + u2i;
-                        dst_im[o3 + bu] = m2i - u2r;
+                        Lanes::store(dst_re + o0 + bu, b0r + t1r + t2r);
+                        Lanes::store(dst_im + o0 + bu, b0i + t1i + t2i);
+                        Lanes::store(dst_re + o1 + bu, m1r - u1i);
+                        Lanes::store(dst_im + o1 + bu, m1i + u1r);
+                        Lanes::store(dst_re + o4 + bu, m1r + u1i);
+                        Lanes::store(dst_im + o4 + bu, m1i - u1r);
+                        Lanes::store(dst_re + o2 + bu, m2r - u2i);
+                        Lanes::store(dst_im + o2 + bu, m2i + u2r);
+                        Lanes::store(dst_re + o3 + bu, m2r + u2i);
+                        Lanes::store(dst_im + o3 + bu, m2i - u2r);
                     }
                 }
             }
         }
 
-        std::swap(src_re, dst_re);
-        std::swap(src_im, dst_im);
+        std::swap(work_re, dst_re);
+        std::swap(work_im, dst_im);
     }
 
-    out_re = src_re;
-    out_im = src_im;
+    out_re = work_re;
+    out_im = work_im;
+    return false;
+}
+
+// The forward FFT reads the next pair of latitude strips, while the
+// inverse FFT writes the current pair in butterfly order. Request one
+// cache line at a time before the non-contiguous accesses begin.
+template <bool Write, int B>
+inline void prefetch_fft_grid([[maybe_unused]] const detail::SpectralKernelContext& ctx,
+                              [[maybe_unused]] int jh,
+                              [[maybe_unused]] const double* grid) noexcept {
+#if defined(__GNUC__) && defined(__AVX2__)
+    const int N = ctx.nlon;
+    if (B == 4 && ctx.interleaved && N > 32 && jh + B <= ctx.nh) {
+        for (int k = 0; k < N * B; k += 8) {
+            __builtin_prefetch(grid + jh * N + k, Write, 2);
+            __builtin_prefetch(grid + (ctx.nlat - jh - B) * N + k, Write, 2);
+        }
+    }
+#endif
 }
 
 template <int B>
@@ -3295,6 +3365,7 @@ void fft_forward_batch(const detail::SpectralKernelContext& ctx, int jh0,
                        const detail::SpectralScratchView& sc, double* OPENLBM_RESTRICT s_re,
                        double* OPENLBM_RESTRICT s_im, double* OPENLBM_RESTRICT a_re,
                        double* OPENLBM_RESTRICT a_im) noexcept {
+    using Lanes = FftLanes<B>;
     const int N = ctx.nlon;
     const int nh = ctx.nh;
 
@@ -3303,6 +3374,8 @@ void fft_forward_batch(const detail::SpectralKernelContext& ctx, int jh0,
     double* OPENLBM_RESTRICT buf1_re = sc.fft_buf1_re;
     double* OPENLBM_RESTRICT buf1_im = sc.fft_buf1_im;
 
+    prefetch_fft_grid<false, B>(ctx, jh0 + B, grid_in);
+    bool radix2 = false;
     double* out_re = nullptr;
     double* out_im = nullptr;
     if (ctx.is_pow2_nlon) {
@@ -3310,107 +3383,167 @@ void fft_forward_batch(const detail::SpectralKernelContext& ctx, int jh0,
         const int q2 = q0 * 2;
         const int q3 = q0 * 3;
 
-        // Fused load + twiddle-free Stockham radix-4 Stage 0 (s = 1 -> s = 4)
-        for (int b = 0; b < B; ++b) {
-            const int jh = jh0 + b;
-            const int jn = ctx.nlat - 1 - jh;
-            const double* OPENLBM_RESTRICT in_n =
-                grid_in + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
-            const double* OPENLBM_RESTRICT in_s =
-                grid_in + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
+        // Fused load + twiddle-free Stockham radix-4 Stage 0 (s = 1 -> s = 4).
+        // Batch independent latitudes together for contiguous butterfly stores.
+        const auto stage0 = [&]<bool Interleaved>(const double* north,
+                                                  const double* south) noexcept {
+            constexpr int stride = Interleaved ? B : 1;
             for (int p = 0; p < q0; ++p) {
-                const double a0r = in_n[p];
-                const double a0i = in_s[p];
-                const double a1r = in_n[p + q0];
-                const double a1i = in_s[p + q0];
-                const double a2r = in_n[p + q2];
-                const double a2i = in_s[p + q2];
-                const double a3r = in_n[p + q3];
-                const double a3i = in_s[p + q3];
+                using StageLanes = FftLanes<Interleaved ? B : 1>;
+                for (int b = 0; b < B; b += StageLanes::step) {
+                    const int x = Interleaved ? p * B + b : p;
+                    const double* OPENLBM_RESTRICT in_n = north - (Interleaved ? 0 : b * N) + x;
+                    const double* OPENLBM_RESTRICT in_s = south + (Interleaved ? 0 : b * N) + x;
+                    const auto a0r = StageLanes::load(in_n);
+                    const auto a0i = StageLanes::load(in_s);
+                    const auto a1r = StageLanes::load(in_n + q0 * stride);
+                    const auto a1i = StageLanes::load(in_s + q0 * stride);
+                    const auto a2r = StageLanes::load(in_n + q2 * stride);
+                    const auto a2i = StageLanes::load(in_s + q2 * stride);
+                    const auto a3r = StageLanes::load(in_n + q3 * stride);
+                    const auto a3i = StageLanes::load(in_s + q3 * stride);
 
-                const double t0r = a0r + a2r;
-                const double t0i = a0i + a2i;
-                const double t1r = a0r - a2r;
-                const double t1i = a0i - a2i;
-                const double t2r = a1r + a3r;
-                const double t2i = a1i + a3i;
-                const double t3r = a1r - a3r;
-                const double t3i = a1i - a3i;
+                    const auto t0r = a0r + a2r;
+                    const auto t0i = a0i + a2i;
+                    const auto t1r = a0r - a2r;
+                    const auto t1i = a0i - a2i;
+                    const auto t2r = a1r + a3r;
+                    const auto t2i = a1i + a3i;
+                    const auto t3r = a1r - a3r;
+                    const auto t3i = a1i - a3i;
 
-                const std::size_t base =
-                    static_cast<std::size_t>(p * 4) * static_cast<std::size_t>(B) +
-                    static_cast<std::size_t>(b);
-                buf0_re[base] = t0r + t2r;
-                buf0_im[base] = t0i + t2i;
-                buf0_re[base + B] = t1r + t3i;
-                buf0_im[base + B] = t1i - t3r;
-                buf0_re[base + 2 * B] = t0r - t2r;
-                buf0_im[base + 2 * B] = t0i - t2i;
-                buf0_re[base + 3 * B] = t1r - t3i;
-                buf0_im[base + 3 * B] = t1i + t3r;
+                    const std::size_t base =
+                        static_cast<std::size_t>(p * 4) * static_cast<std::size_t>(B) +
+                        static_cast<std::size_t>(b);
+                    StageLanes::store(buf0_re + base, t0r + t2r);
+                    StageLanes::store(buf0_im + base, t0i + t2i);
+                    StageLanes::store(buf0_re + base + B, t1r + t3i);
+                    StageLanes::store(buf0_im + base + B, t1i - t3r);
+                    StageLanes::store(buf0_re + base + 2 * B, t0r - t2r);
+                    StageLanes::store(buf0_im + base + 2 * B, t0i - t2i);
+                    StageLanes::store(buf0_re + base + 3 * B, t1r - t3i);
+                    StageLanes::store(buf0_im + base + 3 * B, t1i + t3r);
+                }
             }
+        };
+        const auto* south = grid_in + jh0 * N;
+        const auto* north = grid_in + (ctx.nlat - jh0 - 1) * N;
+        if (ctx.interleaved) stage0.template operator()<true>(north - (B - 1) * N, south);
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+        else if constexpr (B == 4) {
+            transpose_latitudes4<true>(north, south, buf1_re, buf1_im, N);
+            stage0.template operator()<true>(buf1_re, buf1_im);
         }
-
-        fft_stockham_from_s4<false, B>(ctx, buf0_re, buf0_im, buf1_re, buf1_im, out_re, out_im);
+#endif
+        else
+            stage0.template operator()<false>(north, south);
+        radix2 =
+            fft_stockham_from_s4<false, B>(ctx, buf0_re, buf0_im, buf1_re, buf1_im, out_re, out_im);
     } else {
-        for (int b = 0; b < B; ++b) {
-            const int jh = jh0 + b;
-            const int jn = ctx.nlat - 1 - jh;
-            const double* OPENLBM_RESTRICT in_n =
-                grid_in + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
-            const double* OPENLBM_RESTRICT in_s =
-                grid_in + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
-            for (int k = 0; k < N; ++k) {
-                const std::size_t idx = static_cast<std::size_t>(k) * static_cast<std::size_t>(B) +
-                                        static_cast<std::size_t>(b);
-                buf0_re[idx] = in_n[k];
-                buf0_im[idx] = in_s[k];
+        const double* grid_re = nullptr;
+        const double* grid_im = nullptr;
+        if (ctx.interleaved) {
+            grid_re = grid_in + (ctx.nlat - jh0 - B) * N;
+            grid_im = grid_in + jh0 * N;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+        } else if constexpr (B == 4) {
+            transpose_latitudes4<true>(grid_in + (ctx.nlat - 1 - jh0) * N, grid_in + jh0 * N,
+                                       buf0_re, buf0_im, N);
+#endif
+        } else {
+            for (int b = 0; b < B; ++b) {
+                const int jh = jh0 + b;
+                const int jn = ctx.nlat - 1 - jh;
+                const double* OPENLBM_RESTRICT in_n =
+                    grid_in + static_cast<std::size_t>(jn) * static_cast<std::size_t>(N);
+                const double* OPENLBM_RESTRICT in_s =
+                    grid_in + static_cast<std::size_t>(jh) * static_cast<std::size_t>(N);
+                for (int k = 0; k < N; ++k) {
+                    const std::size_t idx =
+                        static_cast<std::size_t>(k) * static_cast<std::size_t>(B) +
+                        static_cast<std::size_t>(b);
+                    buf0_re[idx] = in_n[k];
+                    buf0_im[idx] = in_s[k];
+                }
             }
         }
-        fft_stockham_mixed<false, B>(ctx, buf0_re, buf0_im, buf1_re, buf1_im, out_re, out_im);
+        radix2 = fft_stockham_mixed<false, B>(ctx, buf0_re, buf0_im, buf1_re, buf1_im, out_re,
+                                              out_im, grid_re, grid_im);
     }
 
-    double w05_batch[B];
-    for (int b = 0; b < B; ++b) {
-        const double w = weights[jh0 + b] * inv_n;
-        w05_batch[b] = 0.5 * w;
-        const double r0 = out_re[b];
-        const double i0 = out_im[b];
-        s_re[jh0 + b] = w * (r0 + i0);
-        a_re[jh0 + b] = w * (r0 - i0);
+    // Each complex FFT carries the real northern and southern grids.
+    // Split positive/negative orders and apply Gaussian weights exactly once.
+    using V = typename Lanes::Value;
+    struct Z {
+        V re, im;
+    };
+    const auto read = [&](int m, int b) noexcept {
+        return Z{Lanes::load(out_re + m * B + b), Lanes::load(out_im + m * B + b)};
+    };
+    const auto save_mean = [&](int b, V weight, const Z& z) noexcept {
+        Lanes::store(s_re + jh0 + b, weight * (z.re + z.im));
+        Lanes::store(a_re + jh0 + b, weight * (z.re - z.im));
+    };
+    const auto save = [&](int m, int b, V weight, const Z& pos, const Z& neg) noexcept {
+        const int off = m * nh + jh0 + b;
+        const V ac = pos.re + neg.re, bd = pos.im + neg.im;
+        const V b_d = pos.im - neg.im, c_a = neg.re - pos.re;
+        Lanes::store(s_re + off, weight * (ac + bd));
+        Lanes::store(a_re + off, weight * (ac - bd));
+        Lanes::store(s_im + off, weight * (b_d + c_a));
+        Lanes::store(a_im + off, weight * (b_d - c_a));
+    };
+    double half_weights[B];
+    for (int b = 0; b < B; b += Lanes::step) {
+        const V w = Lanes::load(weights + jh0 + b) * inv_n;
+        Lanes::store(half_weights + b, 0.5 * w);
+        if (!radix2) save_mean(b, w, read(0, b));
+    }
+    if (!radix2) {
+        for (int m = 1; m <= ctx.T; ++m)
+            for (int b = 0; b < B; b += Lanes::step)
+                save(m, b, Lanes::load(half_weights + b), read(m, b), read(N - m, b));
+        return;
     }
 
-    for (int m = 1; m <= ctx.T; ++m) {
-        const double* OPENLBM_RESTRICT rp =
-            out_re + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
-        const double* OPENLBM_RESTRICT ip =
-            out_im + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
-        const double* OPENLBM_RESTRICT rn =
-            out_re + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
-        const double* OPENLBM_RESTRICT in =
-            out_im + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
-        const std::size_t off = static_cast<std::size_t>(m) * static_cast<std::size_t>(nh) +
-                                static_cast<std::size_t>(jh0);
-
-        double* OPENLBM_RESTRICT sr = s_re + off;
-        double* OPENLBM_RESTRICT si = s_im + off;
-        double* OPENLBM_RESTRICT ar = a_re + off;
-        double* OPENLBM_RESTRICT ai = a_im + off;
-
-        for (int b = 0; b < B; ++b) {
-            const double w05 = w05_batch[b];
-            const double a = rp[b];
-            const double bi = ip[b];
-            const double c = rn[b];
-            const double d = in[b];
-            const double ac = a + c;
-            const double bd = bi + d;
-            const double b_d = bi - d;
-            const double c_a = c - a;
-            sr[b] = w05 * (ac + bd);
-            ar[b] = w05 * (ac - bd);
-            si[b] = w05 * (b_d + c_a);
-            ai[b] = w05 * (b_d - c_a);
+    // The last radix-2 butterfly at k produces k and k+half. Pair it
+    // with the butterfly at half-k to obtain both signs of each order
+    // directly, without a second N-element scratch pass.
+    const int half = N / 2;
+    const auto offset = ctx.fft_stages[ctx.num_fft_stages - 1].tw_offset;
+    const double* wr = ctx.stage_tw_re + offset;
+    const double* wi = ctx.stage_tw_im + offset;
+    struct Pair {
+        Z low, high;
+    };
+    const auto butterfly = [&](int k, int b) noexcept {
+        const Z a = read(k, b), y = read(k + half, b);
+        const V vr = Lanes::madd(y.re, wr[k], -y.im * wi[k]);
+        const V vi = Lanes::madd(y.re, wi[k], y.im * wr[k]);
+        return Pair{{a.re + vr, a.im + vi}, {a.re - vr, a.im - vi}};
+    };
+    for (int b = 0; b < B; b += Lanes::step)
+        save_mean(b, Lanes::load(weights + jh0 + b) * inv_n, butterfly(0, b).low);
+    const auto range = [&]<bool Both>(int begin, int end) noexcept {
+        for (int k = begin; k < end; ++k) {
+            const int m = half - k;
+            for (int b = 0; b < B; b += Lanes::step) {
+                const V w = Lanes::load(half_weights + b);
+                const auto x = butterfly(k, b), y = butterfly(m, b);
+                save(k, b, w, x.low, y.high);
+                if constexpr (Both) save(m, b, w, y.low, x.high);
+            }
+        }
+    };
+    const int end = std::min((half + 1) / 2, ctx.T + 1);
+    const int overlap = std::min(half - ctx.T, end);
+    range.template operator()<false>(1, overlap);
+    range.template operator()<true>(overlap, end);
+    // The midpoint is its own partner only for even half lengths.
+    if (half % 2 == 0 && ctx.T >= half / 2) {
+        for (int b = 0; b < B; b += Lanes::step) {
+            const auto mid = butterfly(half / 2, b);
+            save(half / 2, b, Lanes::load(half_weights + b), mid.low, mid.high);
         }
     }
 }
@@ -3435,6 +3568,7 @@ void fft_inverse_batch(const detail::SpectralKernelContext& ctx, int jh0,
                        const double* OPENLBM_RESTRICT a_re, const double* OPENLBM_RESTRICT a_im,
                        const detail::SpectralScratchView& sc,
                        double* OPENLBM_RESTRICT grid_out) noexcept {
+    using Lanes = FftLanes<B>;
     const int N = ctx.nlon;
     const int nh = ctx.nh;
     double* OPENLBM_RESTRICT buf0_re = sc.fft_buf0_re;
@@ -3442,58 +3576,78 @@ void fft_inverse_batch(const detail::SpectralKernelContext& ctx, int jh0,
     double* OPENLBM_RESTRICT buf1_re = sc.fft_buf1_re;
     double* OPENLBM_RESTRICT buf1_im = sc.fft_buf1_im;
 
-    // Pack natural-order active modes m = 0 and m = 1..T (conjugate pair at N - m)
-    for (int b = 0; b < B; ++b) {
-        const double sr0 = s_re[jh0 + b];
-        const double ar0 = a_re[jh0 + b];
+    prefetch_fft_grid<true, B>(ctx, jh0, grid_out);
+    // Each packed spectrum carries a latitude from each hemisphere.
+    using V = typename Lanes::Value;
+    struct Z {
+        V re, im;
+    };
+    struct Pair {
+        Z pos, neg;
+    };
+    const auto mean = [&](int b) noexcept -> Z {
+        const V sr = Lanes::load(s_re + jh0 + b);
+        const V ar = Lanes::load(a_re + jh0 + b);
+        Z z{sr + ar, sr - ar};
         if constexpr (Scaled) {
-            const double sc_b = scale[jh0 + b];
-            buf0_re[b] = sc_b * (sr0 + ar0);
-            buf0_im[b] = sc_b * (sr0 - ar0);
-        } else {
-            buf0_re[b] = sr0 + ar0;
-            buf0_im[b] = sr0 - ar0;
+            const auto factor = Lanes::load(scale + jh0 + b);
+            z.re *= factor;
+            z.im *= factor;
         }
-    }
-
-    for (int m = 1; m <= ctx.T; ++m) {
-        const std::size_t off = static_cast<std::size_t>(m) * static_cast<std::size_t>(nh) +
-                                static_cast<std::size_t>(jh0);
-        const double* OPENLBM_RESTRICT sr = s_re + off;
-        const double* OPENLBM_RESTRICT si = s_im + off;
-        const double* OPENLBM_RESTRICT ar = a_re + off;
-        const double* OPENLBM_RESTRICT ai = a_im + off;
-
-        double* OPENLBM_RESTRICT rp =
-            buf0_re + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
-        double* OPENLBM_RESTRICT ip =
-            buf0_im + static_cast<std::size_t>(m) * static_cast<std::size_t>(B);
-        double* OPENLBM_RESTRICT rn =
-            buf0_re + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
-        double* OPENLBM_RESTRICT in =
-            buf0_im + static_cast<std::size_t>(N - m) * static_cast<std::size_t>(B);
-
-        for (int b = 0; b < B; ++b) {
-            double xnr = sr[b] + ar[b];
-            double xsr = sr[b] - ar[b];
-            double xni = si[b] + ai[b];
-            double xsi = si[b] - ai[b];
-            if constexpr (Scaled) {
-                const double sc_b = scale[jh0 + b];
-                xnr *= sc_b;
-                xsr *= sc_b;
-                xni *= sc_b;
-                xsi *= sc_b;
+        return z;
+    };
+    const auto signs = [&](int m, int b) noexcept -> Pair {
+        const int i = m * nh + jh0 + b;
+        const V sr = Lanes::load(s_re + i), ar = Lanes::load(a_re + i);
+        const V si = Lanes::load(s_im + i), ai = Lanes::load(a_im + i);
+        V nr = sr + ar, ni = si + ai;
+        V xr = sr - ar, xi = si - ai;
+        if constexpr (Scaled) {
+            const auto factor = Lanes::load(scale + jh0 + b);
+#if defined(__AVX2__) && defined(__FMA__) && defined(__GNUC__) && !defined(__clang__)
+            // Preserve GCC's original FMA order when fusing spectrum packing
+            // with the butterfly. Round the scaled imaginary parts first.
+            if constexpr (B == 4) {
+                ni *= factor;
+                xi *= factor;
+                return {{_mm256_fmsub_pd(nr, factor, xi), _mm256_fmadd_pd(xr, factor, ni)},
+                        {_mm256_fmadd_pd(nr, factor, xi), _mm256_fmsub_pd(xr, factor, ni)}};
             }
-            rp[b] = xnr - xsi;
-            ip[b] = xni + xsr;
-            rn[b] = xnr + xsi;
-            in[b] = -xni + xsr;
+#endif
+            nr *= factor;
+            xr *= factor;
+            ni *= factor;
+            xi *= factor;
+        }
+        return {{nr - xi, ni + xr}, {nr + xi, -ni + xr}};
+    };
+
+    // Mixed radices need natural-order input. Keep the separate packing
+    // pass for short lanes too, preserving their contraction order.
+    constexpr bool fused = B == 4 && Lanes::step == 4;
+    if (!ctx.is_pow2_nlon || !fused) {
+        for (int b = 0; b < B; b += Lanes::step) {
+            const auto z = mean(b);
+            Lanes::store(buf0_re + b, z.re);
+            Lanes::store(buf0_im + b, z.im);
+        }
+        for (int m = 1; m <= ctx.T; ++m) {
+            for (int b = 0; b < B; b += Lanes::step) {
+                const auto z = signs(m, b);
+                const int p = m * B + b, n = (N - m) * B + b;
+                Lanes::store(buf0_re + p, z.pos.re);
+                Lanes::store(buf0_im + p, z.pos.im);
+                Lanes::store(buf0_re + n, z.neg.re);
+                Lanes::store(buf0_im + n, z.neg.im);
+            }
         }
     }
 
-    double* out_re = nullptr;
-    double* out_im = nullptr;
+    // If a final butterfly writes an entire interleaved batch, use the
+    // output grid for that single stage instead of copying the scratch.
+    const bool direct = B == 4 && ctx.interleaved && N > 4;
+    double* out_re = direct ? grid_out + (ctx.nlat - jh0 - B) * N : nullptr;
+    double* out_im = direct ? grid_out + jh0 * N : nullptr;
     if (!ctx.is_pow2_nlon) {
         const std::size_t zero_beg =
             static_cast<std::size_t>(ctx.T + 1) * static_cast<std::size_t>(B);
@@ -3505,287 +3659,109 @@ void fft_inverse_batch(const detail::SpectralKernelContext& ctx, int jh0,
         }
         fft_stockham_mixed<true, B>(ctx, buf0_re, buf0_im, buf1_re, buf1_im, out_re, out_im);
     } else {
-        // Twiddle-free Stockham radix-4 Stage 0 (s = 1 -> s = 4, Inverse = true).
-        // Active inputs are restricted to m in [0, T] U [N - T, N - 1]; when 2*T + 1 < N,
-        // partitioning p in [0, q0) by active input subset skips the inactive zero band
-        // [T + 1, N - T - 1] completely without needing to zero-fill buf0.
-        const int q0 = N >> 2;
-        const std::size_t b_stride = static_cast<std::size_t>(B);
-        const std::size_t q_stride4 = static_cast<std::size_t>(q0) * b_stride;
-
-        auto run_stage0_full = [&](int p_beg, int p_end) noexcept {
-            const double* OPENLBM_RESTRICT sr = buf0_re;
-            const double* OPENLBM_RESTRICT si = buf0_im;
-            double* OPENLBM_RESTRICT dr = buf1_re;
-            double* OPENLBM_RESTRICT di = buf1_im;
-            for (int p = p_beg; p < p_end; ++p) {
-                const std::size_t i0 = static_cast<std::size_t>(p) * b_stride;
-                const std::size_t i1 = i0 + q_stride4;
-                const std::size_t i2 = i1 + q_stride4;
-                const std::size_t i3 = i2 + q_stride4;
-
-                const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
-                const std::size_t o1 = o0 + b_stride;
-                const std::size_t o2 = o1 + b_stride;
-                const std::size_t o3 = o2 + b_stride;
-
-                OPENLBM_OMP_SIMD
-                for (int b = 0; b < B; ++b) {
-                    const std::size_t bu = static_cast<std::size_t>(b);
-                    const double a0r = sr[i0 + bu];
-                    const double a0i = si[i0 + bu];
-                    const double a1r = sr[i1 + bu];
-                    const double a1i = si[i1 + bu];
-                    const double a2r = sr[i2 + bu];
-                    const double a2i = si[i2 + bu];
-                    const double a3r = sr[i3 + bu];
-                    const double a3i = si[i3 + bu];
-
-                    const double t0r = a0r + a2r;
-                    const double t0i = a0i + a2i;
-                    const double t1r = a0r - a2r;
-                    const double t1i = a0i - a2i;
-                    const double t2r = a1r + a3r;
-                    const double t2i = a1i + a3i;
-                    const double t3r = a1r - a3r;
-                    const double t3i = a1i - a3i;
-
-                    dr[o0 + bu] = t0r + t2r;
-                    di[o0 + bu] = t0i + t2i;
-                    dr[o1 + bu] = t1r - t3i;
-                    di[o1 + bu] = t1i + t3r;
-                    dr[o2 + bu] = t0r - t2r;
-                    di[o2 + bu] = t0i - t2i;
-                    dr[o3 + bu] = t1r + t3i;
-                    di[o3 + bu] = t1i - t3r;
+        const int q = N / 4;
+        const auto load = [&]<bool Active>(int m, int b) noexcept -> Pair {
+            if constexpr (Active) {
+                if constexpr (fused) return signs(m, b);
+                return {{Lanes::load(buf0_re + m * B + b), Lanes::load(buf0_im + m * B + b)},
+                        {Lanes::load(buf0_re + (N - m) * B + b),
+                         Lanes::load(buf0_im + (N - m) * B + b)}};
+            }
+            return {{V{}, V{}}, {V{}, V{}}};
+        };
+        // For p in the first quarter, bit j marks the retained mode p+j*q.
+        // Elide inactive inputs while preserving the original operation and
+        // sign order of the unweighted radix-4 butterfly.
+        const auto store = [&]<int Mask>(int p, int b, const Z& x0, const Z& x1, const Z& x2,
+                                         const Z& x3) noexcept {
+            const int off = p * 4 * B + b;
+            const auto put = [&](int j, V re, V im) {
+                Lanes::store(buf1_re + off + j * B, re);
+                Lanes::store(buf1_im + off + j * B, im);
+            };
+            if constexpr (Mask == 0 || Mask == 1) {
+                for (int j = 0; j < 4; ++j)
+                    put(j, x0.re, x0.im);
+            } else if constexpr (Mask == 8) {
+                put(0, x3.re, x3.im);
+                put(1, x3.im, -x3.re);
+                put(2, -x3.re, -x3.im);
+                put(3, -x3.im, x3.re);
+            } else {
+                static_assert((Mask & 9) == 9);
+                const V t0r = (Mask & 4) ? x0.re + x2.re : x0.re;
+                const V t0i = (Mask & 4) ? x0.im + x2.im : x0.im;
+                const V t1r = (Mask & 4) ? x0.re - x2.re : x0.re;
+                const V t1i = (Mask & 4) ? x0.im - x2.im : x0.im;
+                const V t2r = (Mask & 2) ? x1.re + x3.re : x3.re;
+                const V t2i = (Mask & 2) ? x1.im + x3.im : x3.im;
+                const V t3r = (Mask & 2) ? x1.re - x3.re : -x3.re;
+                const V t3i = (Mask & 2) ? x1.im - x3.im : -x3.im;
+                put(0, t0r + t2r, t0i + t2i);
+                put(1, t1r - t3i, t1i + t3r);
+                put(2, t0r - t2r, t0i - t2i);
+                put(3, t1r + t3i, t1i - t3r);
+            }
+        };
+        // The mean and the pair at +/-q map to one butterfly at p=0.
+        const auto first = [&]<bool Quarter>() noexcept {
+            for (int b = 0; b < B; b += Lanes::step) {
+                const auto z =
+                    fused ? mean(b) : Z{Lanes::load(buf0_re + b), Lanes::load(buf0_im + b)};
+                const auto side = load.template operator()<Quarter>(q, b);
+                store.template operator()<Quarter ? 11 : 1>(0, b, z, side.pos, Z{}, side.neg);
+            }
+        };
+        // The positive and negative orders needed at p also supply the
+        // butterfly at q-p, in reverse order. Compute both in one sweep.
+        const auto pairs = [&]<int Mask>(int begin, int end) noexcept {
+            constexpr int rev =
+                ((Mask & 1) << 3) | ((Mask & 2) << 1) | ((Mask & 4) >> 1) | ((Mask & 8) >> 3);
+            for (int p = begin; p < end; ++p) {
+                for (int b = 0; b < B; b += Lanes::step) {
+                    const auto x0 = load.template operator()<(Mask & 1) != 0>(p, b);
+                    const auto x1 = load.template operator()<(Mask & 2) != 0>(q + p, b);
+                    const auto x2 = load.template operator()<(Mask & 4) != 0>(2 * q - p, b);
+                    const auto x3 = load.template operator()<(Mask & 8) != 0>(q - p, b);
+                    store.template operator()<Mask>(p, b, x0.pos, x1.pos, x2.neg, x3.neg);
+                    if (p != q - p)
+                        store.template operator()<rev>(q - p, b, x3.pos, x2.pos, x1.neg, x0.neg);
                 }
             }
         };
-
-        if (2 * ctx.T + 1 < N) {
-            auto run_stage0_a0 = [&](int p_beg, int p_end) noexcept {
-                const double* OPENLBM_RESTRICT sr = buf0_re;
-                const double* OPENLBM_RESTRICT si = buf0_im;
-                double* OPENLBM_RESTRICT dr = buf1_re;
-                double* OPENLBM_RESTRICT di = buf1_im;
-                for (int p = p_beg; p < p_end; ++p) {
-                    const std::size_t i0 = static_cast<std::size_t>(p) * b_stride;
-                    const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
-                    const std::size_t o1 = o0 + b_stride;
-                    const std::size_t o2 = o1 + b_stride;
-                    const std::size_t o3 = o2 + b_stride;
-                    OPENLBM_OMP_SIMD
-                    for (int b = 0; b < B; ++b) {
-                        const std::size_t bu = static_cast<std::size_t>(b);
-                        const double a0r = sr[i0 + bu];
-                        const double a0i = si[i0 + bu];
-                        dr[o0 + bu] = a0r;
-                        di[o0 + bu] = a0i;
-                        dr[o1 + bu] = a0r;
-                        di[o1 + bu] = a0i;
-                        dr[o2 + bu] = a0r;
-                        di[o2 + bu] = a0i;
-                        dr[o3 + bu] = a0r;
-                        di[o3 + bu] = a0i;
-                    }
-                }
-            };
-
-            auto run_stage0_zero = [&](int p_beg, int p_end) noexcept {
-                double* OPENLBM_RESTRICT dr = buf1_re;
-                double* OPENLBM_RESTRICT di = buf1_im;
-                for (int p = p_beg; p < p_end; ++p) {
-                    const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
-                    const std::size_t o1 = o0 + b_stride;
-                    const std::size_t o2 = o1 + b_stride;
-                    const std::size_t o3 = o2 + b_stride;
-                    OPENLBM_OMP_SIMD
-                    for (int b = 0; b < B; ++b) {
-                        const std::size_t bu = static_cast<std::size_t>(b);
-                        dr[o0 + bu] = 0.0;
-                        di[o0 + bu] = 0.0;
-                        dr[o1 + bu] = 0.0;
-                        di[o1 + bu] = 0.0;
-                        dr[o2 + bu] = 0.0;
-                        di[o2 + bu] = 0.0;
-                        dr[o3 + bu] = 0.0;
-                        di[o3 + bu] = 0.0;
-                    }
-                }
-            };
-
-            auto run_stage0_a3 = [&](int p_beg, int p_end) noexcept {
-                const double* OPENLBM_RESTRICT sr = buf0_re;
-                const double* OPENLBM_RESTRICT si = buf0_im;
-                double* OPENLBM_RESTRICT dr = buf1_re;
-                double* OPENLBM_RESTRICT di = buf1_im;
-                for (int p = p_beg; p < p_end; ++p) {
-                    const std::size_t i3 = static_cast<std::size_t>(p) * b_stride + 3U * q_stride4;
-                    const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
-                    const std::size_t o1 = o0 + b_stride;
-                    const std::size_t o2 = o1 + b_stride;
-                    const std::size_t o3 = o2 + b_stride;
-                    OPENLBM_OMP_SIMD
-                    for (int b = 0; b < B; ++b) {
-                        const std::size_t bu = static_cast<std::size_t>(b);
-                        const double a3r = sr[i3 + bu];
-                        const double a3i = si[i3 + bu];
-                        dr[o0 + bu] = a3r;
-                        di[o0 + bu] = a3i;
-                        dr[o1 + bu] = a3i;
-                        di[o1 + bu] = -a3r;
-                        dr[o2 + bu] = -a3r;
-                        di[o2 + bu] = -a3i;
-                        dr[o3 + bu] = -a3i;
-                        di[o3 + bu] = a3r;
-                    }
-                }
-            };
-
-            auto run_stage0_a0_a3 = [&](int p_beg, int p_end) noexcept {
-                const double* OPENLBM_RESTRICT sr = buf0_re;
-                const double* OPENLBM_RESTRICT si = buf0_im;
-                double* OPENLBM_RESTRICT dr = buf1_re;
-                double* OPENLBM_RESTRICT di = buf1_im;
-                for (int p = p_beg; p < p_end; ++p) {
-                    const std::size_t i0 = static_cast<std::size_t>(p) * b_stride;
-                    const std::size_t i3 = i0 + 3U * q_stride4;
-                    const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
-                    const std::size_t o1 = o0 + b_stride;
-                    const std::size_t o2 = o1 + b_stride;
-                    const std::size_t o3 = o2 + b_stride;
-                    OPENLBM_OMP_SIMD
-                    for (int b = 0; b < B; ++b) {
-                        const std::size_t bu = static_cast<std::size_t>(b);
-                        const double a0r = sr[i0 + bu];
-                        const double a0i = si[i0 + bu];
-                        const double a3r = sr[i3 + bu];
-                        const double a3i = si[i3 + bu];
-                        dr[o0 + bu] = a0r + a3r;
-                        di[o0 + bu] = a0i + a3i;
-                        dr[o1 + bu] = a0r + a3i;
-                        di[o1 + bu] = a0i - a3r;
-                        dr[o2 + bu] = a0r - a3r;
-                        di[o2 + bu] = a0i - a3i;
-                        dr[o3 + bu] = a0r - a3i;
-                        di[o3 + bu] = a0i + a3r;
-                    }
-                }
-            };
-
-            auto run_stage0_a0_a1_a3 = [&](int p_beg, int p_end) noexcept {
-                const double* OPENLBM_RESTRICT sr = buf0_re;
-                const double* OPENLBM_RESTRICT si = buf0_im;
-                double* OPENLBM_RESTRICT dr = buf1_re;
-                double* OPENLBM_RESTRICT di = buf1_im;
-                for (int p = p_beg; p < p_end; ++p) {
-                    const std::size_t i0 = static_cast<std::size_t>(p) * b_stride;
-                    const std::size_t i1 = i0 + q_stride4;
-                    const std::size_t i3 = i0 + 3U * q_stride4;
-                    const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
-                    const std::size_t o1 = o0 + b_stride;
-                    const std::size_t o2 = o1 + b_stride;
-                    const std::size_t o3 = o2 + b_stride;
-                    OPENLBM_OMP_SIMD
-                    for (int b = 0; b < B; ++b) {
-                        const std::size_t bu = static_cast<std::size_t>(b);
-                        const double a0r = sr[i0 + bu];
-                        const double a0i = si[i0 + bu];
-                        const double a1r = sr[i1 + bu];
-                        const double a1i = si[i1 + bu];
-                        const double a3r = sr[i3 + bu];
-                        const double a3i = si[i3 + bu];
-
-                        const double t2r = a1r + a3r;
-                        const double t2i = a1i + a3i;
-                        const double t3r = a1r - a3r;
-                        const double t3i = a1i - a3i;
-
-                        dr[o0 + bu] = a0r + t2r;
-                        di[o0 + bu] = a0i + t2i;
-                        dr[o1 + bu] = a0r - t3i;
-                        di[o1 + bu] = a0i + t3r;
-                        dr[o2 + bu] = a0r - t2r;
-                        di[o2 + bu] = a0i - t2i;
-                        dr[o3 + bu] = a0r + t3i;
-                        di[o3 + bu] = a0i - t3r;
-                    }
-                }
-            };
-
-            auto run_stage0_a0_a2_a3 = [&](int p_beg, int p_end) noexcept {
-                const double* OPENLBM_RESTRICT sr = buf0_re;
-                const double* OPENLBM_RESTRICT si = buf0_im;
-                double* OPENLBM_RESTRICT dr = buf1_re;
-                double* OPENLBM_RESTRICT di = buf1_im;
-                for (int p = p_beg; p < p_end; ++p) {
-                    const std::size_t i0 = static_cast<std::size_t>(p) * b_stride;
-                    const std::size_t i2 = i0 + 2U * q_stride4;
-                    const std::size_t i3 = i2 + q_stride4;
-                    const std::size_t o0 = static_cast<std::size_t>(p * 4) * b_stride;
-                    const std::size_t o1 = o0 + b_stride;
-                    const std::size_t o2 = o1 + b_stride;
-                    const std::size_t o3 = o2 + b_stride;
-                    OPENLBM_OMP_SIMD
-                    for (int b = 0; b < B; ++b) {
-                        const std::size_t bu = static_cast<std::size_t>(b);
-                        const double a0r = sr[i0 + bu];
-                        const double a0i = si[i0 + bu];
-                        const double a2r = sr[i2 + bu];
-                        const double a2i = si[i2 + bu];
-                        const double a3r = sr[i3 + bu];
-                        const double a3i = si[i3 + bu];
-
-                        const double t0r = a0r + a2r;
-                        const double t0i = a0i + a2i;
-                        const double t1r = a0r - a2r;
-                        const double t1i = a0i - a2i;
-
-                        dr[o0 + bu] = t0r + a3r;
-                        di[o0 + bu] = t0i + a3i;
-                        dr[o1 + bu] = t1r + a3i;
-                        di[o1 + bu] = t1i - a3r;
-                        dr[o2 + bu] = t0r - a3r;
-                        di[o2 + bu] = t0i - a3i;
-                        dr[o3 + bu] = t1r - a3i;
-                        di[o3 + bu] = t1i + a3r;
-                    }
-                }
-            };
-
-            if (ctx.T < q0) {
-                const int p_a0_end = ctx.T + 1;
-                const int p_a3_beg = q0 - ctx.T;
-                if (p_a0_end <= p_a3_beg) {
-                    run_stage0_a0(0, p_a0_end);
-                    run_stage0_zero(p_a0_end, p_a3_beg);
-                    run_stage0_a3(p_a3_beg, q0);
-                } else {
-                    run_stage0_a0(0, p_a3_beg);
-                    run_stage0_a0_a3(p_a3_beg, p_a0_end);
-                    run_stage0_a3(p_a0_end, q0);
-                }
-            } else {
-                const int p_a1_end = ctx.T - q0 + 1;
-                const int p_a2_beg = 2 * q0 - ctx.T;
-                if (p_a1_end <= p_a2_beg) {
-                    run_stage0_a0_a1_a3(0, p_a1_end);
-                    run_stage0_a0_a3(p_a1_end, p_a2_beg);
-                    run_stage0_a0_a2_a3(p_a2_beg, q0);
-                } else {
-                    run_stage0_a0_a1_a3(0, p_a2_beg);
-                    run_stage0_full(p_a2_beg, p_a1_end);
-                    run_stage0_a0_a2_a3(p_a1_end, q0);
-                }
-            }
+        const int end = q / 2 + 1;
+        if (ctx.T < q) {
+            first.template operator()<false>();
+            const int n0 = std::min(ctx.T + 1, end);
+            const int n3 = std::min(q - ctx.T, end);
+            pairs.template operator()<0b0001>(1, std::min(n0, n3));
+            pairs.template operator()<0b0000>(n0, end);
+            pairs.template operator()<0b1001>(n3, n0);
         } else {
-            run_stage0_full(0, q0);
+            first.template operator()<true>();
+            const int n1 = std::min(ctx.T - q + 1, end);
+            const int n2 = std::min(2 * q - ctx.T, end);
+            pairs.template operator()<0b1011>(1, std::min(n1, n2));
+            pairs.template operator()<0b1001>(n1, end);
+            pairs.template operator()<0b1111>(n2, end);
         }
-
         fft_stockham_from_s4<true, B>(ctx, buf1_re, buf1_im, buf0_re, buf0_im, out_re, out_im);
     }
 
-    // Scatter transposed batch lanes to NH and SH grid rows
+    if (ctx.interleaved) {
+        if (direct) return;
+        std::copy_n(out_re, N * B, grid_out + (ctx.nlat - jh0 - B) * N);
+        std::copy_n(out_im, N * B, grid_out + jh0 * N);
+        return;
+    }
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    if constexpr (B == 4) {
+        transpose_latitudes4<false>(out_re, out_im, grid_out + (ctx.nlat - 1 - jh0) * N,
+                                    grid_out + jh0 * N, N);
+        return;
+    }
+#endif
+    // Scalar fallback for a partial batch or a target without AVX2.
     for (int b = 0; b < B; ++b) {
         const int jh = jh0 + b;
         const int jn = ctx.nlat - 1 - jh;
@@ -4344,6 +4320,15 @@ void s2g_batch_multi_impl(const detail::SpectralKernelContext& ctx, const double
                         }
                     } else {
                         const int rbase = ctx.m_real_offset[static_cast<std::size_t>(m)];
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+                        if (nh % 4 == 0) {
+                            synth_scalar_batch<NB>(Pe, ne, nh, level_stride, spec_ptrs, rbase,
+                                                   sr_base, si_base);
+                            synth_scalar_batch<NB>(Po, no, nh, level_stride, spec_ptrs, rbase + 2,
+                                                   ar_base, ai_base);
+                            return;
+                        }
+#endif
                         double* cr_buf = c_pack;
                         double* ci_buf = c_pack + static_cast<std::size_t>(ne) * NB;
                         for (int ie = 0; ie < ne; ++ie) {
@@ -4621,6 +4606,15 @@ void vordiv_to_uv_batch_impl(const detail::SpectralKernelContext& ctx, const dou
                     double* svi = sv_im + moff;
                     double* avi = av_im + moff;
                     const int rbase = ctx.m_real_offset[static_cast<std::size_t>(m)];
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+                    if (nh % 4 == 0) {
+                        double* sym[] = {sur, sui, svr, svi};
+                        double* anti[] = {aur, aui, avr, avi};
+                        synth_wind_batch<NB>(Pe, He, Po, Ho, ne, no, nh, level_stride, nm, m, rbase,
+                                             ctx.inv_lap, vor_base, div_base, sym, anti, c_pack);
+                        continue;
+                    }
+#endif
                     const double md = static_cast<double>(m);
 
                     // Even modes: P -> (sur, sui, svr, svi), H -> (aur, aui, avr, avi)
@@ -4835,14 +4829,11 @@ void curl_div_batch_impl(const detail::SpectralKernelContext& ctx, const double*
 #elif defined(__AVX2__) && defined(__FMA__) && !defined(_MSC_VER) &&                               \
     (defined(__GNUC__) || defined(__clang__)) && !defined(OPENLBM_AVX2_ANALYSIS_PACKED_TU)
                         if constexpr (NB == 4) {
+                            const Level4Parity panel[] = {
+                                {ctx.P_even, ctx.H_even, eo, ne, {sAr, sAi, sBr, sBi}},
+                                {ctx.P_odd, ctx.H_odd, oo, no, {aAr, aAi, aBr, aBi}}};
                             accumulate_curl_div_batch_level4<DoCurl, DoDiv>(
-                                ctx.P_even, ctx.H_even, eo, ne, nh, level_stride, nm, rbase, 0, md,
-                                sAr, sAi, aAr, aAi, sBr, sBi, aBr, aBi, curl_base, div_base, c_pack,
-                                sc, N);
-                            accumulate_curl_div_batch_level4<DoCurl, DoDiv>(
-                                ctx.P_odd, ctx.H_odd, oo, no, nh, level_stride, nm, rbase, 1, md,
-                                aAr, aAi, sAr, sAi, aBr, aBi, sBr, sBi, curl_base, div_base, c_pack,
-                                sc, N);
+                                panel, nh, N, level_stride, nm, rbase, md, curl_base, div_base, sc);
                         } else {
                             accumulate_curl_div_batch_nonzonal_parity<DoCurl, DoDiv, NB>(
                                 ctx.P_even, ctx.H_even, eo, ne, nh, level_stride, nm, rbase, 0, md,

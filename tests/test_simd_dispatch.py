@@ -393,6 +393,8 @@ def _audit_elf_isa_isolation(
             "zonal_preconditioner_build_wavenumber",
             "apply_phase2_tile_impl",
             "apply_phase4_tile_impl",
+            "advance_rest_impl",
+            "factor_btd_impl",
             "update_basis_tile_4way_impl",
             "float_basis_combine_tile_impl",
             "solve_bicgstab_ex_impl",
@@ -547,6 +549,11 @@ def test_cmake_portable_x86_64_compile_commands_and_elevated_cxxflags(tmp_path: 
         march_idx = max(i for i, t in enumerate(tokens) if t == "-march=x86-64")
         if src_name.endswith("_avx2.cpp"):
             avx2_checked += 1
+            if src_name == "ordered_kernels_avx2.cpp":
+                contract = [t for t in tokens if t.startswith("-ffp-contract=")]
+                assert contract and contract[-1] == "-ffp-contract=off", (
+                    f"Expected separate rounding for ordered kernels, got {contract}"
+                )
             for flag in ("-mavx2", "-mfma", "-fno-lto"):
                 assert flag in tokens[march_idx + 1 :], (
                     f"Expected {flag} after -march=x86-64 for {src_name}: {tokens}"
@@ -561,8 +568,8 @@ def test_cmake_portable_x86_64_compile_commands_and_elevated_cxxflags(tmp_path: 
                     f"Unexpected {forbidden} in baseline TU {src_name}: {tokens}"
                 )
 
-    assert baseline_checked == 11, f"Expected 11 baseline TUs, checked {baseline_checked}"
-    assert avx2_checked == 6, f"Expected 6 AVX2 TUs, checked {avx2_checked}"
+    assert baseline_checked == 13, f"Expected 13 baseline TUs, checked {baseline_checked}"
+    assert avx2_checked == 7, f"Expected 7 AVX2 TUs, checked {avx2_checked}"
 
     # Build libopenlbm.so under elevated CXXFLAGS and verify full-section ELF ISA isolation.
     subprocess.run(
@@ -1131,12 +1138,12 @@ def test_windows_cmake_portable_x86_64_elevated_cxxflags(tmp_path: Path):
     built_dll = next((p for p in candidates if p.is_file()), None)
     assert built_dll is not None, f"Missing built openlbm.dll in {candidates}"
 
-    # Verify all 6 AVX2 COFF object files emit executable bytes strictly in .lbmavx2
+    # Verify all 7 AVX2 COFF object files emit executable bytes strictly in .lbmavx2
     # (zero executable bytes leaked into .text/.text$*).
     avx2_objs = sorted(build_dir.rglob("*_avx2.cpp.obj"))
     if not avx2_objs:
         avx2_objs = sorted(build_dir.rglob("*_avx2.obj"))
-    assert len(avx2_objs) == 6, f"Expected 6 AVX2 COFF objects, found {avx2_objs}"
+    assert len(avx2_objs) == 7, f"Expected 7 AVX2 COFF objects, found {avx2_objs}"
     for obj_path in avx2_objs:
         sec_sizes = _coff_exec_section_sizes(obj_path)
         avx2_bytes = sum(

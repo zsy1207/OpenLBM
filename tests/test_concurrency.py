@@ -779,12 +779,13 @@ def test_padded_basic_state_cache_and_leased_scratch_accounting() -> None:
         mem_non_rest = reused.memory_bytes
         # Owned C API handle layout after releasing duplicate unpadded 3D BasicState buffers:
         # - BasicState retains only 4 2D buffers (ps, pi, dpi_dx, dpi_dy) = 4 * ngrid2d * 8.
-        # - LinearOperator allocates 7 cached 3D basic-state buffers (6*K + (K+1); bs_T_anom omitted)
-        #   + 6 pooled 3D scratch buffers (Fu/u_p, Fv/v_p, KE_p/vor_p, T_src/div_p, and
-        #   T_flux_x/T_p aliased in place) = (13K+1) * level_stride * 8.
-        # Subtract retained BasicState 2D allocations so they cannot mask workspace accounting.
+        # - The interleaved cache holds seven packed fields per level and
+        #   two 2D pressure gradients. Six level-strided grid buffers serve
+        #   both inputs and outputs of the column physics.
+        # Subtract retained BasicState 2D allocations before checking the pool.
         bs_non_rest_bytes = 4 * ngrid2d * 8
-        min_ws_3d_bytes = (13 * reused.nlev + 1) * level_stride * 8
+        cache_doubles = (7 * reused.nlev + 2) * ngrid2d
+        min_ws_3d_bytes = (cache_doubles + 6 * reused.nlev * level_stride) * 8
         assert (mem_non_rest - mem_rest) - bs_non_rest_bytes >= min_ws_3d_bytes
 
         # Separately verify lazy non-resting preconditioner warm growth on first steady solve.
@@ -1198,7 +1199,7 @@ with DryLBM(truncation=42, nlev=20, num_threads=2) as model:
     sys.platform != "linux", reason="C++ operator new interposition test requires Linux"
 )
 def test_warmed_3d_apply_zero_alloc_and_tile_scratch_oom_retry(tmp_path: pathlib.Path) -> None:
-    """Warmed 3D apply() performs zero heap allocations and grows tile scratch transactionally on OOM."""
+    """Check 3D scratch rollback on OOM and zero allocations across warmed team sizes."""
     cpp_code = r"""
 #include "openlbm/grid.hpp"
 #include "openlbm/operator.hpp"
@@ -1369,11 +1370,11 @@ int main() {
     g_fail_countdown.store(-1, std::memory_order_seq_cst);
     ok &= require(spec_threw, "ensure_scratch_capacity threw bad_alloc under fault injection");
     ok &= require(spec.memory_bytes() == spec_mem_before, "spec.memory_bytes unchanged on transactional OOM");
-    spec.ensure_scratch_capacity(4);
-    ok &= require(spec.memory_bytes() > spec_mem_before, "spec.memory_bytes grew after retry");
 
 #ifdef _OPENMP
-    // 3. Raise thread count 1 -> 4 and inject OOM on each of the 4 tile vectors in ensure_tile_threads().
+    // 3. Raise the team size without reserving transform slots first.
+    // Inject OOM while the pooled ApplyScratch is leased. It must return
+    // to the pool unchanged even if the spectral team lease throws.
     const std::size_t op_mem_1thr = op.memory_bytes();
     for (int fail_idx = 0; fail_idx < 4; ++fail_idx) {
         omp_set_num_threads(4);
@@ -1385,7 +1386,7 @@ int main() {
             threw = true;
         }
         g_fail_countdown.store(-1, std::memory_order_seq_cst);
-        ok &= require(threw, "ensure_tile_threads threw bad_alloc on injected failure");
+        ok &= require(threw, "team scratch growth threw bad_alloc on injected failure");
         ok &= require(op.memory_bytes() == op_mem_1thr, "op.memory_bytes exact after transactional rollback");
 
         // Existing 1-thread scratch must remain usable with zero allocations.
@@ -1398,18 +1399,21 @@ int main() {
         ok &= require(rel_l2(y.data, y_ref.data) < 1e-12, "post-rollback 1-thread apply matches ref");
     }
 
-    // 4. Retry at 4 threads succeeds, accounts for all 4 tile buffers in memory_bytes(),
-    //    and subsequent warmed 4-thread apply() calls perform zero heap allocations.
+#endif
+    spec.ensure_scratch_capacity(4);
+    ok &= require(spec.memory_bytes() > spec_mem_before, "spec.memory_bytes grew after retry");
+
+#ifdef _OPENMP
+    // 4. Once spectral slots are available, even the first 4-thread apply
+    // must need no additional heap storage for the column physics.
     omp_set_num_threads(4);
+    g_alloc_count.store(0, std::memory_order_seq_cst);
+    g_count_allocs.store(true, std::memory_order_seq_cst);
     op.apply(x, y);
+    g_count_allocs.store(false, std::memory_order_seq_cst);
+    ok &= require(g_alloc_count.load(std::memory_order_seq_cst) == 0, "first 4-thread apply zero allocs");
     ok &= require(rel_l2(y.data, y_ref.data) < 1e-12, "4-thread retry apply matches ref");
-    const std::size_t K_sz = static_cast<std::size_t>(grid.nlev);
-    const std::size_t expected_tile_delta =
-        (4U - 1U) * (3U * K_sz + (K_sz + 1U)) * 64U * sizeof(double);
-    ok &= require(
-        op.memory_bytes() >= op_mem_1thr + expected_tile_delta,
-        "op.memory_bytes accounts for grown per-worker tile scratch"
-    );
+    ok &= require(op.memory_bytes() == op_mem_1thr, "no per-worker tile scratch retained");
 
     g_alloc_count.store(0, std::memory_order_seq_cst);
     g_count_allocs.store(true, std::memory_order_seq_cst);

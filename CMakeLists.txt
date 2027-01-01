@@ -78,6 +78,8 @@ set(_openlbm_baseline_sources
     cpp/src/spectral_kernels.cpp
     cpp/src/operator.cpp
     cpp/src/operator_kernels.cpp
+    cpp/src/rest_integrator.cpp
+    cpp/src/ordered_kernels.cpp
     cpp/src/zonal_preconditioner.cpp
     cpp/src/zonal_preconditioner_kernels.cpp
     cpp/src/solver.cpp
@@ -130,6 +132,7 @@ if(_openlbm_enable_avx2_dispatch)
         cpp/src/spectral_packed_avx2.cpp
         cpp/src/zonal_preconditioner_kernels_avx2.cpp
         cpp/src/operator_kernels_avx2.cpp
+        cpp/src/ordered_kernels_avx2.cpp
         cpp/src/solver_kernels_avx2.cpp
     )
     list(APPEND _openlbm_sources ${_openlbm_avx2_sources})
@@ -192,6 +195,15 @@ if(_openlbm_enable_avx2_dispatch)
         set_property(SOURCE cpp/src/solver_kernels_avx2.cpp APPEND PROPERTY
             COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-fno-loop-unroll-and-jam>"
         )
+    endif()
+    # Match the separate products and sums of the portable BTD and
+    # time-stepping code. Other dispatched kernels keep contraction enabled.
+    if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_property(SOURCE cpp/src/ordered_kernels_avx2.cpp APPEND PROPERTY
+            COMPILE_OPTIONS "/clang:-ffp-contract=off")
+    elseif(NOT MSVC)
+        set_property(SOURCE cpp/src/ordered_kernels_avx2.cpp APPEND PROPERTY
+            COMPILE_OPTIONS "-ffp-contract=off")
     endif()
 endif()
 if(_openlbm_is_x86_64 AND OPENLBM_NATIVE_ARCH)
@@ -893,6 +905,17 @@ else()
             )
             if(TARGET cpp_simd_dispatch_test_static)
                 target_include_directories(cpp_simd_dispatch_test_static PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cpp/src")
+                # This test includes private inline dispatch wrappers. Compile
+                # them with the same definitions as the linked static library.
+                if(_openlbm_enable_avx2_dispatch)
+                    target_compile_definitions(cpp_simd_dispatch_test_static PRIVATE OPENLBM_ENABLE_AVX2_DISPATCH=1)
+                    # Use the same ISA boundary for the dense reference comparison.
+                    get_source_file_property(_openlbm_schur_options
+                        cpp/src/zonal_preconditioner_kernels_avx2.cpp COMPILE_OPTIONS)
+                    target_sources(cpp_simd_dispatch_test_static PRIVATE tests/cpp_split_dense_avx2.cpp)
+                    set_source_files_properties(tests/cpp_split_dense_avx2.cpp PROPERTIES
+                        COMPILE_OPTIONS "${_openlbm_schur_options}")
+                endif()
                 if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
                     set_tests_properties(cpp_simd_dispatch_test_static PROPERTIES ENVIRONMENT_MODIFICATION "OPENLBM_SIMD=unset:")
                 else()

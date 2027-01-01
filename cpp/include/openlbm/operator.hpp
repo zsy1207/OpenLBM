@@ -19,6 +19,7 @@ namespace detail {
 class ZonalPreconditioner;
 struct KrylovWorkspacePool;
 struct KrylovWorkspaceAccess;
+struct RestIntegrator;
 } // namespace detail
 
 /**
@@ -220,6 +221,7 @@ private:
     // Wavenumbers whose eliminated pivot 1 + alpha*(newtonian_T[k] + hd) or
     // 1 + alpha*pi_damping is near zero (possible only for negative alpha) fall back
     // to a pivoted full (2K+1) x (2K+1) LU factorization in full_lu/full_piv.
+    // Both lu and full_lu store the reciprocal of each U diagonal entry.
     // Stored as an immutable shared_ptr snapshot guarded by imex_lu_mutex_ so
     // concurrent host calls can safely share the same alpha or hold distinct alphas.
     struct ImexLuCache {
@@ -267,7 +269,6 @@ private:
     // block-tridiagonal tables above then cover every m.
     mutable std::shared_ptr<const detail::ZonalPreconditioner> zonal_precond_;
 
-    static constexpr int kApplyTile = 64;
     static constexpr std::size_t kBsPackedFields = 7;
     static constexpr std::size_t kMaxPooledScratches = 8;
 
@@ -302,9 +303,11 @@ private:
     };
     // Immutable tile-major packed 3D basic-state cache populated transactionally on
     // set_basic_state() for non-resting states. Never mutated by const methods.
-    // Layout is [ntiles][K][7][kApplyTile] ordered by p = 0..K-1 using grid_.top_to_bot[p]:
+    // Layout is [ntiles][K][7][tile_size] ordered by p = 0..K-1 using grid_.top_to_bot[p]:
     //   0: u, 1: v, 2: abs_vor, 3: div, 4: T, 5: omega_over_p,
     //   6: sigdot_half_tb[p + 1] (normalized by sigma_half_tb[p + 1], zero when p + 1 == K).
+    // Complete FFT batches use interleaved latitude lanes and append two n2d
+    // pressure gradients in that same order. The public grid order is unchanged.
     // T - T0[k] is computed inline, so bs_T_anom is omitted. Accounted for in
     // LinearOperator::memory_bytes().
     struct PaddedBasicStateCache {
@@ -326,26 +329,27 @@ private:
 
     // Caller-exclusive reusable padded scratch workspace leased during const apply().
     struct ApplyScratch {
+        // Keep the member layout used by the inline LinearOperator destructor
+        // in earlier C++ headers. The packed cache now owns the stride, and
+        // the column kernel no longer allocates any per-worker tiles.
         std::size_t level_stride = 0;
         std::size_t tile_threads = 0;
         PaddedBuffer u_p, v_p, vor_p, div_p, T_p;
         std::vector<double> dpi_p_dx, dpi_p_dy;
         // Phase 2 outputs: Fu -> u_p, Fv -> v_p, KE_p -> vor_p, T_src -> div_p, and
-        // T_flux_x -> T_p are aliased in place during Loop 3; only T_flux_y needs its own buffer.
+        // T_flux_x -> T_p are aliased in place in the second pass; only T_flux_y needs its own
+        // buffer.
         PaddedBuffer T_flux_y;
         std::vector<double> dpi_dt_grid;
         std::vector<double> ke_spec;
         std::vector<double> t_div_spec;
-        // Per-OpenMP-worker Phase 2 tile buffers: [tile_threads * K * kApplyTile]
-        // (and [tile_threads * (K + 1) * kApplyTile] for sigdot_p_tb).
+        // ABI placeholders only. These vectors stay empty.
         std::vector<double> tile_A_p;
         std::vector<double> tile_DA_p;
         std::vector<double> tile_sigdot_p_tb;
         std::vector<double> tile_omega_p;
 
-        void allocate(std::size_t n2d, std::size_t K, std::size_t stride, std::size_t k_nm,
-                      std::size_t req_tile_threads);
-        void ensure_tile_threads(std::size_t K, std::size_t req_threads);
+        void allocate(std::size_t n2d, std::size_t K, std::size_t stride, std::size_t k_nm);
         std::size_t memory_bytes() const noexcept;
     };
 
@@ -373,9 +377,6 @@ private:
         ApplyScratch& get() noexcept { return *scratch_; }
 
     private:
-        friend class LinearOperator;
-        void set_bytes(std::size_t bytes) noexcept { bytes_ = bytes; }
-
         const LinearOperator& op_;
         std::unique_ptr<ApplyScratch> scratch_;
         std::size_t bytes_ = 0;
@@ -392,12 +393,15 @@ private:
     mutable std::shared_ptr<detail::KrylovWorkspacePool> krylov_pool_;
 
     friend struct detail::KrylovWorkspaceAccess;
+    friend struct detail::RestIntegrator;
 
     // Reusable per-invocation scratch workspaces for apply_preconditioner().
     // Each call leases an exclusive PrecondWorkspace from precond_ws_pool_ so concurrent
     // host threads/teams never alias scratch buffers, while steady-state calls perform zero
     // heap allocations inside #pragma omp parallel.
     struct PrecondThreadWorkspace {
+        // Includes the two RHS and temporary blocks. Keep the next three
+        // vectors empty for compatibility with earlier inline destructors.
         std::vector<cdouble> y_chain;
         std::vector<cdouble> tmp_x;
         std::vector<cdouble> rhs;
@@ -451,7 +455,7 @@ private:
     void pack_basic_state_into(const BasicState& bs, PaddedBasicStateCache& out) const;
     void pack_basic_state_into_existing(const BasicState& bs,
                                         PaddedBasicStateCache& dst) const noexcept;
-    ScratchLease lease_apply_scratch(std::size_t req_tile_threads) const;
+    ScratchLease lease_apply_scratch() const;
     void release_apply_scratch(std::unique_ptr<ApplyScratch> scratch,
                                std::size_t bytes) const noexcept;
     void set_basic_state_impl(const BasicState& bs, bool steady_capable);
