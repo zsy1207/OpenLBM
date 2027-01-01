@@ -923,6 +923,17 @@ def _parse_formula_terms(raw: object | None) -> dict[str, str]:
     return terms
 
 
+def _hybrid_formula_terms(vcoord: xr.DataArray | None) -> dict[str, str]:
+    """Read CF terms before or after xarray's decode_coords='all'."""
+    if vcoord is None:
+        return {}
+    attrs = _parse_formula_terms(vcoord.attrs.get("formula_terms"))
+    encoded = _parse_formula_terms(vcoord.encoding.get("formula_terms"))
+    if attrs and encoded and attrs != encoded:
+        raise ValueError("Conflicting hybrid formula_terms in coordinate attrs and encoding")
+    return attrs or encoded
+
+
 def _as_float64_preserving_mask(arr: Any) -> np.ndarray:
     """Convert array-like to float64 ndarray, replacing MaskedArray masked entries with NaN."""
     if np.ma.isMaskedArray(arr):
@@ -2233,9 +2244,7 @@ def _locate_hybrid_coefficient_das(
 ) -> tuple[xr.DataArray, xr.DataArray | None, xr.DataArray | None, xr.DataArray | None]:
     """Locate hybrid-coordinate coefficient DataArrays along ``vdim`` without reading data."""
     vcoord = ds.coords[vdim] if vdim in ds.coords else None
-    formula_terms = _parse_formula_terms(
-        vcoord.attrs.get("formula_terms") if vcoord is not None else None
-    )
+    formula_terms = _hybrid_formula_terms(vcoord)
 
     eff_b_var = b_var or formula_terms.get("b")
     b_da = _find_var_or_coord(ds, eff_b_var, _B_ALIASES, "b", required_dim=vdim)
@@ -2493,7 +2502,7 @@ def _detect_is_hybrid(
         std_name = str(vcoord.attrs.get("standard_name", "")).strip().lower()
         if "hybrid_sigma_pressure" in std_name:
             return True
-        terms = _parse_formula_terms(vcoord.attrs.get("formula_terms"))
+        terms = _hybrid_formula_terms(vcoord)
         if "b" in terms and ("ap" in terms or "a" in terms):
             return True
 
@@ -2524,7 +2533,7 @@ def _extract_formula_terms_ps(
     vcoord = ds.coords[vdim] if vdim in ds.coords else None
     if vcoord is None:
         return None
-    terms = _parse_formula_terms(vcoord.attrs.get("formula_terms"))
+    terms = _hybrid_formula_terms(vcoord)
     return terms.get("ps")
 
 
