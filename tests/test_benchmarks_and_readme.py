@@ -932,6 +932,35 @@ def test_prepare_reanalysis_adversarial_regressions(tmp_path: Path) -> None:
     assert matched_out.exists()
 
 
+def test_compare_kernels_checks_bits_diagnostics_and_call_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    monkeypatch.syspath_prepend(str(BENCHMARKS_DIR))
+    from compare_kernels import compare
+
+    with DryLBM(3, 2, num_threads=1) as old, DryLBM(3, 2, num_threads=1) as new:
+        order = []
+        state = np.zeros(old.state_size)
+        info = openlbm.SolveInfo(True, 1, 2, 0.0, 0.0, 0.0)
+
+        def run(model):
+            order.append(model is new)
+            return state, replace(info, elapsed_sec=float(len(order)))
+
+        measured = compare((old, new), run, repeats=2, samples=True)
+        assert order == [False, True, True, False, False, True]
+        assert measured["iterations"] == 1 and measured["matvecs"] == 2
+        assert len(measured["samples_ms"]["candidate"]) == 2
+        with pytest.raises(ValueError, match="changed state"):
+            compare((old, new), lambda m: state if m is old else -state, 1)
+        with pytest.raises(ValueError, match="diagnostics"):
+            compare((old, new), lambda m: (state, replace(info, iterations=int(m is new))), 1)
+        with pytest.raises(ValueError, match="steady residual"):
+            compare((old, new), run, 1, forcing=np.ones_like(state))
+
+
 def _import_benchmark_modules():
     if str(BENCHMARKS_DIR) not in sys.path:
         sys.path.insert(0, str(BENCHMARKS_DIR))
